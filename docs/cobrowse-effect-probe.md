@@ -51,7 +51,7 @@ send an ordinary request in that window.
 | WebSocket and WebTransport | Blocked by URL pattern; creation ends the session | Refused (session ends) |
 | WebRTC relayed through TURN over TLS on port 443 | Rides a proxy CONNECT tunnel that Fetch never sees | Known gap, documented; not held |
 | Prerender and non-web schemes | Unproven | Ineligible |
-| Watcher detach while a request is paused | Unproven | Ineligible |
+| Watcher detach while a request is paused | The `EffectProbeDetachWhilePaused` real-browser probe (Linux and Windows) pauses a click POST, closes only the DevTools connection that paused it, and logs one outcome: `released` (the server got it once), `failed` (the page saw a network error, nothing sent) or `stuck`. It fails on a duplicate delivery or on a page result that contradicts the server. No outcome has been recorded here yet | Ineligible; the guard keeps closing the proxy before it detaches |
 | First iframe and popup document pause to fixture arrival | The opted-in Linux and Windows probe logs each interval; this is a local fixture timing, not a production latency distribution | No eligibility claim from timing alone |
 | Per-request pause latency on ordinary pages | A representative ordinary-form fixture reports 3 scripted inputs and 1 held effect; a per-action model would require 3 decisions. The live platform baseline, production latency and prompt-rate distribution remain unmeasured | Ineligible pending broader measurements |
 
