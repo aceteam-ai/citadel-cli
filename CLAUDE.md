@@ -3499,8 +3499,8 @@ file for these engines rather than the inference request's model string.
 
 ### Operator-configured model store root per engine (citadel-cli#2203, slice of #2174 and #682)
 
-The manifest's top-level `model_store:` (engine to absolute host path, `llamacpp`
-and `bonsai` only) moves the directory the engine mounts at `/models`, so weights
+The manifest's top-level `model_store:` (engine to absolute host path, for the
+engines `services.ModelStoreEngines` lists) moves the directory the engine mounts at `/models`, so weights
 already on a mounted shared cache are not copied. `model_store_allow_foreign_owner:`
 lists engines whose store may belong to another user. `services.ResolveModelStore`
 is the ONE authority for what a configured path means; the compose mount, the
@@ -3746,6 +3746,38 @@ shaped like:
 ```
 The `engine` must be `bonsai` so the node routes `MODEL_CACHE_PULL` to the
 single-file GGUF pull and `SERVICE_START` to `services/compose/bonsai.yml`.
+
+### Basalt engine for Blackwell GPUs (citadel-cli#2613)
+
+Basalt is an OpenAI-compatible engine built for one GPU generation. Three things
+set it apart from the llama-server engines.
+
+**It is gated on compute capability, not just on having a GPU.**
+`services.ComputeCapFitFor` is the one rule, and only the first GPU counts, since
+that is the one Basalt runs on by default. `services.FilterByComputeCap` applies
+it wherever the node lists what it can run (the heartbeat's
+`populateServices`, `controlCenterAvailableServicesForHost`), `ComputeCapStartRefusal`
+at the start gates, and `engineGPUBlockReason` for hotswap. Unknown evidence
+withholds the advertisement but does not refuse a start, the same split
+`CUDAStartRefusal` makes. The probe is `platform.GPUComputeCapsCached`.
+
+**Its image is built on the node.** Upstream publishes release archives and a
+Dockerfile, no image, so there is no upstream image digest to pin.
+`services/compose/basalt/Dockerfile` pins the base images by digest, the archive
+by sha256 and the Python packages through the archive's lock file. The image tag
+carries the engine version so a bump is not masked by the old image;
+`TestBasaltImageInputsArePinned` holds all of it. A bump also registers the new
+template hash in `KnownComposeHashes["basalt"]`.
+
+**It listens, and lists its model, before it can serve.** The compose passes
+`--health-loading 503`, so readiness is `/health`; `DiscoverModels` checks it
+before believing `/v1/models`. Basalt also answers 404 to any model name but its
+own, so the worker sends no `model` (`omitModelForSinglePackEngine`). The gateway
+forwards a request as it came, so callers there use the advertised id.
+
+Models are `.basalt` packs under `~/citadel-cache/basalt` or a `model_store`.
+Not done: `extra_args`, a non-default GPU, and a variant for older GPUs. No
+Blackwell node has run this engine yet, so the first one is its acceptance test.
 
 ### Depth point-cloud sequence proposal (citadel-cli#1385)
 
