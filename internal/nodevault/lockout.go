@@ -447,6 +447,15 @@ type LockoutStatus struct {
 	UnavailableReason LockoutUnavailableReason
 }
 
+// AttemptsBeforeLockout is how many more failures are allowed before a
+// lockout window starts (0 once one would).
+func (s LockoutStatus) AttemptsBeforeLockout() int {
+	if left := maxFreeAttempts - s.FailedAttempts; left > 0 {
+		return left
+	}
+	return 0
+}
+
 // LockoutStatus returns the current node-wide lockout state.
 func (v *Vault) LockoutStatus() LockoutStatus { return v.Lockout().Status() }
 

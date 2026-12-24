@@ -735,6 +735,18 @@ only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
 the observed final URL is consumed for classification and dropped, and the
 navigation error text names no URL.
 
+`cobrowseprofile.SealedUnlocker` owns the sealed unlock of a saved browser profile (citadel-cli#2595):
+`ChallengeTable.Take` consumes the challenge before anything is decrypted, `SealingKeyStore.OpenSealed`
+opens the browser's `sealed_unlock` and the platform's `sealed_share` (the construction and its committed
+vector are in `sealedunlock.go` and `testdata/sealed_unlock_vector.json`), and `SealedUnlocker.classify`
+decides the secret-free result code. A challenge or envelope failure never reaches the browser PIN lockout.
+`SealingKeyStore` creates the key on first use and replaces it only through `Rotate`
+(`citadel browser-unlock-key rotate`); a damaged key file is an error, never regenerated. The challenge
+table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whether the channel exists
+(only with a configured node id), `unlock_challenge` reserves the session id, and `sealedStart` launches
+under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
+Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
+
 `computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
 ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
 refuses), `Append` decides what may be recorded (closed token fields, a path with its query reduced to a hash,

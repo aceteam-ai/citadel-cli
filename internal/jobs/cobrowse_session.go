@@ -109,6 +109,9 @@ type CobrowseSessionHandler struct {
 	recoveryOrgID  string
 	recoveryRoot   func() string
 	recoveryOps    func(*nexus.Job) recoveryBrowserOps
+
+	// sealed overrides the sealed unlock dependencies (tests).
+	sealed *sealedDeps
 }
 
 func (h *CobrowseSessionHandler) filesAllowed() bool {
@@ -230,6 +233,12 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 	// never logged here or passed anywhere but nodevault's Unlock.
 	ctx.Log("info", "     - [Job %s] browser-session action: %s", job.ID, action)
 
+	if action == CobrowseSessionActionStart && hasSealedFields(job) {
+		if hasRecoveryScope(job) {
+			return nil, fmt.Errorf("a sealed profile start does not support recovery scope yet")
+		}
+		return h.sealedStart(mgr, job)
+	}
 	if action == "job_status" || action == "stop_by_job_id" || (action == "start" && hasRecoveryScope(job)) {
 		return h.recoverJob(action, job, mgr)
 	}
@@ -241,7 +250,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			features = append(features, "tabs")
 		}
 		features = append(features, platform.BatchFillV1)
-		return json.Marshal(map[string]any{"features": features})
+		out := map[string]any{}
+		out["features"] = h.sealedCapabilities(ctx, out, features)
+		return json.Marshal(out)
+	case CobrowseSessionActionUnlockChallenge:
+		return h.unlockChallenge(job)
 	case CobrowseSessionActionStart:
 		return startSession(mgr, job)
 
