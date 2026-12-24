@@ -101,8 +101,10 @@ type sessionRecord struct {
 	Persistent   bool   `json:"persistent,omitempty"`
 	DownloadDeny bool   `json:"download_deny,omitempty"`
 	Browser      string `json:"browser,omitempty"`
-	Display      string `json:"display,omitempty"`
-	DebugPort    int    `json:"debug_port"`
+	// BrowserVersion is the launched browser's product string (cleanBrowserVersion).
+	BrowserVersion string `json:"browser_version,omitempty"`
+	Display        string `json:"display,omitempty"`
+	DebugPort      int    `json:"debug_port"`
 	// BrowserID is the per-launch random id in the browser's CDP websocket URL
 	// (/devtools/browser/<id>). Adoption requires the recorded port to report it.
 	BrowserID    string `json:"browser_id,omitempty"`
@@ -387,6 +389,7 @@ func (s *cobrowseSession) persistRecord() {
 		Persistent:         s.persistent,
 		DownloadDeny:       s.downloadDeny,
 		Browser:            proc.browser,
+		BrowserVersion:     proc.browserVersion,
 		Display:            proc.display,
 		DebugPort:          proc.debugPort,
 		BrowserPID:         proc.browserPID,
@@ -581,13 +584,15 @@ func adoptedProcWithObservations(rec sessionRecord, observations <-chan time.Tim
 		}
 	}()
 	return &cobrowseProc{
-		debugPort:  rec.DebugPort,
-		browserID:  rec.BrowserID,
-		display:    rec.Display,
-		browser:    rec.Browser,
-		browserPID: rec.BrowserPID,
-		xvfbPID:    rec.XvfbPID,
-		exited:     exited,
+		debugPort: rec.DebugPort,
+		browserID: rec.BrowserID,
+		display:   rec.Display,
+		browser:   rec.Browser,
+		// Re-checked: the record file is local state, not proof of a clean value.
+		browserVersion: cleanBrowserVersion(rec.BrowserVersion),
+		browserPID:     rec.BrowserPID,
+		xvfbPID:        rec.XvfbPID,
+		exited:         exited,
 
 		browserScope: rec.BrowserScope,
 		xvfbScope:    rec.XvfbScope,

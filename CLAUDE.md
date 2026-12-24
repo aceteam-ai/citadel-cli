@@ -53,8 +53,9 @@ The complete pre-mint privacy/ACK gates remain in
 `newHarnessSeatRoot` owns explicit local registry metadata commands; the owner
 resolver refuses privileged or mismatched callers. These commands do not probe
 or launch a harness. Add/enable require terminal input; add creates a disabled
-declaration and prints, never executes, login instructions. `isHarnessSeatCLI`
-scopes the startup exemption after run-profile admission. See
+declaration and prints, never executes, login instructions. `isHarnessLocalCLI`
+scopes the startup exemption (these leaves and `harness list`) after run-profile
+admission. See
 `internal/harnessseat/README.md` for the incomplete
 seat-registry boundary and focused tests.
 `seatCLIHoldReasons` keeps probe/admission holds explicit: initial seat identity
@@ -235,7 +236,13 @@ See `docs/browser-appliance.md`; tests use temporary config and fake probes.
 `platform.browserRunner` owns the per-OS half of a co-browse session:
 discovery, launch, owner-lifetime binding and the orphan sweep. The Linux
 `xvfbRunner` is the historical managed-Xvfb path, and its argument list is pinned
-by `TestBuildChromeArgs_LinuxArgsUnchanged`. `windowsHeadlessRunner` launches
+by `TestBuildChromeArgs_LinuxArgsUnchanged`. `discoverLinuxBrowser` owns its
+browser choice (citadel-cli#1806): user-installed Chrome stable before Chromium,
+and `CITADEL_COBROWSE_BROWSER` (a path, or `chrome`/`chromium`) wins without
+fallback; `findChromiumOnPath` (meeting bot, render builtins) uses the same order
+but ignores that override. `TestDiscover*Chrome*`/`TestDiscoverLinuxBrowser*` pin
+Chrome first on all three OSes. Session status carries `browser_version`, read by
+`fillBrowserVersion` after launch and filtered by `cleanBrowserVersion`. `windowsHeadlessRunner` launches
 Chrome or Edge headless inside a kill-on-close Job Object, and
 `discoverWindowsBrowser` owns the search order. On Windows the sweep never kills
 by PID: it removes only dirs whose owner PID plus creation time no longer
@@ -617,6 +624,17 @@ before the save and the connect. The setup process skips
 private CA trust (local-mode pre-run), so a private-CA control plane cannot be
 enrolled from the page.
 
+The setup page decides from structured state, never from doctor prose (#2140 S2).
+`cmd.setupCheck` gives each doctor line its id and tone, and
+`cmd.workerCheckReason` the worker lines' reason codes; `assets/setup.js` owns
+the copy per reason. `SetupCheck.Detail` is raw doctor text that only "Copy
+report" uses. Doctor lines are cached, but `SetupConfig.Connection` and
+`SetupConfig.Worker` are read on every poll, so they must stay cheap and
+read-only. `cmd.productionSetupWorkerState` returns nil when the worker's state
+is not known (Linux, an administrator's Windows install, unreadable launchd), and
+the page then makes no claim. Tests: `cmd/local_setup_state_test.go`,
+`internal/localviewer/setup_state_ui_test.go`.
+
 The co-browse-only posture of a setup-page PC (#1867 C5) is
 `cmd.writeSetupPosture`, run by `setupEnroller` only after a successful
 enrollment (and by the page's Retry): every surface off, services/SSH/provision
@@ -735,6 +753,18 @@ only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
 the observed final URL is consumed for classification and dropped, and the
 navigation error text names no URL.
 
+`cobrowseprofile.SealedUnlocker` owns the sealed unlock of a saved browser profile (citadel-cli#2595):
+`ChallengeTable.Take` consumes the challenge before anything is decrypted, `SealingKeyStore.OpenSealed`
+opens the browser's `sealed_unlock` and the platform's `sealed_share` (the construction and its committed
+vector are in `sealedunlock.go` and `testdata/sealed_unlock_vector.json`), and `SealedUnlocker.classify`
+decides the secret-free result code. A challenge or envelope failure never reaches the browser PIN lockout.
+`SealingKeyStore` creates the key on first use and replaces it only through `Rotate`
+(`citadel browser-unlock-key rotate`); a damaged key file is an error, never regenerated. The challenge
+table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whether the channel exists
+(only with a configured node id), `unlock_challenge` reserves the session id, and `sealedStart` launches
+under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
+Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
+
 `computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
 ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
 refuses), `Append` decides what may be recorded (closed token fields, a path with its query reduced to a hash,
@@ -756,6 +786,30 @@ and any resolved answer that `OwnAddr` (cmd passes `platformLocalAddress`) or `H
 mode an act-class call needs a window opened by `OpenApprovalWindow` (the hook the later job and CLI call after a
 human approves); `auto` is set per run by a human caller and cannot be reached from a request. `Close` ends the
 run. Nothing wires it yet. Tests: `internal/computeruse/controllerface_test.go` with fake guests.
+
+`cmd.runComputerUseTask` (`cmd/computer_use_run.go`, citadel-cli#2587, S7.6 of #1214) owns the order of one
+`citadel computer-use run`: refusals first (permission via `computeruse.Allowed`, target, image pin through
+`RunSpec.Validate`, a terminal for ask mode, `cmd.cuGatewayOrigin`, the S7.1 readiness check), and only then
+the ledger, the two faces, `Engine.Prepare` and the container; it returns an exit code and never exits, so
+every deferred teardown (faces, listener, `Engine.Teardown` on a fresh context, the scratch dir holding the
+rendered stand-in credentials) has run when `RunE` calls `exit`. `cuGatewayOrigin` decides what "gateway
+running" means: the facts file the running gateway wrote, plain http only (the model face refuses https),
+and something answering on loopback. `cuApprover` is the pause the controller face does not have: only a
+request carrying the run's stand-in credential and classified act by `ClassifyRoute` can prompt, the prompt
+names service, method and path only, and a no (or end of input, a timeout, a cancel) leaves no window open so
+the face records the refusal. `cuAnswer` owns what counts as success: only the agent's own `succeeded` task status, never just exit 0 or `ok`.
+`cuPrompter` discards a line typed before its question was shown, and `cuHypervisorAddrs` hands the saved Proxmox
+host to the controller face. `--auto` and `--agent-image` are plain flags, never read from config or
+environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
+
+`ghtoken.Cache` (`internal/ghtoken`, first slice of citadel-cli#1819) owns when a lane's GitHub
+installation token is reused, re-minted or revoked: memory only, re-minted once `RefreshBefore` or less
+of its life remains, one mint per lane at a time, and a mint failure is `ErrUnavailable` ("github token
+unavailable"), never a stale token. `Revoke` forgets the token even when the revoke call fails, and a
+`Get` that raced it refuses. `GitHubRevoker` is the `DELETE /installation/token` call (https or loopback
+only, no redirects, no token or body in errors). The broker `Minter` is an interface; the mint client,
+lane attribution, credential helper and `gh` wrapper are later slices and nothing wires the cache yet.
+Tests: `internal/ghtoken/cache_test.go` (fake clock, fake minter, httptest GitHub).
 
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
@@ -815,8 +869,9 @@ gateway run is observed. Anything unconfirmed is
 the literal VERIFY, which `Entry.VerifyPaths` reports. `registry.schema.json` is
 a shape check, not a mirror: `Parse` owns cross-entry and cross-field rules, and
 a test runs each bad-document case through both wherever the schema can express
-it. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing and
-execs only a version query, though the root pre-run still happens.
+it; `TestParseAndSchemaAcceptObservedSignalsAndEmptyLists` pins the accepting
+side. `cmd.newHarnessListCommand` is `citadel harness list`; it writes nothing,
+execs only a version query and skips the root pre-run (`isHarnessLocalCLI`).
 `agentsprobe.OptionsForUID` decides its privilege rule (root resolves the node
 owner and drops to it, and runs nothing when that fails),
 `agentsprobe.ProbeBinary` is the hardened `--version` exec it shares with the
@@ -975,7 +1030,9 @@ in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
 `--publish-draft`. The two platform stages may swap places, and neither is
 optional: `release_draft.sign_draft` validates a receipt from each
 (`apple_receipt_from`, `windows_receipt_from`) before it touches the
-manifest key, and there is no skip flag. `windows_sign.py` owns the Authenticode
+manifest key, and there is no skip flag. `release_draft.patch_draft` owns every
+PATCH of a draft release and restates its tag and target: GitHub renames a draft
+whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_sign.py` owns the Authenticode
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
 
@@ -3442,8 +3499,8 @@ file for these engines rather than the inference request's model string.
 
 ### Operator-configured model store root per engine (citadel-cli#2203, slice of #2174 and #682)
 
-The manifest's top-level `model_store:` (engine to absolute host path, `llamacpp`
-and `bonsai` only) moves the directory the engine mounts at `/models`, so weights
+The manifest's top-level `model_store:` (engine to absolute host path, for the
+engines `services.ModelStoreEngines` lists) moves the directory the engine mounts at `/models`, so weights
 already on a mounted shared cache are not copied. `model_store_allow_foreign_owner:`
 lists engines whose store may belong to another user. `services.ResolveModelStore`
 is the ONE authority for what a configured path means; the compose mount, the
@@ -3689,6 +3746,38 @@ shaped like:
 ```
 The `engine` must be `bonsai` so the node routes `MODEL_CACHE_PULL` to the
 single-file GGUF pull and `SERVICE_START` to `services/compose/bonsai.yml`.
+
+### Basalt engine for Blackwell GPUs (citadel-cli#2613)
+
+Basalt is an OpenAI-compatible engine built for one GPU generation. Three things
+set it apart from the llama-server engines.
+
+**It is gated on compute capability, not just on having a GPU.**
+`services.ComputeCapFitFor` is the one rule, and only the first GPU counts, since
+that is the one Basalt runs on by default. `services.FilterByComputeCap` applies
+it wherever the node lists what it can run (the heartbeat's
+`populateServices`, `controlCenterAvailableServicesForHost`), `ComputeCapStartRefusal`
+at the start gates, and `engineGPUBlockReason` for hotswap. Unknown evidence
+withholds the advertisement but does not refuse a start, the same split
+`CUDAStartRefusal` makes. The probe is `platform.GPUComputeCapsCached`.
+
+**Its image is built on the node.** Upstream publishes release archives and a
+Dockerfile, no image, so there is no upstream image digest to pin.
+`services/compose/basalt/Dockerfile` pins the base images by digest, the archive
+by sha256 and the Python packages through the archive's lock file. The image tag
+carries the engine version so a bump is not masked by the old image;
+`TestBasaltImageInputsArePinned` holds all of it. A bump also registers the new
+template hash in `KnownComposeHashes["basalt"]`.
+
+**It listens, and lists its model, before it can serve.** The compose passes
+`--health-loading 503`, so readiness is `/health`; `DiscoverModels` checks it
+before believing `/v1/models`. Basalt also answers 404 to any model name but its
+own, so the worker sends no `model` (`omitModelForSinglePackEngine`). The gateway
+forwards a request as it came, so callers there use the advertised id.
+
+Models are `.basalt` packs under `~/citadel-cache/basalt` or a `model_store`.
+Not done: `extra_args`, a non-default GPU, and a variant for older GPUs. No
+Blackwell node has run this engine yet, so the first one is its acceptance test.
 
 ### Depth point-cloud sequence proposal (citadel-cli#1385)
 
@@ -6580,3 +6669,27 @@ PYTHON=~/.venvs/winrm/bin/python3 ./scripts/windows-e2e-test.sh \
 - Packages using `.zip` instead of `.tar.gz`
 - Cross-compilation: `GOOS=windows GOARCH=amd64 go build -o citadel.exe`
 - Release artifacts: `citadel_VERSION_windows_amd64.zip`
+
+### Desktop jobs and Windows session 0 (citadel-cli#1602, first slice)
+
+`session.DesktopRefusal` owns whether a desktop job (FILE_SCREENSHOT, VNC_*)
+can reach the console screen from this process, over a `session.ConsoleState`
+the Windows-only `probeConsole` fills. `newDesktopLegacyHandlerAdapter` runs it
+after the permission and passcode gates, so a worker in session 0 refuses at
+once with the terminal `session0_isolated`, or `no_interactive_session` when
+nobody is signed in, instead of timing out. An unreadable console user never
+becomes `no_interactive_session`. The heartbeat's `desktop.session` carries
+`console_session`, `console_user` and `session_helper_attached`. The per-user
+session helper that would carry jobs into the console session is not built yet,
+so `HelperAttached` is always false.
+
+### Typed container host source boundaries
+
+`ContainerJobHandler` owns per-node/original-byte intake;
+`containerjobs.Engine.RunDelivery` owns enrolled-org rechecks and host-lock
+custody. `HostLimits` owns mandatory local ceilings, and
+`openContainerHostRoot` refuses unsafe ancestry before effects.
+`Native.ClaimExecution` spends original source job IDs durably before EXEC;
+its journal refuses replay, uncertainty and exhaustion rather than pruning.
+See `docs/container-host-jobs.md` for the Docker-only runtime exception and
+remaining native/activation gates. No device-config push can enable hosting.

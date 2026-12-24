@@ -49,6 +49,19 @@ func TestCobrowseSession_UnknownAction(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_ActionResultRejectsMissingOrInvalidKey(t *testing.T) {
+	for _, payload := range []map[string]string{
+		{"action": CobrowseSessionActionResult, "session_id": "cb-missing"},
+		{"action": CobrowseSessionActionResult, "session_id": "cb-missing", "action_id": "bad/key"},
+		{"action": CobrowseSessionActionClick, "session_id": "cb-missing", "action_id": "bad/key", "selector": "#go"},
+		{"action": CobrowseSessionActionType, "session_id": "cb-missing", "action_id": "key-1", "text": "private"},
+	} {
+		if _, err := runSession(t, payload); err == nil {
+			t.Fatalf("unsafe action id accepted: %v", payload["action"])
+		}
+	}
+}
+
 // Status without a session_id lists sessions and is always answerable, even with
 // none running: it returns a JSON object with a (possibly empty) "sessions" array.
 // This is the queryable-state contract.
