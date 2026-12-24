@@ -716,7 +716,9 @@ install_citadel_binary() {
     msg "Fetching latest release..."
     local latest_url="https://api.github.com/repos/${REPO}/releases/latest"
     local version
-    version=$(curl -sSL "$latest_url" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    # -f keeps an HTTP error page from ever being parsed as a version.
+    version=$(curl -fsSL --max-time 60 --max-filesize 1048576 "$latest_url" |
+        grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/') || version=""
 
     if [ -z "$version" ]; then
         die "Could not determine latest version. Check https://github.com/${REPO}/releases"
