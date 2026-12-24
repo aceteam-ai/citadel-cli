@@ -573,8 +573,11 @@ the directly connected (no-gateway) routes read by the per-OS
 DHCPv6 or /32 address still covers its LAN, and the /64 around each global
 IPv6 address is added (`ipv6Slash64s`, for an off-link prefix); a failed route
 read falls back to the masks. Linux reads only the main routing table. Hairpin
-NAT through the router's public IPv4 stays a known gap. A
-proxied browser also gets `--disable-extensions`, `--disable-quic` and BOTH
+NAT through the router's public IPv4 stays a known gap. The guard refuses
+past `EgressGuardOptions.MaxConns` (503) and closes a tunnel idle for
+`IdleTimeout` (`idleReader`); it has no proxy auth yet. A
+proxied browser also gets `--disable-extensions`, `--disable-quic`,
+`--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` and BOTH
 WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`
 and honors only `--webrtc-ip-handling-policy`. An unguarded session on a
 manager that reads the setting is stopped at its next action or by
