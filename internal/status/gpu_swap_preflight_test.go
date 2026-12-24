@@ -30,6 +30,10 @@ func TestEngineGPUBlockReason(t *testing.T) {
 			if got := engineGPUBlockReason("vllm"); got != "" {
 				t.Fatalf("unrestricted engine GPU block reason = %q", got)
 			}
+			// llamampere runs on 8.6 only, so a newer card is refused too.
+			if got := engineGPUBlockReason("llamampere"); (got == "") != (tc.name == "ampere-supported") {
+				t.Fatalf("llamampere GPU block reason = %q", got)
+			}
 		})
 	}
 }

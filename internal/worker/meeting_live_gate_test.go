@@ -18,7 +18,7 @@ func TestPermissionRefusalsNameActionableToolsForEveryFilesAndDesktopType(t *tes
 		types        []string
 		reason, tool string
 	}{
-		{[]string{JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch}, "files_disabled", "citadel_set_files_permission"},
+		{[]string{JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeFileWriteChunk}, "files_disabled", "citadel_set_files_permission"},
 		{[]string{JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions}, "desktop_disabled", "citadel_set_desktop_permission"},
 	} {
 		for _, jobType := range group.types {

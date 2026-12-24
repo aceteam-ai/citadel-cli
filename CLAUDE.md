@@ -72,10 +72,16 @@ freshness attestation or launch authorization.
 `isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
 It does not scan, inspect native handles/Git state, delete, install a timer or
 publish remote cleanup authority. See `docs/housekeeping-plan.md` for that boundary.
-`housekeeping.BeginCleanup` owns an unwired durable run journal, not native
+`housekeeping.BeginCleanup` owns a durable run journal, not native
 cleanup admission. Closing its process lock preserves unsettled receipts;
-only explicit handle-free settlement may clear a pending run. No caller or
-timer currently invokes it, and no cache/worktree deletion is enabled.
+only explicit settlement may clear a pending run.
+`housekeeping.RunNativePrune` (behind the manual, non-root `citadel housekeeping
+run`) is its only caller: below a target's keep-free threshold it runs the
+package manager's own prune, and `housekeeping.NativePruneCommand` owns which
+kinds have one (uv and pnpm only). Both tools delete unrelated files in a directory
+that is not their store, so `looksLikeStore` must accept the root first. A failed prune keeps the journal hold. No
+timer or platform trigger invokes it, and no whole-entry cache, scratch or
+worktree deletion is enabled.
 
 `computeruse.Allowed` owns the local `computer_use` gate for `citadel computer-use target add|check`
 (citadel-cli#2582, S7.1): a strict permissions load, so an unreadable file or a setup-posture PC reads as off,
@@ -205,6 +211,17 @@ the node never needs the HMAC secret. Publication is FD-based and create-only;
 the platform supplies a unique staging destination and receives that exact
 relative path in the receipt. See `docs/file-fetch.md` for
 the contract.
+
+`jobs.FileWriteChunkHandler` owns chunked uploads (`FILE_WRITE_CHUNK`, citadel-cli#1831).
+The staged file's length is the only upload state: `store` decides append, duplicate,
+conflict or `out_of_order`, and `publish` rehashes the whole staged file before the
+create-only link, so there is no session record to lose on a restart.
+`openChunkStaging` owns the per-upload flock, the upload limit and the sweep of
+abandoned uploads; the FILE_INDEX and FILE_SEARCH walkers skip `fileWriteChunkDir`.
+Every refusal is terminal (`TerminalTransferRefusal`) because the sender owns retries.
+The chunk bytes make the whole payload private in `jobprivacy.IsPrivatePayload`.
+Tests: `internal/jobs/file_write_chunk_linux_test.go`,
+`internal/worker/file_write_chunk_test.go`. Contract: `docs/file-write-chunk.md`.
 
 `platform.containerRunner` (citadel-cli#1760) is the browserRunner that runs each node co-browse session in its own browser-runtime container. `selectingRunner.useContainer` is the one per-launch decision, made by `launch` before it lays out the session dir (`LaunchOptions.UseContainer`): only the node-wide manager, only while `containerRunner.healthy` holds (engine reachable, pinned image present or pulled, contract label AND the `browserruntime.ImageLabelSandbox` marker that #1788 must set, since the contract-1 image runs Chromium with `--no-sandbox`), otherwise the host runner, logged once per reason. The argv is only `browserruntime.RunSpec.Args` (name, owner label, pull policy, userns, cache env and the read-only staging bind are RunSpec fields); engine calls go through the `ContainerEngine` seam wired in `cmd.configureBrowserRuntime`, with output capped by `cappedBuffer`. Only `<session>/profile` (`containerProfileSubdir`) is mounted writable: the pidfile, `.citadel-profile` marker and `.citadel-stage` stay outside it, staging is bound read-only at `StageMountPath`, and `cobrowseProc.browserFilePath` fails closed for anything else. `Launch` owns the fresh per-session network, `checkIsolation`, and `cleanupFailedLaunch` (known id, else the deterministic name after a label check); `verifyCDPIdentity` compares the in-container and published-port browser ids; `containerIdentity` gives a Windows host (no uid) the image user. `ownerFor` (base dir, registry dir, uid) stamps the owner label, and `sweepContainers` removes only containers and networks matching owner, `purpose=cobrowse`, the name `aceteam-brc-<id>` and `sessionIDPattern`, skipping the rest. `adoptContainer` owns re-adoption (id, StartedAt, labels incl. owner, network, ports, CDP id); `recoverContainer` leaves a record on `errCDPCheck` or `errRecordNotOurs` (which includes an owner or purpose label mismatch, so another worker's container is never removed) and expires and discards one that fails verification; `discardContainer` removes a container only when `ownsLabels` (runtime, session, owner, purpose) holds and a network only when `networkOwned` finds the same labels on the network itself. `ShutdownSessions` retains container sessions like scoped ones. `browserruntime.PinnedImage` is empty until a release pins an image, which keeps host runners in charge. The slot count is `BrowserSlots` in device config via `platform.SetBrowserSlots`; `CITADEL_COBROWSE_MAX_SESSIONS` still wins. Tests: `internal/platform/cobrowse_container_test.go`.
 
@@ -368,6 +385,14 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`platform.networkCapture` owns a guarded session's request log (`action=network_read`, status `network_capture`,
+`platform.NetworkCaptureV1`): it is fed from the effect watcher's read loop, on the `Network.enable` that guard
+already sends, so a session without a running effect guard has no capture and does not report the capability
+(`networkCaptureLocked` decides both). `observe` returns nothing on purpose: no captured event may fail or steer the
+guard. `redactCapturedURL` runs before anything is stored and `networkEvent` never decodes headers or bodies. An entry
+gets its `seq` when the request ends, so it never changes after a read; a held request is not an entry yet. Memory
+only: never put it in the registry record or a log. Tests: `internal/platform/cobrowse_network_capture*_test.go`.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
@@ -514,6 +539,22 @@ token. An unserved method or tool gets -32601 rather than the backend
 fallthrough, and `isLocalModeCommand` skips the root pre-run's CA trust and
 update check. `localcobrowse.AcquireOwner` enforces one co-browse owner per OS
 user. `TestLocalMCPStdioMakesNoOutboundCalls` pins the no-egress contract.
+
+`citadel local serve` (`cmd/local_serve.go`, first slice of S8) is the
+long-lived local owner: `runLocalServe` claims the owner lock at startup
+(`Service.ClaimOwner`), then `serveLocalMCP` runs one local-only bridge per
+connection over one shared runtime, so sessions outlive a harness restart.
+`internal/localipc` owns the per-user endpoint and decides who may use it in
+both directions (Unix: owner-only dir and socket plus a peer uid check, other
+Unix systems fail closed; Windows: a SID-named first-instance pipe with an
+owner-only DACL and a peer-process user check). `relayToLocalServe` makes
+`citadel local mcp` a relay when a serve answers; only `localipc.ErrNotServing`
+falls back to in-process, any other dial error is a refusal. It also refuses
+when only this process's `CITADEL_LOCAL_UPLOADS` turns uploads off
+(`checkRelayEnvironment`), since the serve keeps its own environment. The serve never
+updates or re-execs (a local-mode command, `TestLocalServeIsALocalModeCommand`).
+Not built yet: auto-spawn with idle exit and the loopback Streamable HTTP
+listener. Tests: `cmd/local_serve_test.go`, `internal/localipc`.
 
 The guard itself is `browserurl.EgressGuard` (the `localcobrowse` names are
 aliases), so remote sessions can use it too (citadel-cli#1867 C4b).
@@ -3452,7 +3493,7 @@ bridge stays `provisioned` with its QR). `TestForceRecreateBridgeStackPullsThenF
 ### Per-service llama-server `extra_args` (citadel-cli#2200, slice of #2171)
 
 `services.ValidateExtraArgs` owns which llama-server flags a manifest service
-may pass (`extra_args:` on `llamacpp` and `bonsai` only) and what it refuses:
+may pass (`extra_args:` on the services in `extraArgsEnv` only) and what it refuses:
 listen address, port, API key, model paths outside `/models`, network model
 downloads, non-CPU `-ot` targets, unknown flags, and any list element that is
 not exactly one compose-safe argument. Read the allowlist table there, not here.
@@ -3522,6 +3563,23 @@ it cannot hold the single swap slot past that ceiling. The pull is
 `tag@digest` by digest). Tests: `TestSwapImage_*`, `TestEngineImageState_*`,
 `TestEnsureEngineImagePulled*`, `TestSwap_ImagePull*`,
 `TestSwap_LongImagePullIsBoundedByTheCeiling`.
+
+### llamAmpere engine for Ampere cards (citadel-cli#2612)
+
+`llamampere` is a llama.cpp fork wired as its own engine with llamacpp's CLI, API and model
+selection. It passes the same compute-capability gate as Basalt (see "Basalt engine for Blackwell
+GPUs"), but its entry in `services.engineComputeCap` holds every GPU to the rule, because its compose
+file reserves them all. It deliberately shares llamacpp's default GGUF directory
+(`services.EngineCacheDirs`), so cache GC asks every engine mounting a GGUF directory before a delete
+(`jobs.newlyResidentEngine`); `model_store.llamampere` is still separate. Its extra flags are in
+`extraArgServiceAllowlist`, because stock llama-server exits on them. The compose file turns off the
+image's prompt-cache disk tier so prompts are not written to the node.
+MODEL_CACHE_PULL and MODEL_CACHE_EVICT take the llamacpp path with the engine passed through;
+`jobs.parsePLEFile` owns the optional `ple_file` payload key, one extra GGUF from another repo for
+`--ple` (the flag itself still goes in `extra_args`). `services.PreferMainGGUF` sets drafter and
+embedding companions aside when a main model also matches, for every GGUF engine. Tests:
+`services/llamampere_test.go`, `internal/jobs/llamampere_test.go`,
+`TestRunCacheGCPass_SharedGGUFDirAsksEveryEngine`.
 
 ### llama.cpp model selection by SERVICE_START (citadel-cli#2201, slice of #2171)
 
@@ -3807,8 +3865,9 @@ Basalt is an OpenAI-compatible engine built for one GPU generation. Three things
 set it apart from the llama-server engines.
 
 **It is gated on compute capability, not just on having a GPU.**
-`services.ComputeCapFitFor` is the one rule, and only the first GPU counts, since
-that is the one Basalt runs on by default. `services.FilterByComputeCap` applies
+`services.ComputeCapFitFor` is the one rule, reading each engine's entry in
+`services.engineComputeCap`. For Basalt only the first GPU counts, since that is
+the one it runs on by default. `services.FilterByComputeCap` applies
 it wherever the node lists what it can run (the heartbeat's
 `populateServices`, `controlCenterAvailableServicesForHost`), `ComputeCapStartRefusal`
 at the start gates, and `engineGPUBlockReason` for hotswap. Unknown evidence

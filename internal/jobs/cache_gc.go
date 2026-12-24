@@ -302,10 +302,11 @@ func buildGCResidencyExemptions(running []status.LocalEngine, containerRunning f
 		engineWasRunning[engine] = true
 		switch ec.Family {
 		case services.CacheFamilyGGUFDir:
-			// Single-engine dir (llamacpp, bonsai) -- the whole-dir rule
-			// (design doc §10.3.1) applies unconditionally once the engine
-			// is running; per-entry matching is untrustworthy here (a
-			// repo-keyed pull entry vs. the engine's served MODEL name).
+			// GGUF dir (bonsai's own, or the one llamacpp and llamampere
+			// share) -- the whole-dir rule (design doc §10.3.1) applies
+			// unconditionally once an engine mounting it is running;
+			// per-entry matching is untrustworthy here (a repo-keyed pull
+			// entry vs. the engine's served MODEL name).
 			exemptDirs[ec.Dir] = true
 		case services.CacheFamilyHFHub:
 			models, probed := servedByEngine[engine]
@@ -337,6 +338,23 @@ func buildGCResidencyExemptions(running []status.LocalEngine, containerRunning f
 		}
 	}
 	return exemptDirs, exemptModels, engineWasRunning
+}
+
+// newlyResidentEngine returns an engine that could be serving e and started
+// after the plan-time probe, or "". An entry records only the engine that pulled
+// it, so for a GGUF directory every engine mounting that directory is asked:
+// llamampere serves files llamacpp pulled (citadel-cli#2612).
+func newlyResidentEngine(e cacheindex.Entry, wasRunning map[string]bool, running func(string) bool) string {
+	if e.Engine != "" && !wasRunning[e.Engine] && running(e.Engine) {
+		return e.Engine
+	}
+	for name, ec := range services.EngineCacheDirs {
+		if ec.Dir == e.CacheDir && ec.Family == services.CacheFamilyGGUFDir && name != e.Engine &&
+			!wasRunning[name] && running(name) {
+			return name
+		}
+	}
+	return ""
 }
 
 // --- Disk-pressure signal (design doc §10.1) --------------------------------
@@ -506,9 +524,9 @@ func runCacheGCPass(store *cacheindex.Store, deps cacheGCDeps) cacheGCRunResult 
 		// TestRunCacheGCPass_ResidentModelNeverEvicted pins that this gate
 		// does NOT regress legitimate eviction of an idle model on an
 		// already-known-running engine.
-		if e.Engine != "" && !engineWasRunning[e.Engine] && deps.EngineContainerRunning(e.Engine) {
+		if engine := newlyResidentEngine(e, engineWasRunning, deps.EngineContainerRunning); engine != "" {
 			anyBecameResident = true
-			deps.Logf("info", "[cache-gc] skipping %s/%s: engine %s became resident immediately before deletion", e.CacheDir, e.Model, e.Engine)
+			deps.Logf("info", "[cache-gc] skipping %s/%s: engine %s became resident immediately before deletion", e.CacheDir, e.Model, engine)
 			continue
 		}
 
