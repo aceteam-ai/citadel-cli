@@ -95,7 +95,32 @@ func AppHostedSetupActive(ctx context.Context, stateDir string, client *http.Cli
 type SetupCheck struct {
 	Status string `json:"status"`
 	What   string `json:"what"`
+	// Detail is the doctor's raw text. It can name paths and this computer's
+	// account, so the page never renders it: only Copy report uses it.
 	Detail string `json:"detail"`
+	// ID names the kind of check and stays the same if What is reworded. Several
+	// lines can share one (each agent app's "harness" line).
+	ID string `json:"id"`
+	// Tone is how to show the check: "ok", "off", "note", "attention" (works,
+	// but the user should act) or "problem".
+	Tone string `json:"tone"`
+	// Reason is a code for a state the page has its own copy for, or empty.
+	Reason string `json:"reason,omitempty"`
+}
+
+// SetupConnection is this PC's saved AceTeam registration. It says nothing
+// about whether AceTeam can reach the PC now.
+type SetupConnection struct {
+	Registered bool   `json:"registered"`
+	NodeName   string `json:"node_name,omitempty"`
+	OrgName    string `json:"org_name,omitempty"`
+}
+
+// SetupWorker is the per-user background worker. Autostart is "on", "off",
+// "disabled_by_user", "elsewhere" (it starts another copy) or "unknown".
+type SetupWorker struct {
+	Running   bool   `json:"running"`
+	Autostart string `json:"autostart"`
 }
 
 // SetupApp is one agent app. State is "connected", "available" or "not_found".
@@ -146,6 +171,13 @@ type SetupConfig struct {
 	MaxSessions int
 	// GenericEntry is a copyable MCP entry for apps Citadel does not know.
 	GenericEntry string
+	// Version is this binary's version.
+	Version string
+	// Connection and Worker are read on every poll, so they must be cheap and
+	// change nothing. Worker returns nil when this PC has no per-user worker or
+	// its state is not known; the page then claims nothing about it.
+	Connection func() SetupConnection
+	Worker     func() *SetupWorker
 
 	// EnrollStart begins connecting this PC to AceTeam (citadel-cli#1867 C2).
 	// It must return at once; the enrollment runs in the background. Its
@@ -236,6 +268,11 @@ type setupState struct {
 	// DisconnectAvailable shows the Disconnect this PC button.
 	DisconnectAvailable bool              `json:"disconnect_available"`
 	AutoUpdate          *SetupUpdateState `json:"auto_update,omitempty"`
+	Connection          *SetupConnection  `json:"connection,omitempty"`
+	Worker              *SetupWorker      `json:"worker,omitempty"`
+	Version             string            `json:"version,omitempty"`
+	// Host is "app" when the desktop app owns this server, else "browser".
+	Host string `json:"host"`
 }
 
 func (s *Server) setupRoutes(mux *http.ServeMux) {
@@ -279,7 +316,17 @@ func (s *Server) handleSetupAction(pick func(*SetupConfig) func() (SetupActionRe
 
 func (s *Server) handleSetupState(w http.ResponseWriter, r *http.Request) {
 	c := s.cfg.Setup
-	st := setupState{MaxSessions: c.MaxSessions, GenericEntry: c.GenericEntry, Sessions: []SetupSession{}, EnrollAvailable: c.enrollAvailable(), DisconnectAvailable: c.Disconnect != nil}
+	st := setupState{MaxSessions: c.MaxSessions, GenericEntry: c.GenericEntry, Sessions: []SetupSession{}, EnrollAvailable: c.enrollAvailable(), DisconnectAvailable: c.Disconnect != nil, Version: c.Version, Host: "browser"}
+	if s.cfg.AppHosted {
+		st.Host = "app"
+	}
+	if c.Connection != nil {
+		conn := c.Connection()
+		st.Connection = &conn
+	}
+	if c.Worker != nil {
+		st.Worker = c.Worker()
+	}
 	if c.UpdateState != nil {
 		state := c.UpdateState()
 		st.AutoUpdate = &state
