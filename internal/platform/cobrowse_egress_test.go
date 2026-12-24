@@ -1022,8 +1022,65 @@ func TestFirstNavigateFailsClosedAndNeverResends(t *testing.T) {
 	defer cancel2()
 	if err := firstNavigateWithRetry(ctx2, dropPin, "https://a.example/"); err == nil {
 		t.Fatal("a dropped reply should fail the navigation")
+	} else if errors.Is(err, errFirstLoadPending) {
+		t.Fatal("a dropped connection was reported as a slow page")
 	}
 	if sends.Load() != 1 {
 		t.Fatalf("Page.navigate sent %d times, want 1", sends.Load())
+	}
+}
+
+// TestGuardedSlowStartPageIsPending: the browser accepts Page.navigate but does
+// not answer until the server does. The session survives with a pending first
+// load, the start URL is sent once, and the marker clears when the page lands.
+func TestGuardedSlowStartPageIsPending(t *testing.T) {
+	realNavigate := egressFirstNavigate
+	newEgressEnv(t)
+	egressFirstNavigate = realNavigate // newEgressEnv's cleanup restores it
+	prevWait := egressFirstNavigateWait
+	egressFirstNavigateWait = 500 * time.Millisecond
+	t.Cleanup(func() { egressFirstNavigateWait = prevWait })
+
+	f := startFakeCDPServer(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var landed atomic.Bool
+	f.mu.Lock()
+	f.custom = func(method string, _ map[string]any) (map[string]any, bool) {
+		if method == "Page.navigate" {
+			<-release
+		}
+		return nil, false
+	}
+	f.listedURL = func() string {
+		if landed.Load() {
+			return slowStartURL
+		}
+		return "about:blank"
+	}
+	f.mu.Unlock()
+	installFixedPortLauncher(t, f.port)
+
+	guard, err := browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	m.SetLaunchOptions(LaunchOptions{ProxyServer: guard.ProxyURL(), EgressGuard: guard, Quiet: true})
+	defer m.StopAll()
+	st, err := m.StartSession(slowStartURL)
+	if err != nil {
+		t.Fatalf("a slow start page ended the session: %v", err)
+	}
+	if st.FirstLoad != FirstLoadPending || st.PendingOrigin != "https://slow.example:8443" {
+		t.Fatalf("first_load/origin = %q / %q, want pending + origin", st.FirstLoad, st.PendingOrigin)
+	}
+	landed.Store(true)
+	if got, ok := m.SessionStatus(st.ID); !ok || got.FirstLoad != "" || got.URL != slowStartURL {
+		t.Fatalf("after the page lands: %+v (found %v), want the marker cleared", got, ok)
+	}
+	if n := len(f.callsFor("Page.navigate")); n != 1 {
+		t.Fatalf("Page.navigate sent %d times, want 1", n)
 	}
 }

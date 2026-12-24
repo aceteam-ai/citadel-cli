@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -435,9 +436,15 @@ func closeCanaryTarget(port int, browserWS, targetID string) {
 	}
 }
 
-// egressFirstNavigateWait bounds pinning the page and sending the deferred
-// start-URL navigation (not the page load; startSession settles that).
-const egressFirstNavigateWait = 10 * time.Second
+// egressFirstNavigateWait bounds pinning the page, sending the deferred
+// start-URL navigation and waiting for its reply (not the page load;
+// startSession settles that). A variable only so tests need not sleep.
+var egressFirstNavigateWait = 10 * time.Second
+
+// errFirstLoadPending reports that the start URL was sent but the browser had
+// not answered in time. Chrome answers Page.navigate only once the server's
+// response headers arrive, so this is a slow page, not a failed navigation.
+var errFirstLoadPending = errors.New("the start page has not answered yet")
 
 // egressFirstNavigate sends a guarded session's start URL once, after the
 // route check. A package var so unit tests without a browser record it.
@@ -450,16 +457,20 @@ var egressFirstNavigate = func(ctx context.Context, s *cobrowseSession, url stri
 // before that page's debugger endpoint accepts a connection, so a failure to
 // pin or to dial is retried with a short backoff until ctx ends. Once the
 // command may have been sent nothing is retried: a start URL may be single
-// use and must be requested at most once.
+// use and must be requested at most once. A reply that does not arrive before
+// ctx ends is errFirstLoadPending; any other failure is returned as is.
 func firstNavigateWithRetry(ctx context.Context, pinFn func() (pin, error), url string) error {
 	backoff := 100 * time.Millisecond
 	var last error
 	for {
 		p, err := pinFn()
 		if err == nil {
-			_, err = p.cdp("Page.navigate", map[string]any{"url": url})
+			_, err = p.cdpCtx(ctx, "Page.navigate", map[string]any{"url": url})
 			if err == nil {
 				return nil
+			}
+			if isCDPReadTimeout(err) {
+				return errFirstLoadPending
 			}
 			if !isCDPDialError(err) {
 				return err
@@ -480,6 +491,13 @@ func firstNavigateWithRetry(ctx context.Context, pinFn func() (pin, error), url 
 // isCDPDialError reports a failure before any command reached the browser.
 func isCDPDialError(err error) bool {
 	return err != nil && strings.HasPrefix(err.Error(), "CDP dial:")
+}
+
+// isCDPReadTimeout reports that a command was written but its reply did not
+// arrive in time. A dropped connection is not a timeout.
+func isCDPReadTimeout(err error) bool {
+	var ne net.Error
+	return err != nil && strings.HasPrefix(err.Error(), "CDP read:") && errors.As(err, &ne) && ne.Timeout()
 }
 
 // clearSessionRestore removes a profile's saved session state (open tabs and

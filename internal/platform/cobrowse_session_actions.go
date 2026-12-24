@@ -272,10 +272,15 @@ type pin struct {
 }
 
 func (p pin) cdp(method string, params map[string]any) (map[string]any, error) {
+	return p.cdpCtx(context.Background(), method, params)
+}
+
+// cdpCtx is cdp under the caller's context.
+func (p pin) cdpCtx(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
 	if p.ws == "" {
-		return cdpCommand(p.port, method, params)
+		return cdpCommandContext(ctx, p.port, method, params)
 	}
-	return cdpDialAndSend(p.ws, method, params)
+	return cdpDialAndSendContext(ctx, p.ws, method, params)
 }
 
 // Call makes pin a cdpCaller that connects per call; budgeted actions use

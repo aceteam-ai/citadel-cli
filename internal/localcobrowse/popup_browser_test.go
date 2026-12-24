@@ -76,7 +76,7 @@ opener.postMessage('tok-123', 'http://app.test'); window.close();</script>`)
 	defer g.Close()
 
 	m := platform.NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
-	m.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), Quiet: true})
+	m.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), EgressGuard: g, Quiet: true})
 	var mu sync.Mutex
 	var refused []string
 	m.EnableTargetTracking(NewURLPolicy(resolve, nil), func(_, action, raw string, _ error) {

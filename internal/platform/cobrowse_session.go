@@ -805,13 +805,17 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 	m.mu.Unlock()
 
 	guarded := s.egressGuarded()
+	navigatePending := false
 	if (guarded || s.downloadDeny) && startURL != "" && !strings.EqualFold(startURL, "about:blank") {
 		// The browser launched on about:blank. The route check and download
 		// policy are complete before requesting the start URL exactly once.
 		nctx, ncancel := context.WithTimeout(context.Background(), egressFirstNavigateWait)
 		err := egressFirstNavigate(nctx, s, startURL)
 		ncancel()
-		if err != nil {
+		if errors.Is(err, errFirstLoadPending) {
+			// The request is out and may be single use: keep the session.
+			navigatePending = true
+		} else if err != nil {
 			_ = m.Stop(id)
 			if guarded {
 				return CobrowseSessionStatus{}, fmt.Errorf("guarded session could not open its start page: %w", err)
@@ -836,6 +840,10 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 		// once it observes a committed, non-blank URL.
 		s.setFirstLoadPending(startURL)
 		st.FirstLoad, st.PendingOrigin = FirstLoadPending, urlOrigin(startURL)
+		if navigatePending {
+			// The navigate wait already used the start-up time a slow page gets.
+			return withBrowserInterstitial(st), nil
+		}
 		if p, perr := s.pinActionCtx(pctx); perr == nil {
 			// The browser opens on about:blank, which already reads
 			// "complete", before the launch URL commits. Wait for the page to
