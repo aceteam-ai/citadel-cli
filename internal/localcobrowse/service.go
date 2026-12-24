@@ -396,6 +396,11 @@ func (s *Service) attention(id, reason string) {
 // ensureOwner acquires the single-instance owner lock once.
 func (s *Service) ensureOwner() error { return s.ensureOwnerFor(false) }
 
+// ClaimOwner acquires the owner lock now instead of at the first co-browse
+// call. The long-lived `citadel local serve` owner uses it at startup, so a
+// second owner on the same account is refused before anything listens.
+func (s *Service) ClaimOwner() error { return s.ensureOwner() }
+
 // ensureOwnerFor skips Precheck for the human's safety controls (stop, take
 // control): an audit failure must never leave the user unable to stop or take
 // over a live session.
@@ -614,7 +619,7 @@ func (s *Service) afterLaunch(ctx context.Context, st platform.CobrowseSessionSt
 	if landed != "" && !strings.EqualFold(landed, "about:blank") {
 		if err := s.cfg.URLPolicy(ctx, landed); err != nil {
 			_ = s.stop(st.ID, "start url refused")
-			return st, "", fmt.Errorf("the start page redirected to a refused address, so the session was closed: %w", err)
+			return st, "", landingError(landed, "the start page redirected to a refused address, so the session was closed", "the session was closed", err)
 		}
 	}
 	if cur, ok := s.cfg.Browser.SessionStatus(st.ID); ok {
@@ -936,13 +941,34 @@ func (s *Service) gateRead(ctx context.Context, id string) error {
 	}
 	s.reads = append(s.reads, now)
 	s.mu.Unlock()
-	if u := s.currentURL(id); u != "" && !strings.EqualFold(u, "about:blank") {
+	// Fail closed: a read whose page address cannot be confirmed is refused,
+	// since that page may be one the filter would reject.
+	ps, err := s.cfg.Browser.PageState(id)
+	if err != nil {
+		return fmt.Errorf("the page address could not be checked, so the read was refused: %w", err)
+	}
+	if u := ps.URL; u != "" && !strings.EqualFold(u, "about:blank") {
 		if err := s.cfg.URLPolicy(ctx, u); err != nil {
 			_, _ = s.cfg.Browser.Navigate(id, "about:blank")
-			return fmt.Errorf("the page moved to a refused address and was closed: %w", err)
+			return landingError(u, "the page moved to a refused address and was closed", "the browser was returned to a blank page", err)
 		}
 	}
 	return nil
+}
+
+// ErrPageLoadFailed marks a page that did not load: the browser shows its own
+// error page (chrome-error://), for example when the site is unreachable or
+// the egress guard refused its address.
+var ErrPageLoadFailed = errors.New("the page did not load: the site is unreachable or its address was refused")
+
+// landingError explains why a landing URL was refused. A browser error page is
+// a failed load, not a redirect, so it gets its own message, followed by
+// outcome (what was done about it).
+func landingError(landed, refused, outcome string, err error) error {
+	if strings.HasPrefix(strings.ToLower(landed), "chrome-error:") {
+		return fmt.Errorf("%w; %s: %w", ErrPageLoadFailed, outcome, err)
+	}
+	return fmt.Errorf("%s: %w", refused, err)
 }
 
 // ActionResult is the result of a write action (#13495 shape): dispatched is
@@ -1051,7 +1077,7 @@ func (s *Service) enforceLanding(ctx context.Context, id string, ss *session, re
 	}
 	if err := s.cfg.URLPolicy(ctx, res.URL); err != nil {
 		_, _ = s.cfg.Browser.Navigate(id, "about:blank")
-		return fmt.Errorf("the page redirected to a refused address and was closed: %w", err)
+		return landingError(res.URL, "the page redirected to a refused address and was closed", "the browser was returned to a blank page", err)
 	}
 	if ss != nil {
 		if err := s.requireGrant(id, ss, RegistrableDomain(res.URL)); err != nil {

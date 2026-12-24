@@ -3,6 +3,7 @@ package controlcenter
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,9 +54,10 @@ type TeamChatPage struct {
 	channels      []teamchat.Channel
 	activeChannel string // channel ID; empty until channels load
 	messages      []teamchat.Message
-	lastMessageID string // newest rendered message; drives re-render + mark-read
-	loadedOnce    bool   // first successful channel-list load happened
-	authGuidance  bool   // credential guidance is on screen (avoid 5s re-render flicker)
+	lastMessageID string         // newest rendered message; drives re-render + mark-read
+	loadedOnce    bool           // first successful channel-list load happened
+	authGuidance  bool           // credential guidance is on screen (avoid 5s re-render flicker)
+	unread        map[string]int // per-channel unread counts from the server
 
 	// Poll lifecycle. pollCancel is non-nil while the page is active.
 	pollMu     sync.Mutex
@@ -378,6 +380,8 @@ func (p *TeamChatPage) loadChannels(ctx context.Context, client *teamchat.Client
 		p.renderStatus(connConnected, "")
 	})
 
+	p.refreshUnread(ctx, client)
+
 	if active != "" {
 		p.loadChannel(ctx, client, active)
 	} else {
@@ -438,6 +442,7 @@ func (p *TeamChatPage) pollActiveChannel(ctx context.Context, client *teamchat.C
 		p.loadChannels(ctx, client)
 		return
 	}
+	p.refreshUnread(ctx, client)
 	if channelID == "" {
 		return
 	}
@@ -473,11 +478,43 @@ func (p *TeamChatPage) pollActiveChannel(ctx context.Context, client *teamchat.C
 	}
 }
 
+// refreshUnread fetches per-channel unread counts and updates the channel
+// list labels when they changed. Best-effort: a failure leaves the previous
+// counts on screen, and auth errors surface through the message fetches.
+func (p *TeamChatPage) refreshUnread(ctx context.Context, client *teamchat.Client) {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	counts, err := client.UnreadCounts(reqCtx)
+	cancel()
+	if err != nil {
+		return
+	}
+
+	p.dataMu.Lock()
+	changed := !sameUnreadCounts(p.unread, counts)
+	p.unread = counts
+	p.dataMu.Unlock()
+
+	if changed && p.app != nil {
+		p.app.QueueUpdateDraw(func() {
+			p.updateChannelLabels()
+		})
+	}
+}
+
 // markRead advances the read cursor, best-effort.
 func (p *TeamChatPage) markRead(ctx context.Context, client *teamchat.Client, channelID, messageID string) {
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_ = client.MarkRead(reqCtx, channelID, messageID)
+	if err := client.MarkRead(reqCtx, channelID, messageID); err != nil {
+		return
+	}
+	// Drop the local count so a channel the user leaves does not show a
+	// stale pre-read count until the next unread refresh.
+	p.dataMu.Lock()
+	if p.unread != nil {
+		delete(p.unread, channelID)
+	}
+	p.dataMu.Unlock()
 }
 
 // onChannelSelected handles a channel list selection (keyboard or mouse).
@@ -504,6 +541,7 @@ func (p *TeamChatPage) onChannelSelected(index int) {
 	p.msgView.Clear()
 	fmt.Fprint(p.msgView, " [gray]Loading messages...[white]\n")
 	p.renderChannelTitle()
+	p.updateChannelLabels()
 	if p.app != nil && p.input != nil {
 		p.app.SetFocus(p.input)
 	}
@@ -676,12 +714,13 @@ func (p *TeamChatPage) renderChannelList() {
 	channels := make([]teamchat.Channel, len(p.channels))
 	copy(channels, p.channels)
 	active := p.activeChannel
+	unread := p.unread
 	p.dataMu.Unlock()
 
 	p.channelList.Clear()
 	currentIdx := 0
 	for i, ch := range channels {
-		p.channelList.AddItem("# "+ch.Name, "", 0, nil)
+		p.channelList.AddItem(formatChannelListItem(ch, unread[ch.ID], ch.ID == active), "", 0, nil)
 		if ch.ID == active {
 			currentIdx = i
 		}
@@ -690,6 +729,30 @@ func (p *TeamChatPage) renderChannelList() {
 		p.channelList.SetCurrentItem(currentIdx)
 	}
 	p.renderChannelTitle()
+}
+
+// updateChannelLabels rewrites the channel list labels in place so unread
+// counts change without moving the list cursor the user may be navigating.
+// Falls back to a full redraw when the item count no longer matches. Must run
+// on the main goroutine.
+func (p *TeamChatPage) updateChannelLabels() {
+	if p.channelList == nil {
+		return
+	}
+	p.dataMu.Lock()
+	channels := make([]teamchat.Channel, len(p.channels))
+	copy(channels, p.channels)
+	active := p.activeChannel
+	unread := p.unread
+	p.dataMu.Unlock()
+
+	if p.channelList.GetItemCount() != len(channels) {
+		p.renderChannelList()
+		return
+	}
+	for i, ch := range channels {
+		p.channelList.SetItemText(i, formatChannelListItem(ch, unread[ch.ID], ch.ID == active), "")
+	}
 }
 
 // renderChannelTitle sets the message view title to the active channel name.
@@ -802,6 +865,38 @@ func formatTeamChatMessage(msg teamchat.Message) string {
 		line += fmt.Sprintf("\n   [gray]+ attachment: %s[white]", tview.Escape(att.FileName))
 	}
 	return line
+}
+
+// formatChannelListItem renders a channel list label with its unread count.
+// The active channel never shows a count: it is on screen and the page marks
+// it read, so a server count that lags the mark-read call is hidden. Pure and
+// unit-testable.
+func formatChannelListItem(ch teamchat.Channel, unread int, active bool) string {
+	label := "# " + tview.Escape(ch.Name)
+	if active || unread <= 0 {
+		return label
+	}
+	count := strconv.Itoa(unread)
+	if unread > 99 {
+		count = "99+"
+	}
+	return fmt.Sprintf("[yellow::b]%s (%s)[-::-]", label, count)
+}
+
+// sameUnreadCounts reports whether two unread count maps show the same
+// counts. A missing key and a zero count are equivalent.
+func sameUnreadCounts(a, b map[string]int) bool {
+	for k, v := range a {
+		if v != b[k] {
+			return false
+		}
+	}
+	for k, v := range b {
+		if v != a[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // parseSearchCommand recognizes "/search <query>" input. Pure and

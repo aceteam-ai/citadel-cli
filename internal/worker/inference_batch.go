@@ -58,7 +58,7 @@ type InferenceConcurrency struct {
 //   - vllm: continuous batching is always on, so a small fixed default is safe
 //     on any card; raise it per node once the engine's max sequences and KV
 //     budget are known.
-//   - llamacpp / bonsai / basalt: the server runs one request at a time unless it was
+//   - llamacpp / llamampere / bonsai / basalt: the server runs one request at a time unless it was
 //     started with parallel slots, and Citadel does not start it with any, so
 //     the default is 1 (the single-job lane). Configure the limit to match the
 //     server's --parallel value.
@@ -67,10 +67,11 @@ type InferenceConcurrency struct {
 // completions path today; it stays on the single-job lane until it has a chat
 // path.
 var defaultBatchedConcurrency = map[string]int{
-	"vllm":     4,
-	"llamacpp": 1,
-	"bonsai":   1,
-	"basalt":   1,
+	"vllm":       4,
+	"llamacpp":   1,
+	"llamampere": 1,
+	"bonsai":     1,
+	"basalt":     1,
 }
 
 // maxBatchedConcurrency caps any configured limit so a typo cannot open an
@@ -254,4 +255,12 @@ func withBatchedSlot(ctx context.Context) context.Context {
 func holdsBatchedSlot(ctx context.Context) bool {
 	v, _ := ctx.Value(batchedSlotKey{}).(bool)
 	return v
+}
+
+// inferenceCancellable reports whether the platform's cancel flag stops this
+// job mid-execution: a batched-lane job, or any llm_inference job wherever it
+// runs (citadel-cli#1571), so a turn the platform cut off frees its slot
+// instead of generating on.
+func inferenceCancellable(ctx context.Context, job *Job) bool {
+	return holdsBatchedSlot(ctx) || job.Type == JobTypeLLMInference
 }

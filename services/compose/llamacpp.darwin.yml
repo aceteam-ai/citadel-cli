@@ -33,6 +33,12 @@ services:
   llamacpp:
     image: ghcr.io/ggml-org/llama.cpp:server-b13499@sha256:1643806f19c11bb7fbc84716d09ca3a7ee66b39b944e53d05e84e7e8d04340c6
     container_name: citadel-llamacpp
+    # Manifest memory_limit (citadel-cli#2171) caps the container's RAM with
+    # no swap: both keys read the same value, so the engine can only fail
+    # itself. Citadel injects the variable at every compose up (empty when
+    # unset), and 0 means no limit. services/memory_limit.go owns the rule.
+    mem_limit: ${CITADEL_LLAMACPP_MEM_LIMIT:-0}
+    memswap_limit: ${CITADEL_LLAMACPP_MEM_LIMIT:-0}
     ports:
       - "${CITADEL_LLAMACPP_BIND:-127.0.0.1}:${CITADEL_LLAMACPP_HOST_PORT}:8080"
     volumes:

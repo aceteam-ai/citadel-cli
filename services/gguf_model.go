@@ -28,8 +28,9 @@ import (
 // ggufModelEngines are the engines whose served model is a GGUF file under
 // their model store (EngineCacheDirs family CacheFamilyGGUFDir).
 var ggufModelEngines = map[string]bool{
-	"llamacpp": true,
-	"bonsai":   true,
+	"llamacpp":   true,
+	"llamampere": true,
+	"bonsai":     true,
 }
 
 // IsGGUFModelEngine reports whether name serves a GGUF file selected by a path
@@ -121,7 +122,9 @@ func GGUFScopeKey(rel string) string {
 // A reference with an absolute path, a ".." segment or a charset outside the
 // accepted set is ErrGGUFInvalidRef. Every file access goes through os.Root, so
 // a symlink leaving the store is refused (ErrGGUFOutsideStore) rather than
-// followed. mmproj (vision projector) files are never candidates.
+// followed. mmproj (vision projector) files are never candidates, and a draft
+// model or embedding side file is set aside when a main model also matches
+// (PreferMainGGUF).
 func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string) (string, error) {
 	name, quant, err := ParseGGUFRef(ref)
 	if err != nil {
@@ -201,7 +204,7 @@ func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string
 		}
 		return out
 	}
-	matches := pick(units)
+	matches := PreferMainGGUF(pick(units), func(u ggufUnit) string { return u.rel })
 
 	switch len(matches) {
 	case 0:
@@ -222,6 +225,35 @@ func ResolveGGUFModel(storeDir, ref string, repoFiles func(name string) []string
 	}
 	return "", fmt.Errorf("%w: %q matches %d models: %s%s; send <repo>:<QUANT> (for example %q) or an allow_patterns filter, or give the exact file path",
 		ErrGGUFAmbiguous, ref, len(list), strings.Join(shown, ", "), more, name+":Q4_K_M")
+}
+
+// PreferMainGGUF drops companion files (a dflash draft model, a per-layer
+// embedding file) from items when something else matches too, so a repo that
+// ships its drafter beside the model still resolves by repo id
+// (aceteam-ai/citadel-cli#2612). When only companions match, items is returned
+// unchanged: naming one still works.
+func PreferMainGGUF[T any](items []T, rel func(T) string) []T {
+	var main []T
+	for _, it := range items {
+		if !isGGUFCompanion(rel(it)) {
+			main = append(main, it)
+		}
+	}
+	if len(main) == 0 {
+		return items
+	}
+	return main
+}
+
+// isGGUFCompanion reports whether the file name carries a `ple` or `dflash`
+// token (upstream writes qwen4_ple_q8_0.gguf and Model-Dflash2-Q5_K_M.gguf).
+func isGGUFCompanion(rel string) bool {
+	for _, tok := range strings.FieldsFunc(strings.ToLower(path.Base(rel)), func(r rune) bool { return strings.ContainsRune("-_.", r) }) {
+		if tok == "ple" || strings.HasPrefix(tok, "dflash") {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseGGUFRef validates ref and splits an optional ":quant" suffix. It is the

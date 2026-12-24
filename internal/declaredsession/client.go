@@ -73,6 +73,17 @@ func (c *Client) Status(ctx context.Context) (State, error) {
 	return *reply.State, nil
 }
 
+// Viewers counts attached clients. A holder older than this op closes the
+// connection instead of answering, so call it last and treat an error as
+// unknown.
+func (c *Client) Viewers(ctx context.Context) (int, error) {
+	reply, err := c.request(ctx, frame("viewers"))
+	if err != nil || reply.Op != "viewers" || reply.Viewers == nil || *reply.Viewers < 0 {
+		return 0, ErrProtocol
+	}
+	return *reply.Viewers, nil
+}
+
 func (c *Client) lifecycle(ctx context.Context, op, expected string) error {
 	if expected != c.hello.Incarnation {
 		return ErrConflict
