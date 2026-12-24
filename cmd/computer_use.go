@@ -51,7 +51,7 @@ func newPermissionComputerUseCommand(dir func() string) *cobra.Command {
 func newComputerUseCommand(dir func() string) *cobra.Command {
 	root := &cobra.Command{Use: "computer-use", Short: "Register and check computer-use guest targets"}
 	target := &cobra.Command{Use: "target", Short: "Manage operator-prepared guest targets"}
-	root.AddCommand(target)
+	root.AddCommand(target, newComputerUseRunCommand(dir))
 
 	var t computeruse.Target
 	var pin string
