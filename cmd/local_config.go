@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -326,8 +327,13 @@ func parseOrderedObject(data []byte) (*orderedObject, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	// dec.More() reports false when the next token is `}` or `]` even at the
+	// top level, so read the next token explicitly: {"a":1}} is garbage, not
+	// a JSON document (#1585).
+	if _, err := dec.Token(); err == nil {
 		return nil, errors.New("trailing data after the JSON object")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, err
 	}
 	return o, nil
 }
@@ -448,7 +454,10 @@ func mergeJSON(path string, old []byte, keys []string, want map[string]any, conf
 	return out.Bytes(), nil
 }
 
-// inlineMCPServers matches a top-level `mcp_servers = { ... }` assignment.
+// inlineMCPServers conservatively finds an mcp_servers assignment. The parsed
+// document must also have a top-level mcp_servers table before it can block a
+// merge. A text match inside a string or another table may refuse a safe
+// merge, but missing an inline table could leave Codex with invalid TOML.
 var inlineMCPServers = regexp.MustCompile(`(?m)^[ \t]*(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=`)
 
 // mergeTOML parses the Codex config, so an existing citadel server in any TOML
@@ -1053,7 +1062,17 @@ func olderInstalledCommandWarning(command string, env harnessEnv) string {
 func detectHarnessConfigs(env harnessEnv) []harnessConfigStatus {
 	exists := func(p string) bool {
 		fi, err := os.Stat(p)
-		return err == nil && fi.Mode().IsRegular()
+		if err == nil && fi.Mode().IsRegular() {
+			return true
+		}
+		// A bare command may rely on PATH (the docs' `citadel` entry);
+		// exec.LookPath resolves it the way a shell would (#1585).
+		if !filepath.IsAbs(p) {
+			if _, err := exec.LookPath(p); err == nil {
+				return true
+			}
+		}
+		return false
 	}
 	var out []harnessConfigStatus
 	for _, h := range harnesses {
