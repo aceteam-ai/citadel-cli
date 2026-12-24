@@ -62,3 +62,35 @@ func TestCobrowseProfilePINIsRemovedFromRetainedCopies(t *testing.T) {
 		t.Fatal("redaction must not mutate the in-flight payload")
 	}
 }
+
+// TestCobrowseSealedEnvelopesAreRemovedFromRetainedCopies: the sealed start
+// envelopes (citadel-cli#2595) are ciphertext but are dropped like the pin.
+func TestCobrowseSealedEnvelopesAreRemovedFromRetainedCopies(t *testing.T) {
+	const unlock = `{"v":1,"ct":"synthetic-sealed-unlock-envelope"}`
+	const share = `{"v":1,"ct":"synthetic-sealed-share-envelope"}`
+	payload := map[string]any{SealedUnlockKey: unlock, SealedShareKey: share, "action": "start", "profile": "work"}
+	if !HasPasscode(payload) {
+		t.Fatal("sealed envelopes must count as secret fields")
+	}
+	got := Payload("COBROWSE_SESSION", payload)
+	if _, ok := got[SealedUnlockKey]; ok {
+		t.Fatalf("retained payload kept sealed_unlock: %#v", got)
+	}
+	if _, ok := got[SealedShareKey]; ok || got["profile"] != "work" {
+		t.Fatalf("retained payload = %#v", got)
+	}
+	for _, secret := range []string{unlock, share} {
+		for _, text := range []string{
+			Text("COBROWSE_SESSION", payload, "failed: "+secret),
+			Error("COBROWSE_SESSION", payload, errors.New("bad "+secret)).Error(),
+			FailureData("COBROWSE_SESSION", payload, errors.New("bad "+secret), nil)["error"].(string),
+		} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("retained text kept an envelope: %q", text)
+			}
+		}
+	}
+	if payload[SealedUnlockKey] != unlock || payload[SealedShareKey] != share {
+		t.Fatal("redaction must not mutate the in-flight payload")
+	}
+}
