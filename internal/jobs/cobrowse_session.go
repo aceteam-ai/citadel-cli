@@ -74,6 +74,9 @@ const (
 	CobrowseSessionActionSetViewport   = "set_viewport"
 	CobrowseSessionActionExtract       = "extract"
 	CobrowseSessionActionFormSchema    = "form_schema"
+	// CobrowseSessionActionSnapshot lists the page's visible controls, headings
+	// and text (platform.SnapshotV1).
+	CobrowseSessionActionSnapshot = "snapshot"
 	// CobrowseSessionActionFill fills up to 50 fields in one job
 	// (platform.BatchFillV1); see parseFillAction for the payload.
 	CobrowseSessionActionFill = "fill"
@@ -171,8 +174,8 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema:
-		if action == CobrowseSessionActionFormSchema && target != "" {
+	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema, CobrowseSessionActionSnapshot:
+		if (action == CobrowseSessionActionFormSchema || action == CobrowseSessionActionSnapshot) && target != "" {
 			return nil, fmt.Errorf("target_id is not supported for %s", action)
 		}
 		if id != "" && tracked {
@@ -267,7 +270,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
-		features = append(features, platform.BatchFillV1)
+		features = append(features, platform.BatchFillV1, platform.SnapshotV1)
 		out := map[string]any{}
 		out["profile_isolation"] = platform.ProfileIsolation()
 		out["features"] = h.sealedCapabilities(ctx, out, features)
@@ -322,6 +325,20 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(schema)
+
+	case CobrowseSessionActionSnapshot:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("snapshot requires a 'session_id' field")
+		}
+		if job.Payload["frame"] != "" {
+			return nil, fmt.Errorf("frame is not supported for snapshot")
+		}
+		snapshot, err := mgr.Snapshot(id)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(snapshot)
 
 	case CobrowseSessionActionListDownloads:
 		id := job.Payload["session_id"]

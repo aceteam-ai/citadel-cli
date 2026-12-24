@@ -355,6 +355,15 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`CobrowseSessionManager.Snapshot` owns the visible-page read (`action=snapshot`, status `snapshot`,
+`platform.SnapshotV1`, `docs/cobrowse-snapshot.md`). `perceivableTextScript` decides which text a person
+could see and fails closed (unprovable contrast, filters and clip paths count as hidden); reuse it for any
+new page read an agent gets, and do not return ids, classes or tag names, which are page-chosen text nobody
+sees. Field contents are never walked, so no value can leak through a name. `readMainFrame` is the shared
+isolated-world read with the page and driver fence after every await; `FormSchema` uses it too. The bounds
+are enforced in the page and again in `decodePageNodes`. `extract` and `page_text` do not use this filter
+yet (#2518). `runSnapshotRealBrowser` pins the hidden-text cases on Linux and Windows.
+
 `containersession.Runner` owns a declared session that runs as one container plus an
 engine-managed named volume (#1533, #1165 S1; `Declaration.IsContainer` selects it). The
 `aceteam.session*` labels (`RecordFromLabels` validates them, failing closed on a volume that is
