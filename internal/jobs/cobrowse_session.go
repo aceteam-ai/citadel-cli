@@ -261,6 +261,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		return h.recoverJob(action, job, mgr)
 	}
 
+	expectedSite, err := parseExpectedSite(action, job.Payload)
+	if err != nil {
+		return nil, err
+	}
+
 	switch action {
 	case "capabilities":
 		features := []string{"viewport", "egress_guard", "cobrowse.form_schema.v1"}
@@ -508,6 +513,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		opts.Frame = job.Payload["frame"]
+		opts.ExpectedSite = expectedSite
 		st, err := mgr.TypeWith(id, text, opts)
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
@@ -532,7 +538,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if id == "" || selector == "" || (value == "" && label == "") || (value != "" && label != "") {
 			return nil, fmt.Errorf("select requires session_id, selector, and exactly one of value or label")
 		}
-		selected, err := mgr.SelectFrame(id, job.Payload["frame"], selector, value, label)
+		selected, err := mgr.SelectOnSite(id, job.Payload["frame"], selector, value, label, expectedSite)
 		if err != nil {
 			return nil, err
 		}
@@ -543,7 +549,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if err != nil {
 			return nil, err
 		}
-		st, err := mgr.KeyWith(id, key, modifiers)
+		st, err := mgr.KeyOnSite(id, key, modifiers, expectedSite)
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
@@ -569,7 +575,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if job.Payload["selector"] == "" && !hasCoords {
 			return nil, fmt.Errorf("scroll requires selector or both x and y")
 		}
-		st, err := mgr.Scroll(id, job.Payload["selector"], x, y, dx, dy)
+		st, err := mgr.ScrollOnSite(id, job.Payload["selector"], x, y, dx, dy, expectedSite)
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
@@ -1052,6 +1058,29 @@ func parseTypeAction(payload map[string]string) (string, string, platform.TypeOp
 		return "", "", opts, fmt.Errorf("type requires a 'text' field (empty text is allowed only with clear)")
 	}
 	return id, text, opts, nil
+}
+
+// parseExpectedSite reads the optional expected_site of type, select, key and
+// scroll. A present value must be a site key. The other actions that put input
+// or files into the page have their own fence or none, so they refuse the field
+// instead of running unfenced for a caller that asked for one. An action that
+// sends the page no input (status, set_viewport) ignores it.
+func parseExpectedSite(action string, payload map[string]string) (string, error) {
+	site, present := payload["expected_site"]
+	if !present {
+		return "", nil
+	}
+	switch action {
+	case CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll:
+	case CobrowseSessionActionClick, CobrowseSessionActionFill, CobrowseSessionActionNavigate, CobrowseSessionActionSetFileInput:
+		return "", fmt.Errorf("expected_site is not supported for %s", action)
+	default:
+		return "", nil
+	}
+	if !browserurl.ValidExpectedSite(site) {
+		return "", platform.ErrExpectedSiteInvalid
+	}
+	return site, nil
 }
 
 // parseKeyAction validates a key payload: session_id, key, and the optional

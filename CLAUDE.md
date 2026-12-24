@@ -345,6 +345,19 @@ confirmation. Status `input_edit` (`InputEditV1`, non-tracking sessions only, li
 is the marker a caller checks first. Local mode does not pass the new fields.
 `TestCobrowseRealBrowserTypeEdit` pins it on Linux and Windows.
 
+`browserurl.SiteKey` owns the site key and `treeOnSite` the `expected_site` fence on `type`, `select`,
+`key` and `scroll` (#2655): the page's site, read from `Page.getFrameTree` on the action's own page
+connection (so a tab action checks its tab), must equal the key right before the input. The top document
+counts, also for an action in an iframe. Another site or an unreadable page is `ErrTargetChanged` unchanged
+with no input sent, even when the edit already moved focus; `offSiteRefusal` maps an edit step that a
+redirect broke to the same refusal. In a bound edit the site and `loaderId` come from one tree read in
+`verifyBound`, before the element verify. `SelectOnSite` sets the option from an isolated world that dies
+with its document. One round trip remains between the last read and an unbound input. The platform computes
+the same key, so change `SiteKey` only together with it (`TestSiteKey` pins the rules). `parseExpectedSite`
+refuses an empty or malformed value, and refuses the field on `click`, `fill`, `navigate` and
+`set_file_input`, which do not enforce it. Status `write_site_fence` (`WriteSiteFenceV1`, every session) is
+the marker a caller checks first. `TestExpectedSiteFence*` and the `RealBrowserSiteFence` tests pin it.
+
 `CobrowseSessionManager.Fill` owns the one-job batch fill (`action=fill`, status `batch_fill`,
 `platform.BatchFillV1`): fields run in order on one pinned page and one connection, text through the
 same `actionRun.typeEdit` as `TypeWith`, and every field must still be on the document the batch began
