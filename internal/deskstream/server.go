@@ -152,6 +152,15 @@ func (s *Server) RemoveListener(ln net.Listener) {
 	}
 }
 
+// liveServers counts the Servers in this process that are currently running.
+// Serving reads it so the node's heartbeat advertises H.264 only while a
+// stream server is actually listening, not merely when one could start.
+var liveServers atomic.Int64
+
+// Serving reports whether at least one H.264 stream Server in this process is
+// running.
+func Serving() bool { return liveServers.Load() > 0 }
+
 // Start begins accepting H.264 stream connections.
 func (s *Server) Start() error {
 	s.mu.Lock()
@@ -190,6 +199,7 @@ func (s *Server) Start() error {
 	}
 
 	s.running = true
+	liveServers.Add(1)
 	extras := append([]net.Listener(nil), s.extraListeners...)
 	httpServer := s.httpServer
 	s.mu.Unlock()
@@ -220,6 +230,7 @@ func (s *Server) Stop() {
 		return
 	}
 	s.running = false
+	liveServers.Add(-1)
 	httpServer := s.httpServer
 	s.httpServer = nil
 	s.mu.Unlock()
