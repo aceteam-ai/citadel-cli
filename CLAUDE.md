@@ -698,6 +698,15 @@ replaces a saved "off", and it refuses a copy that cannot update itself.
 `TestNodePermissionGrantHasNoMCPPath` pins that no MCP path reaches them. Tests:
 `cmd/local_setup_actions_test.go`.
 
+Pause and Resume on the AceTeam card (#2137, first slice) are
+`cmd.pauseSetupWorker` and `cmd.resumeSetupWorker`; neither changes sign-in
+autostart. Unlike `startSetupWorker`, Resume needs no offer from this page
+session, so it works on a later visit, but it still refuses unless the PC is
+registered, `setupPostureHolds` and the worker's state is known, and it releases
+the page's own network connection first. Tests:
+`cmd/local_setup_worker_control_test.go`,
+`internal/localviewer/setup_worker_control_ui_test.go`.
+
 The co-browse-only posture of a setup-page PC (#1867 C5) is
 `cmd.writeSetupPosture`, run by `setupEnroller` only after a successful
 enrollment (and by the page's Retry): every surface off, services/SSH/provision

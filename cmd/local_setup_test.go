@@ -188,6 +188,12 @@ func newSetupFixture(t *testing.T, updates ...*setupUpdateDeps) *setupFixture {
 		releaseNetwork:  func() error { return nothing },
 		enableAutostart: func() error { return nothing },
 		start:           func(context.Context) error { return nothing },
+		stop:            func() error { return nothing },
+		state: func() *localviewer.SetupWorker {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.workerView
+		},
 	}
 	// The default enrollment never touches the network: it reports a code
 	// and waits to be canceled.
@@ -305,6 +311,17 @@ func TestSetupRoutesAreGuarded(t *testing.T) {
 		{"passcode cross-site", "POST", "/api/node-passcode", `{"confirm":true,"passcode":"2468"}`, with("Sec-Fetch-Site", "cross-site"), true},
 		{"worker start with foreign origin", "POST", "/api/setup/worker/start", `{"confirm":true}`, with("Origin", "http://attacker.test"), true},
 		{"worker start without bearer", "POST", "/api/setup/worker/start", `{"confirm":true}`, with("X-Citadel-CSRF", ""), true},
+		// Pause and Resume (#2137).
+		{"worker pause without cookie", "POST", "/api/setup/worker/pause", `{"confirm":true}`, f.good(), false},
+		{"worker pause without bearer", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("X-Citadel-CSRF", ""), true},
+		{"worker pause with foreign origin", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("Origin", "http://attacker.test"), true},
+		{"worker pause without origin", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("Origin", ""), true},
+		{"worker pause cross-site", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("Sec-Fetch-Site", "cross-site"), true},
+		{"worker resume without cookie", "POST", "/api/setup/worker/resume", `{"confirm":true}`, f.good(), false},
+		{"worker resume without bearer", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("X-Citadel-CSRF", ""), true},
+		{"worker resume with foreign origin", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("Origin", "http://attacker.test"), true},
+		{"worker resume without origin", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("Origin", ""), true},
+		{"worker resume cross-site", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("Sec-Fetch-Site", "cross-site"), true},
 		// Small actions (#2140 S2).
 		{"replace without bearer", "POST", "/api/setup/connect/codex", replace, with("X-Citadel-CSRF", ""), true},
 		{"replace cross-site", "POST", "/api/setup/connect/codex", replace, with("Sec-Fetch-Site", "cross-site"), true},

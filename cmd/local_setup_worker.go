@@ -17,6 +17,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"os/exec"
 	"time"
@@ -75,6 +76,11 @@ type setupWorkerDeps struct {
 	enableAutostart func() error
 	start           func(ctx context.Context) error
 	keepUpdated     func() localviewer.SetupStep
+	// stop and state are Pause and Resume's seams (local_setup_worker_control.go):
+	// stop ends the worker without touching autostart, and state reads it (nil
+	// when not known).
+	stop  func() error
+	state func() *localviewer.SetupWorker
 }
 
 // startSetupWorker keeps this PC available. It refuses before any step unless
@@ -167,6 +173,14 @@ func productionSetupWorkerDeps(goos, exe string, offered func() bool) setupWorke
 			}
 			return err
 		},
+		stop: func() error {
+			dir, err := userWorkerNodeDir()
+			if err != nil {
+				return err
+			}
+			return stopUserWorker(dir, userWorkerStopTimeout, io.Discard)
+		},
+		state: func() *localviewer.SetupWorker { return productionSetupWorkerState(goos, exe) },
 	}
 }
 
@@ -183,5 +197,7 @@ func darwinSetupWorkerDeps(exe string, offered func() bool) setupWorkerDeps {
 		releaseNetwork:  network.Disconnect,
 		enableAutostart: func() error { return service.EnableUserAutostart(exe) },
 		start:           service.StartUserWorker,
+		stop:            service.StopUserWorker,
+		state:           func() *localviewer.SetupWorker { return productionSetupWorkerState("darwin", exe) },
 	}
 }

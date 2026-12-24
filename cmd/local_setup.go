@@ -384,6 +384,17 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 			return startSetupWorker(deps)
 		})
 	}
+	if d.worker != nil {
+		// Pause and Resume need no offer from this page session; resume's own
+		// checks decide (local_setup_worker_control.go).
+		noOffer := func() bool { return false }
+		setup.PauseWorker = exclusive(func() (localviewer.SetupActionResult, error) {
+			return pauseSetupWorker(d.worker(noOffer))
+		})
+		setup.ResumeWorker = exclusive(func() (localviewer.SetupActionResult, error) {
+			return resumeSetupWorker(d.worker(noOffer))
+		})
+	}
 	if d.updates != nil {
 		setup.UpdateState = d.updates.view
 		setup.DisableAutoUpdate = exclusive(d.updates.turnOff)
