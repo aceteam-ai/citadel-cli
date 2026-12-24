@@ -1392,6 +1392,10 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 		return fmt.Errorf("config verification failed after write: %w", err)
 	}
 
+	// Record which machine this credential belongs to, so a later copy of the
+	// disk on another machine is detectable (citadel-cli#2432).
+	recordEnrollmentMachine(globalConfigDir, time.Now())
+
 	// Fix ownership of the node config dir after a successful write (citadel-cli
 	// #878, follow-up to #845/#877): when this runs as root (e.g. `sudo citadel
 	// init` re-auth in the NetChoiceVerified branch, where Connect() is NOT
