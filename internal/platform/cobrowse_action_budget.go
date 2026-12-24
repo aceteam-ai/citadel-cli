@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/gorilla/websocket"
 )
 
@@ -236,7 +237,7 @@ func openCDPConnWithLifetime(dialCtx, lifetimeCtx context.Context, p pin) (*cdpC
 			return nil, err
 		}
 	}
-	ws, _, err := websocket.DefaultDialer.DialContext(dialCtx, target.WebSocketDebuggerURL, nil)
+	ws, _, err := cdppipe.Dialer().DialContext(dialCtx, target.WebSocketDebuggerURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CDP dial: %w", err)
 	}

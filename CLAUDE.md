@@ -753,6 +753,18 @@ table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whe
 under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
 Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
 
+`platform.profilePipeRequired` decides whether a saved-profile session is driven over a private pipe
+instead of a loopback TCP port (citadel-cli#2597, Linux only so far). `cdppipe.Broker` owns the pipe and
+serves the usual `/json` and `/devtools` endpoints in memory, so co-browse code still takes an int
+"debug port": a value for which `cdppipe.IsHandle` is true is a broker, is above every TCP port, and is
+reachable only through `cdppipe.DialContext`. New code that dials CDP must use `cdppipe.Dialer` or
+`cdppipe.Transport`, or it fails on a saved profile. There is no TCP fallback: such a session never runs in
+the container and never detaches, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
+`pipeBrowserBinary` starts the browser executable itself because launcher scripts leak the pipe to helpers.
+The browser exits when the pipe closes. `platform.ProfileIsolation` stays `none` until the browser also
+runs as its own user: a process of the node's user can still read the working dir. Root is out of scope.
+`TestCobrowseRealBrowserProfilePipe` is the real-browser acceptance.
+
 `computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
 ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
 refuses), `Append` decides what may be recorded (closed token fields, a path with its query reduced to a hash,
