@@ -17,6 +17,12 @@
 // nodevault.Vault.UnlockAtRest, which refuses any secret below the at-rest
 // threshold (#820): a short access PIN never opens a profile.
 //
+// #820 amendment (citadel-cli#2594): a node profile may instead be keyed by a
+// per-person browser PIN (BrowserPINStore, browserpin.go). That wrap mixes in a
+// 32-byte platform-held share S that is never on disk, so the entropy floor
+// does not apply to it and a PIN of six or more digits is accepted. See
+// docs/cobrowse-browser-pin.md.
+//
 // Design — consume the vault primitive, invent no crypto:
 //
 //   - At use time the caller hands over the passphrase, the vault is unlocked

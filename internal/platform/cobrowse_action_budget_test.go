@@ -45,6 +45,13 @@ type latencyCDP struct {
 	// callHook answers any method before the default empty result; it runs
 	// outside the fake's lock.
 	callHook func(method string, params map[string]any) (map[string]any, bool)
+	// dialogOn makes one CDP call open a native dialog before its reply.
+	dialogOn             string
+	dialogType           string
+	dialogDismissed      bool
+	dialogViewerDecision bool
+	dialogResponseFirst  bool
+	dialogDismissError   bool
 
 	discoveries atomic.Int64
 	dials       atomic.Int64
@@ -161,6 +168,8 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 				}
 				switch {
 				case hooked:
+				case strings.Contains(expr, "const chosen ="):
+					val = map[string]any{"x": 10.0, "y": 10.0, "top": f.scrollY, "left": 0.0, "scrollable": true}
 				case strings.Contains(expr, "window.scrollX"):
 					f.probes++
 					if f.probes == 1 && f.stallFirstProbe > 0 {
@@ -194,6 +203,58 @@ func startLatencyCDP(t *testing.T, mutate func(*latencyCDP)) *latencyCDP {
 			time.Sleep(delay)
 			if f.dropOn[msg.Method] {
 				return
+			}
+			f.mu.Lock()
+			dialog := msg.Method == f.dialogOn && f.dialogOn != ""
+			dialogType := f.dialogType
+			if dialogType == "" {
+				dialogType = "alert"
+			}
+			if dialog {
+				f.dialogOn = ""
+			}
+			f.mu.Unlock()
+			if dialog {
+				f.mu.Lock()
+				viewerDecision := f.dialogViewerDecision
+				responseFirst := f.dialogResponseFirst
+				f.mu.Unlock()
+				if responseFirst && !viewerDecision {
+					_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
+				}
+				if conn.WriteJSON(map[string]any{"method": "Page.javascriptDialogOpening", "params": map[string]any{"type": dialogType, "message": "hidden page content"}}) != nil {
+					return
+				}
+				if viewerDecision {
+					_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
+					continue
+				}
+				var answer struct {
+					ID     int            `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				for {
+					if conn.ReadJSON(&answer) != nil {
+						return
+					}
+					if answer.Method == "Page.handleJavaScriptDialog" {
+						break
+					}
+					_ = conn.WriteJSON(map[string]any{"id": answer.ID, "result": map[string]any{}})
+				}
+				f.mu.Lock()
+				f.dialogDismissed = answer.Method == "Page.handleJavaScriptDialog" && answer.Params["accept"] == false
+				dismissError := f.dialogDismissError
+				f.mu.Unlock()
+				if dismissError {
+					_ = conn.WriteJSON(map[string]any{"id": answer.ID, "error": map[string]any{"message": "dismissal refused"}})
+				} else {
+					_ = conn.WriteJSON(map[string]any{"id": answer.ID, "result": map[string]any{}})
+				}
+				if responseFirst {
+					continue
+				}
 			}
 			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": result})
 		}
@@ -383,6 +444,175 @@ func TestSuccessfulActionReportsDoneAndEffects(t *testing.T) {
 	}
 	if st.URL != f.url {
 		t.Errorf("url %q", st.URL)
+	}
+}
+
+func TestUnattendedNativeDialogDismissesAndReportsIncomplete(t *testing.T) {
+	for _, kind := range []string{"alert", "confirm", "prompt"} {
+		t.Run(kind, func(t *testing.T) {
+			f := startLatencyCDP(t, func(f *latencyCDP) {
+				f.dialogOn = "Input.insertText"
+				f.dialogType = kind
+				f.focus = "textarea"
+			})
+			m, id := newBudgetSession(t, f)
+			st, err := m.Type(id, "sample")
+			ae, ok := AsActionIncomplete(err)
+			if !ok || !errors.Is(err, errNativeDialog) {
+				t.Fatalf("want incomplete native dialog result, got status=%+v err=%v", st, err)
+			}
+			if st.Done == nil || *st.Done || !ae.Effects.Dispatched {
+				t.Fatalf("dialog action reported success or no dispatch: status=%+v effects=%+v", st, ae.Effects)
+			}
+			f.mu.Lock()
+			dismissed := f.dialogDismissed
+			f.mu.Unlock()
+			if !dismissed || f.count("Page.enable") == 0 {
+				t.Fatal("action connection did not subscribe and dismiss the native dialog")
+			}
+		})
+	}
+}
+
+func TestAttachedViewerKeepsNativeDialogDecision(t *testing.T) {
+	f := startLatencyCDP(t, func(f *latencyCDP) {
+		f.dialogOn = "Input.insertText"
+		f.dialogViewerDecision = true
+		f.focus = "textarea"
+	})
+	m, id := newBudgetSession(t, f)
+	if !m.MarkAttached(id) {
+		t.Fatal("could not attach viewer")
+	}
+	_, err := m.Type(id, "sample")
+	if !errors.Is(err, errNativeDialog) {
+		t.Fatalf("want native dialog interruption, got %v", err)
+	}
+	f.mu.Lock()
+	dismissed := f.dialogDismissed
+	f.mu.Unlock()
+	if dismissed {
+		t.Fatal("agent dismissed a viewer-owned dialog")
+	}
+}
+
+func TestExplicitHandoffKeepsNativeDialogDecisionWithoutViewer(t *testing.T) {
+	f := startLatencyCDP(t, func(f *latencyCDP) {
+		f.dialogOn = "Input.insertText"
+		f.dialogViewerDecision = true
+		f.focus = "textarea"
+	})
+	m, id := newBudgetSession(t, f)
+	f.mu.Lock()
+	f.onCall = func(method string, _ map[string]any) {
+		if method == "Input.insertText" {
+			forceHandoff(m, id)
+		}
+	}
+	f.mu.Unlock()
+	_, err := m.Type(id, "sample")
+	if !errors.Is(err, errNativeDialog) && !errors.Is(err, errReadBackNoDriver) {
+		t.Fatalf("want interrupted action after handoff, got %v", err)
+	}
+	if n := f.count("Page.handleJavaScriptDialog"); n != 0 {
+		t.Fatalf("agent sent %d dialog dismissals after explicit handoff without an attached viewer", n)
+	}
+}
+
+func TestNavigateHandoffAfterDialogSubscriptionRefusesDispatch(t *testing.T) {
+	f := startLatencyCDP(t, nil)
+	m, id := newBudgetSession(t, f)
+	f.mu.Lock()
+	f.onCall = func(method string, _ map[string]any) {
+		if method == "Page.enable" {
+			forceHandoff(m, id)
+		}
+	}
+	f.mu.Unlock()
+	_, err := m.Navigate(id, "http://example.test/next")
+	if !errors.Is(err, ErrHandedOff) {
+		t.Fatalf("navigate after handoff = %v, want ErrHandedOff", err)
+	}
+	if n := f.count("Page.navigate"); n != 0 {
+		t.Fatalf("navigation dispatched %d times after handoff", n)
+	}
+}
+
+func TestNavigateHandoffAfterDispatchSkipsFrameRead(t *testing.T) {
+	f := startLatencyCDP(t, nil)
+	m, id := newBudgetSession(t, f)
+	before := f.count("Page.getFrameTree")
+	f.mu.Lock()
+	f.onCall = func(method string, _ map[string]any) {
+		if method == "Page.navigate" {
+			forceHandoff(m, id)
+		}
+	}
+	f.mu.Unlock()
+	st, err := m.Navigate(id, "http://example.test/next")
+	ae, ok := AsActionIncomplete(err)
+	if !ok || errors.Is(err, ErrHandedOff) || !errors.Is(err, errNavigationOutcomeUnknown) || !ae.Effects.Dispatched || !ae.Effects.Unknown {
+		t.Fatalf("navigate after dispatch = %v, want incomplete effect", err)
+	}
+	if st.Done == nil || *st.Done || f.count("Page.navigate") != 1 {
+		t.Fatalf("navigate status=%+v, calls=%d", st, f.count("Page.navigate"))
+	}
+	if n := f.count("Page.getFrameTree"); n != before {
+		t.Fatalf("read frame tree %d times after handoff", n-before)
+	}
+}
+
+func TestDialogDuringPreActionProbeDoesNotDispatchInput(t *testing.T) {
+	f := startLatencyCDP(t, nil)
+	m, id := newBudgetSession(t, f)
+	f.mu.Lock()
+	f.dialogOn = "Runtime.evaluate"
+	f.mu.Unlock()
+	x, y := 4.0, 5.0
+	_, err := m.Click(id, "", &x, &y)
+	if !errors.Is(err, errNativeDialog) {
+		t.Fatalf("want native dialog interruption, got %v", err)
+	}
+	if f.count("Input.dispatchMouseEvent") != 0 {
+		t.Fatal("input was dispatched after a pre-action dialog")
+	}
+}
+
+func TestUnattendedBeforeUnloadCancelsNavigation(t *testing.T) {
+	for _, responseFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(responseFirst), func(t *testing.T) {
+			f := startLatencyCDP(t, nil)
+			m, id := newBudgetSession(t, f)
+			f.mu.Lock()
+			f.dialogOn = "Page.navigate"
+			f.dialogType = "beforeunload"
+			f.dialogResponseFirst = responseFirst
+			f.mu.Unlock()
+			_, err := m.Navigate(id, "http://example.test/next")
+			if !errors.Is(err, errNativeDialog) {
+				t.Fatalf("navigation should report the dismissed dialog, got %v", err)
+			}
+			f.mu.Lock()
+			dismissed := f.dialogDismissed
+			f.mu.Unlock()
+			if !dismissed || f.count("Page.navigate") != 1 {
+				t.Fatalf("navigation retried or left dialog open: dismissed=%v", dismissed)
+			}
+		})
+	}
+}
+
+func TestUnattendedDialogDismissalErrorIsReported(t *testing.T) {
+	f := startLatencyCDP(t, func(f *latencyCDP) {
+		f.dialogOn = "Page.navigate"
+		f.dialogType = "beforeunload"
+		f.dialogResponseFirst = true
+		f.dialogDismissError = true
+	})
+	m, id := newBudgetSession(t, f)
+	_, err := m.Navigate(id, "http://example.test/next")
+	if err == nil || !strings.Contains(err.Error(), "dismiss native browser dialog: CDP error") {
+		t.Fatalf("want dismissal error, got %v", err)
 	}
 }
 
@@ -792,8 +1022,12 @@ func TestHandoffDuringInputSkipsReadBack(t *testing.T) {
 			if ae.Status.Done == nil || *ae.Status.Done {
 				t.Fatalf("status done = %v, want false", ae.Status.Done)
 			}
-			if n := f.count("Runtime.evaluate"); n != 1 {
-				t.Fatalf("%d evaluations; want only the pre-action probe after handoff", n)
+			want := 1
+			if name == "scroll" {
+				want++
+			} // target-container snapshot before the wheel
+			if n := f.count("Runtime.evaluate"); n != want {
+				t.Fatalf("%d evaluations; want %d pre-input reads and none after handoff", n, want)
 			}
 		})
 	}
