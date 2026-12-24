@@ -23,6 +23,7 @@ func declaredLocalOnly(*cobra.Command, []string) {}
 
 type declaredLifecycle interface {
 	Inventory(context.Context) ([]declaredsession.ManagedStatus, error)
+	Report(context.Context) (*declaredsession.Report, error)
 	Status(context.Context, string) (declaredsession.ManagedStatus, error)
 	Start(context.Context, string) (declaredsession.ManagedStatus, error)
 	Stop(context.Context, string) (declaredsession.ManagedStatus, error)
@@ -100,6 +101,10 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 		if action == "list" {
 			use, args = "list", cobra.NoArgs
 		}
+		if action == "status" {
+			// Without a name: the same summary the node's heartbeat carries.
+			use, args = "status [name]", cobra.MaximumNArgs(1)
+		}
 		child := &cobra.Command{
 			Use:  use,
 			Args: args,
@@ -124,6 +129,10 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 				case "list":
 					result, err = manager.Inventory(ctx)
 				case "status":
+					if len(names) == 0 {
+						result, err = manager.Report(ctx)
+						break
+					}
 					result, err = manager.Status(ctx, names[0])
 				case "start":
 					result, err = manager.Start(ctx, names[0])

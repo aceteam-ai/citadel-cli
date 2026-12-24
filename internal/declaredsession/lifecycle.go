@@ -278,6 +278,13 @@ func (h *holder) request(request holderRequest) {
 		request.reply <- holderReply{frame: f}
 		return
 	}
+	if request.frame.Op == "viewers" {
+		count := len(h.viewers)
+		f := frame("viewers")
+		f.Viewers = &count
+		request.reply <- holderReply{frame: f}
+		return
+	}
 	if request.frame.Incarnation != h.state.Incarnation || h.quarantined {
 		request.reply <- holderReply{err: ErrConflict}
 		return

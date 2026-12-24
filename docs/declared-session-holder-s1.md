@@ -142,6 +142,28 @@ commit, refuses when `nix` is not available to this user, and refuses any step
 that could only succeed with elevated rights. It runs the pinned flake reference
 and nothing else, and logs the outcome rather than the build output.
 
+### Resume reference (#1715)
+
+`planClaudeResume` decides the argv for a host `harness: claude-code`
+declaration with no `command_restart` whose command does not already choose a
+conversation (`-r`, `--resume`, `-c`, `--continue`, `--fork-session`, `-p`) and
+names `claude` directly, with no wrapper and no `--`. A command that does choose
+one is covered by the unattended start check (`resumeRefusal`) instead.
+The conversation id is known exactly, never found by scanning transcripts: it is
+the id the command pins with `--session-id`, or one the holder assigns with
+`--session-id` on a fresh start. `SessionStore.WriteResume` makes it durable in
+`resume.json` before the child starts, so a crash cannot leave an older id to be
+resumed. On every later spawn (crash restart, or a holder started after a reboot)
+`claudeTranscriptPresent` checks the one transcript path that id names for the
+declared cwd, under the declared `CLAUDE_CONFIG_DIR` if set. Present: the child starts with `--resume <id>` and `resume_status`
+is `resumed`. Absent: the plain declared command runs under a new id and the
+status is `resume_unavailable`; another session's id is never used. `state.json`
+carries `resume_id` and `resume_status`, which `citadel sessions status` shows,
+and the spawn event carries the same status as its reason.
+
+Not in this slice: Codex and other harnesses, sourcing the id from the
+harness's presence heartbeat, and a heartbeat projection.
+
 ### Durable clean-stop overlay
 
 S1 never rewrites human-edited YAML. A clean on-failure exit writes and syncs a
@@ -150,10 +172,9 @@ declaration revision turns that veto into `config_conflict`; it never silently
 clears the veto. Only an explicit local start/restart may clear it after proving
 the old holder and exact scope gone, under the operator lock.
 
-This overlay provides S1's manual-manager stop behavior. It is not a claim that
-literal `enabled: false` YAML editing or S2 reboot reconciliation is complete.
-Any later reconciler must honor the per-name veto before spawning. Human-editor
-compare-and-swap and automatic YAML rewriting remain outside this slice.
+A natural exit under the `never` policy writes the same marker. The worker
+reconciler honors the per-name veto before spawning; see
+`declared-session-reconcile.md`. Automatic YAML rewriting is not implemented.
 
 Operator, holder-lifetime and short record locks are distinct. A holder does not
 take the operator lock while a manager waits for its stop/readiness response.
@@ -250,7 +271,7 @@ New defensive ceilings are implementation proposals, not hardware evidence:
 Prepared fixtures and ordinary GitHub CI do not prove native scope containment,
 reboot/worker-restart survival, multi-client terminal behavior, signal/process-group
 cleanup, real storage-failure durability or host compatibility. Those acceptance
-gates remain open. S2 worker/reboot reconciliation, S3 attestation/leases, remote
+gates remain open. S3 attestation/leases, remote
 and web attachment, headless execution, fleet migration and service activation
 are not included. The existing console/passcode/remote gates are unchanged.
 
