@@ -5998,6 +5998,18 @@ fails, so an unknown page degrades to `admit_timeout`, never a false
 `denied`; the selectors are English-only and untuned live. Ctx cancellation
 (shutdown/deadline) remains the hard abort described below.
 
+### llm_inference liveness and mid-job cancel (citadel-cli#1571)
+
+`LLMInferenceHandler.startInferenceLiveness` owns the `progress` event an
+llm_inference job publishes while its engine request runs (every
+`inferenceLivenessEvery`): elapsed seconds and, only when the node observes it,
+a phase (`livenessStream` decides it from the writes it forwards). It never
+carries payload content, and it stops before Execute returns, so no tick
+follows the terminal event. `inferenceCancellable` decides which jobs the
+platform's cancel flag stops mid-run (every llm_inference job, batched or not),
+through the same watch, drain and partial-usage `cancelled` terminal as the
+batched lane. Tests: `internal/worker/inference_liveness_test.go`.
+
 ### Retained MEETING_JOIN terminal result (citadel-cli#1553)
 
 `worker.retainsTerminalResult` decides which job types also store their first
