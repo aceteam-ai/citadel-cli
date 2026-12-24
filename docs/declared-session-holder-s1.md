@@ -150,10 +150,9 @@ declaration revision turns that veto into `config_conflict`; it never silently
 clears the veto. Only an explicit local start/restart may clear it after proving
 the old holder and exact scope gone, under the operator lock.
 
-This overlay provides S1's manual-manager stop behavior. It is not a claim that
-literal `enabled: false` YAML editing or S2 reboot reconciliation is complete.
-Any later reconciler must honor the per-name veto before spawning. Human-editor
-compare-and-swap and automatic YAML rewriting remain outside this slice.
+A natural exit under the `never` policy writes the same marker. The worker
+reconciler honors the per-name veto before spawning; see
+`declared-session-reconcile.md`. Automatic YAML rewriting is not implemented.
 
 Operator, holder-lifetime and short record locks are distinct. A holder does not
 take the operator lock while a manager waits for its stop/readiness response.
@@ -250,7 +249,7 @@ New defensive ceilings are implementation proposals, not hardware evidence:
 Prepared fixtures and ordinary GitHub CI do not prove native scope containment,
 reboot/worker-restart survival, multi-client terminal behavior, signal/process-group
 cleanup, real storage-failure durability or host compatibility. Those acceptance
-gates remain open. S2 worker/reboot reconciliation, S3 attestation/leases, remote
+gates remain open. S3 attestation/leases, remote
 and web attachment, headless execution, fleet migration and service activation
 are not included. The existing console/passcode/remote gates are unchanged.
 

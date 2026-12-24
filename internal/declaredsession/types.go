@@ -83,6 +83,8 @@ type Declaration struct {
 	// pinned flake a host-mode session materializes them from. It is optional:
 	// a declaration without it keeps its previous revision bytes and no check.
 	Toolchain *toolchain.Manifest `yaml:"toolchain,omitempty" json:"toolchain,omitempty"`
+	// Class is the optional lane class the control plane counts for placement.
+	Class string `yaml:"class,omitempty" json:"class,omitempty"`
 	// Revision binds one normalized declaration, not unrelated YAML edits.
 	Revision string `yaml:"-" json:"-"`
 }
