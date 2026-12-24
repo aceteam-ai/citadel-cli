@@ -127,6 +127,11 @@ var EngineVariants = EngineVariantTable{
 		TargetLinuxCPU:    {Unsupported: true, Reason: cudaOnlyReason},
 		TargetDarwinCPU:   {Unsupported: true, Reason: cudaOnlyReason},
 	},
+	"llamampere": {
+		TargetLinuxNVIDIA: {ComposeFile: LlamAmpereCompose},
+		TargetLinuxCPU:    {Unsupported: true, Reason: cudaOnlyReason},
+		TargetDarwinCPU:   {Unsupported: true, Reason: cudaOnlyReason},
+	},
 	"basalt": {
 		TargetLinuxNVIDIA: {ComposeFile: BasaltCompose},
 		TargetLinuxCPU:    {Unsupported: true, Reason: cudaOnlyReason},
