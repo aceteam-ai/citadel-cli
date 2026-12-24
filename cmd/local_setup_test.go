@@ -57,6 +57,7 @@ type setupFixture struct {
 	quarantined int
 	disconnect  disconnectDeps
 	worker      setupWorkerDeps
+	workerView  *localviewer.SetupWorker
 }
 
 func newSetupFixture(t *testing.T, updates ...*setupUpdateDeps) *setupFixture {
@@ -111,6 +112,19 @@ func newSetupFixture(t *testing.T, updates ...*setupUpdateDeps) *setupFixture {
 				return nil
 			}
 			return check(dir)
+		},
+		connection: func() localviewer.SetupConnection {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !f.connected {
+				return localviewer.SetupConnection{}
+			}
+			return localviewer.SetupConnection{Registered: true, NodeName: "demo-node", OrgName: "Demo Org"}
+		},
+		workerState: func() *localviewer.SetupWorker {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.workerView
 		},
 		posture: func(dir string) error { return writeSetupPosture(dir, f.meetingDir) },
 		quarantine: func() {
@@ -724,7 +738,7 @@ func TestSetupPollDoesNotProbeOwnerOrAudit(t *testing.T) {
 		checks, _ := collectLocalDoctor(dd)
 		out := make([]localviewer.SetupCheck, len(checks))
 		for i, c := range checks {
-			out[i] = localviewer.SetupCheck(c)
+			out[i] = setupCheck(c)
 		}
 		return out
 	})

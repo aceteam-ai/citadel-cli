@@ -406,14 +406,18 @@ func refuseHeadedOnThisOS(what string) error {
 // cobrowse_discovery.go, because Chrome and Edge are rarely on PATH there.
 func findChromium() (string, error) { return findChromiumForOS() }
 
-// findChromiumOnPath is the historical PATH-only lookup.
+// findChromiumOnPath is the PATH-only lookup in linuxBrowserNames order
+// (user-installed Chrome stable before Chromium). It ignores
+// EnvCobrowseBrowser, so the meeting bot and render builtins are unaffected by
+// a co-browse override; the co-browse runner calls findXvfbCobrowseBrowser.
 func findChromiumOnPath() (string, error) {
-	for _, name := range []string{"google-chrome", "chromium", "chromium-browser", "chrome"} {
-		if isCommandAvailable(name) {
-			return name, nil
-		}
+	p := systemLinuxBrowserProbe()
+	p.getenv = nil
+	info, err := discoverLinuxBrowser(p)
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("no Chromium/Chrome binary found (install google-chrome or chromium)")
+	return info.Path, nil
 }
 
 // FindChromium returns the first available Chromium/Chrome binary. Offline

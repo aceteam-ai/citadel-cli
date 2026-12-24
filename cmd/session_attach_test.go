@@ -302,7 +302,7 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 					switch {
 					case auditedHousekeepingStartupGuard(guard, index, function.Body.List[2]):
 						housekeepingGuardSeen = true
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isHarnessSeatCLI", 2):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isHarnessLocalCLI", 2):
 						seatGuardSeen = true
 					// The CI runner tree (citadel-cli#1536) runs as the CI
 					// account or as root from its unit: no node startup.
@@ -379,21 +379,21 @@ func TestSeatStartupAuditRefusesOtherBypasses(t *testing.T) {
 		index int
 		want  bool
 	}{
-		{"if isHarnessSeatCLI(cmd) { return }", 2, true},
-		{"if isHarnessSeatCLI(cmd) { return }", 1, false},
-		{"if isHarnessSeatCLI(cmd) { return }", 3, false},
+		{"if isHarnessLocalCLI(cmd) { return }", 2, true},
+		{"if isHarnessLocalCLI(cmd) { return }", 1, false},
+		{"if isHarnessLocalCLI(cmd) { return }", 3, false},
 		{"if isHousekeepingReadOnlyCommand(cmd) { return }", 2, false},
-		{"if isHarnessSeatCLI(other) { return }", 2, false},
-		{"if isHarnessSeatCLI(cmd) || other(cmd) { return }", 2, false},
-		{"if isHarnessSeatCLI(cmd) { other(); return }", 2, false},
-		{"if isHarnessSeatCLI(cmd) { return } else { return }", 2, false},
+		{"if isHarnessLocalCLI(other) { return }", 2, false},
+		{"if isHarnessLocalCLI(cmd) || other(cmd) { return }", 2, false},
+		{"if isHarnessLocalCLI(cmd) { other(); return }", 2, false},
+		{"if isHarnessLocalCLI(cmd) { return } else { return }", 2, false},
 	} {
 		file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", "package fixture; func f(){"+profile+";"+tc.guard+"}", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		body := file.Decls[0].(*ast.FuncDecl).Body.List
-		if auditedMetadataStartupGuard(body[1].(*ast.IfStmt), tc.index, body[0], "isHarnessSeatCLI", 2) != tc.want {
+		if auditedMetadataStartupGuard(body[1].(*ast.IfStmt), tc.index, body[0], "isHarnessLocalCLI", 2) != tc.want {
 			t.Fatalf("seat startup audit changed scope: index %d, %s", tc.index, tc.guard)
 		}
 	}

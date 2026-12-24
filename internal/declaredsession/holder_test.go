@@ -817,3 +817,17 @@ func TestPendingLaunchBindsReservedDeclarationAndExactLauncher(t *testing.T) {
 		t.Fatal("newly loaded command replaced the reserved declaration")
 	}
 }
+
+func TestNeverPolicyExitIsDurableButSignalledStopIsNot(t *testing.T) {
+	for _, signalled := range []bool{false, true} {
+		h, records := holderFixture()
+		h.declaration.Restart.Policy = "never"
+		h.stopRequested, h.readEOF = signalled, true
+		if !h.finishCleanup(cleanupResult{exit: Exit{Code: 1}}) {
+			t.Fatal("never policy kept the holder")
+		}
+		if (records.marker == nil) != signalled || h.state.Phase != "stopped" {
+			t.Fatalf("signalled=%v marker=%v phase=%s", signalled, records.marker, h.state.Phase)
+		}
+	}
+}

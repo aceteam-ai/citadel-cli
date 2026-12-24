@@ -41,7 +41,7 @@ import (
 // managedProbeEngineNames lists the managed serving engines the heartbeat's
 // model/health probe iterates. Moved from internal/status's
 // managedProbeEngines (internal/status/engines.go).
-var managedProbeEngineNames = []string{"vllm", "ollama", "llamacpp", "bonsai", "unlimited-ocr", "sglang", "granite-docling"}
+var managedProbeEngineNames = []string{"vllm", "ollama", "llamacpp", "bonsai", "unlimited-ocr", "sglang", "granite-docling", "basalt"}
 
 // idleCapableEngineNames lists the engines with a reliable SCRAPED
 // idle/request signal (currently only vLLM's Prometheus counters). Moved
@@ -86,12 +86,14 @@ var modelEnvVarsByEngine = map[string][]string{
 	"granite-docling": {"GRANITE_DOCLING_MODEL"},
 	"bonsai":          {"BONSAI_MODEL"},
 	"llamacpp":        {"LLAMACPP_MODEL"},
+	"basalt":          {"BASALT_MODEL"},
 }
 
 var defaultModelByEngine = map[string]string{
 	"unlimited-ocr":   "baidu/Unlimited-OCR",
 	"granite-docling": GraniteDoclingModel2B,
 	"bonsai":          "Bonsai-27B-Q1_0.gguf",
+	"basalt":          "Qwen4-35B-A3B-NVFP4.basalt",
 }
 
 var vramEstimateMBByEngine = map[string]int{
@@ -103,8 +105,11 @@ var vramEstimateMBByEngine = map[string]int{
 	// benchmark replaces both with measurements.
 	"granite-docling": 10000,
 	"bonsai":          22000,
-	"llamacpp":        8000,
-	"ollama":          8000,
+	// basalt sizes its expert cache to the free VRAM and keeps the rest in RAM,
+	// so this is a floor that lets it start on a 16 GB card, not a model size.
+	"basalt":   14000,
+	"llamacpp": 8000,
+	"ollama":   8000,
 }
 
 // Granite Docling V2 model ids (citadel-cli#2298). The 2B is the default.
@@ -204,7 +209,7 @@ func ModelVRAMEstimateMB(engineName, model string) int {
 // is one line in each.
 // ---------------------------------------------------------------------------
 
-// roleByEngine declares a role for the engines that have one. The six chat
+// roleByEngine declares a role for the engines that have one. The chat
 // backends are exactly the llm_inference backends (dialectByEngine's keys);
 // unlimited-ocr is served through the same OpenAI chat surface but is a
 // document parser, so its role is RoleDocumentParse.
@@ -214,6 +219,7 @@ var roleByEngine = map[string]Role{
 	"ollama":          RoleChat,
 	"llamacpp":        RoleChat,
 	"bonsai":          RoleChat,
+	"basalt":          RoleChat,
 	"unlimited-ocr":   RoleDocumentParse,
 	"granite-docling": RoleDocumentParse,
 }
