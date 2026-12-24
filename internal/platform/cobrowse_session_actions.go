@@ -452,7 +452,7 @@ func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSes
 func (s *cobrowseSession) effectGapRefusal() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.effectWanted && s.effectGap {
+	if s.effectWanted && (s.effectGap || s.effectWatcher == nil) {
 		if s.effectGapReason != "" {
 			return fmt.Errorf("%w: %s", ErrEffectGuardGap, s.effectGapReason)
 		}

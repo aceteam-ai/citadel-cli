@@ -188,8 +188,10 @@ type CobrowseSessionStatus struct {
 	PageScroll *CobrowseDimensions `json:"page_scroll,omitempty"`
 	// ViewportControl lets older callers detect this node-side action contract.
 	ViewportControl string `json:"viewport_control,omitempty"`
-	// EffectGuard is present only when the opt-in request interceptor is armed.
+	// EffectGuard is standby_v1 before server arming or held_effects_v1 after
+	// interception covers the running browser.
 	EffectGuard      string                    `json:"effect_guard,omitempty"`
+	EffectApprovalID string                    `json:"effect_approval_id,omitempty"`
 	EffectGuardArmed bool                      `json:"effect_guard_armed,omitempty"`
 	EffectGuardGap   bool                      `json:"effect_guard_gap,omitempty"`
 	HeldEffects      []effectguard.HeldRequest `json:"held_effects,omitempty"`
@@ -377,6 +379,9 @@ type cobrowseSession struct {
 	startedAt   time.Time
 	// egress records the proxy mode (set once at launch, guarded by mu).
 	egress            string
+	effectStandby     bool
+	effectApprovalID  string
+	effectProxy       *browserurl.EgressGuard
 	effectWanted      bool
 	downloadDeny      bool
 	effectSites       map[string]struct{}
@@ -692,7 +697,30 @@ func (m *CobrowseSessionManager) startSession(id, startURL string, profile Sessi
 }
 
 func (m *CobrowseSessionManager) startSessionWithEffect(id, startURL string, profile SessionProfile, effectSites map[string]struct{}) (status CobrowseSessionStatus, err error) {
-	return m.startSessionWithOptions(id, startURL, profile, effectSites, false)
+	return m.startSessionWithOptions(id, startURL, profile, effectSites, false, false)
+}
+
+// StartSessionWithEffectStandby starts behind a session proxy without granting
+// any site or skipping any action approval. The browser and its tabs stay alive
+// when a later server-authorized arm installs interception.
+func (m *CobrowseSessionManager) StartSessionWithEffectStandby(startURL string, profile SessionProfile, downloadDeny bool, width, height int) (CobrowseSessionStatus, error) {
+	if width != 0 || height != 0 {
+		if err := ValidateCobrowseViewport(width, height); err != nil {
+			if profile != nil {
+				_ = profile.Close()
+			}
+			return CobrowseSessionStatus{}, notLaunched(err)
+		}
+	}
+	st, err := m.startSessionWithOptions(newSessionID(), startURL, profile, nil, downloadDeny, true)
+	if err != nil || (width == 0 && height == 0) {
+		return st, err
+	}
+	st, err = m.SetViewport(st.ID, width, height)
+	if err != nil {
+		_ = m.Stop(st.ID)
+	}
+	return st, err
 }
 
 // StartSessionWithDownloadDeny arms Chrome's deny policy before the session is
@@ -710,7 +738,7 @@ func (m *CobrowseSessionManager) StartSessionWithDownloadDeny(startURL string, p
 			return CobrowseSessionStatus{}, notLaunched(err)
 		}
 	}
-	st, err := m.startSessionWithOptions(newSessionID(), startURL, profile, effectSites, true)
+	st, err := m.startSessionWithOptions(newSessionID(), startURL, profile, effectSites, true, false)
 	if err != nil || (width == 0 && height == 0) {
 		return st, err
 	}
@@ -721,7 +749,7 @@ func (m *CobrowseSessionManager) StartSessionWithDownloadDeny(startURL string, p
 	return st, err
 }
 
-func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, profile SessionProfile, effectSites map[string]struct{}, downloadDeny bool) (status CobrowseSessionStatus, err error) {
+func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, profile SessionProfile, effectSites map[string]struct{}, downloadDeny, effectStandby bool) (status CobrowseSessionStatus, err error) {
 	if err := ValidateCobrowseURL(startURL); err != nil {
 		if profile != nil {
 			profile.Close()
@@ -773,18 +801,19 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 	}
 
 	s := &cobrowseSession{
-		id:           id,
-		profile:      filepath.Join(m.baseDir, id),
-		startedAt:    time.Now(),
-		state:        SessionLaunching,
-		encProfile:   profile,
-		regDir:       m.sessionRegDir(),
-		generation:   1,
-		tracking:     m.trackTargets,
-		policy:       m.targetPolicy,
-		effectWanted: effectSites != nil,
-		effectSites:  effectSites,
-		downloadDeny: downloadDeny,
+		id:            id,
+		profile:       filepath.Join(m.baseDir, id),
+		startedAt:     time.Now(),
+		state:         SessionLaunching,
+		encProfile:    profile,
+		regDir:        m.sessionRegDir(),
+		generation:    1,
+		tracking:      m.trackTargets,
+		policy:        m.targetPolicy,
+		effectWanted:  effectSites != nil,
+		effectStandby: effectStandby,
+		effectSites:   effectSites,
+		downloadDeny:  downloadDeny,
 	}
 	m.sessions[id] = s
 	// A new session under a handle voids any earlier confirmed-stop evidence
@@ -915,7 +944,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	pipe := profilePipeRequired && s.encProfile != nil
 	s.mu.Unlock()
 	nodePublicOnly := m.egressRequiredNow()
-	guardNeeded := nodePublicOnly || s.effectWanted
+	guardNeeded := nodePublicOnly || s.effectWanted || s.effectStandby
 	// A container session mounts only <session>/profile, so the profile working
 	// copy lives there; everything else stays out of the container's reach.
 	useContainer := false
@@ -989,8 +1018,11 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	launchURL := startURL
 	if guard != nil || s.downloadDeny {
 		launchURL = "about:blank"
-		if enc != nil {
-			// A restored profile could reopen its last tabs before policy setup.
+		// A restored profile could reopen its last tabs before policy setup.
+		// Only a session guarded for standby alone keeps them: its proxy is
+		// open and no download or address policy waits to be armed.
+		standbyOnly := s.effectStandby && !nodePublicOnly && !s.downloadDeny && !s.effectWanted
+		if enc != nil && !standbyOnly {
 			if err := clearSessionRestore(workDir); err != nil {
 				if guard != nil {
 					guard.Close()
@@ -1055,6 +1087,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	s.state = SessionRunning
 	s.persistent = enc != nil
 	if guard != nil {
+		s.effectProxy = guard
 		s.egress = EgressProxyOnly
 		if nodePublicOnly {
 			s.egress = EgressPublicOnly
@@ -1437,9 +1470,12 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	}
 	if s.effectWatcher != nil {
 		st.EffectGuard = "held_effects_v1"
+		st.EffectApprovalID = s.effectApprovalID
 		st.EffectGuardArmed = s.effectWatcher.armed.Load() && !s.effectWatcher.closed.Load() && !s.effectGap
 		st.EffectGuardGap = s.effectGap
 		st.HeldEffects = s.effectWatcher.table.List(time.Now())
+	} else if s.effectStandby {
+		st.EffectGuard = "standby_v1"
 	}
 	if s.networkCaptureLocked() != nil {
 		st.NetworkCapture = NetworkCaptureV1
