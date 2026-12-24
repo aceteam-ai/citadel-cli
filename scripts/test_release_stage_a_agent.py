@@ -8,6 +8,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+import unittest.mock
 
 spec = importlib.util.spec_from_file_location(
     'stage_a_agent', pathlib.Path(__file__).with_name('stage_a_agent.py')
@@ -259,6 +260,25 @@ class AgentTests(unittest.TestCase):
         runs = sorted(logs.iterdir())
         self.assertEqual(len(runs), agent.KEEP_LOGS)
         self.assertLessEqual(runs[-1].stat().st_size, agent.MAX_LOG_BYTES + 32)
+
+    def test_run_logs_opened_together_do_not_collide(self):
+        for _ in range(5):
+            agent.open_run_log(self.state).close()
+        self.assertEqual(len(list((self.state / agent.LOG_DIR).iterdir())), 5)
+
+    def test_run_logs_in_one_clock_tick_do_not_collide(self):
+        fixed = agent.datetime.datetime(2026, 1, 2, tzinfo=agent.datetime.timezone.utc)
+        with unittest.mock.patch.object(agent.datetime, 'datetime') as clock:
+            clock.now.return_value = fixed
+            for _ in range(5):
+                agent.open_run_log(self.state).close()
+        self.assertEqual(len(list((self.state / agent.LOG_DIR).iterdir())), 5)
+
+    def test_pin_digest_refuses_a_linked_directory(self):
+        root = write_tree(pathlib.Path(self.temporary.name) / 'tree')
+        (root / 'scripts/releasesign/linked').symlink_to(root / 'internal/releasesig')
+        with self.assertRaisesRegex(agent.Refused, 'symlink'):
+            agent.pin_digest(root)
 
     def test_pin_digest_covers_pinned_directories(self):
         root = write_tree(pathlib.Path(self.temporary.name) / 'tree')

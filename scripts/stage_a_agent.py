@@ -24,6 +24,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -101,6 +102,10 @@ def pin_digest(root):
         require(base.is_dir() and not base.is_symlink(), 'pinned directory is missing')
         for current, dirs, files in os.walk(base):
             dirs.sort()
+            # os.walk does not descend into a linked directory, so its files
+            # would be missing from the digest without any refusal.
+            require(not any((pathlib.Path(current) / name).is_symlink() for name in dirs),
+                    'pinned directory contains a symlink')
             for name in files:
                 paths.append(str((pathlib.Path(current) / name).relative_to(root)))
     lines = []
@@ -300,7 +305,7 @@ class CappedLog:
     """Write at most MAX_LOG_BYTES, then one truncation notice."""
 
     def __init__(self, path):
-        self.output = open(path, 'xb')
+        self.output = open(path, 'xb')  # noqa: SIM115 - closed by close()
         os.chmod(path, 0o600)
         self.written = 0
         self.truncated = False
@@ -325,8 +330,10 @@ def open_run_log(state):
     logs = state / LOG_DIR
     logs.mkdir(mode=0o700, exist_ok=True)
     private_dir(logs)
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    log = CappedLog(logs / f'run-{stamp}-{os.getpid()}.log')
+    # The timestamp leads so names sort by age for rotation; the random suffix
+    # keeps two runs in one clock tick from colliding on exclusive creation.
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+    log = CappedLog(logs / f'run-{stamp}-{secrets.token_hex(4)}.log')
     runs = sorted(p for p in logs.iterdir() if p.name.startswith('run-'))
     for old in runs[:-KEEP_LOGS]:
         with contextlib.suppress(OSError):
