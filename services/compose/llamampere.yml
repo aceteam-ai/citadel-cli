@@ -16,6 +16,12 @@ services:
     # docs/llamacpp-image-pin.md.
     image: ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.1.2@sha256:5ef214d9f1aa0cbbe2b909a519bfef0f06c80e48741d1d15bd53da074ce413f5
     container_name: citadel-llamampere
+    # Manifest memory_limit (citadel-cli#2171) caps the container's RAM with
+    # no swap: both keys read the same value, so the engine can only fail
+    # itself. Citadel injects the variable at every compose up (empty when
+    # unset), and 0 means no limit. services/memory_limit.go owns the rule.
+    mem_limit: ${CITADEL_LLAMAMPERE_MEM_LIMIT:-0}
+    memswap_limit: ${CITADEL_LLAMAMPERE_MEM_LIMIT:-0}
     # Host port is owned by citadel (services/ports.go). Loopback-only by
     # default: the server has no auth of its own (see llamacpp.yml). `bind: all`
     # in citadel.yaml is the escape hatch (services/bind.go).

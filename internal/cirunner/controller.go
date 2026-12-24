@@ -85,6 +85,9 @@ const (
 	StateUnprovisioned = "unprovisioned"
 	StateRefused       = "refused"
 	StateError         = "error"
+	// StatePaused means a guard holds the role: no new slot is armed and
+	// idle slots are retired, while busy slots finish their job.
+	StatePaused = "paused"
 )
 
 // DefaultDrainDeadline is how long a busy slot may finish its job after the
@@ -109,13 +112,17 @@ type ControllerConfig struct {
 	Supervisor       SupervisorClient
 	Provisioning     func() ProvisionState
 	SessionsDeclared func() (bool, error)
-	OS               string
-	Arch             string
-	Interval         time.Duration
-	DrainDeadline    time.Duration
-	Now              func() time.Time
-	Log              func(format string, args ...any)
-	NewSlotID        func() string
+	// Temperatures samples the sensors the thermal guard reads. It is called
+	// once per pass, only when the policy has a thermal guard, and need only
+	// sample the sensors whose max is set. Nil reads as no sensor at all.
+	Temperatures  func(ThermalGuard) ThermalReading
+	OS            string
+	Arch          string
+	Interval      time.Duration
+	DrainDeadline time.Duration
+	Now           func() time.Time
+	Log           func(format string, args ...any)
+	NewSlotID     func() string
 }
 
 // Snapshot is the controller's view for the heartbeat.
@@ -128,6 +135,7 @@ type Snapshot struct {
 	State             string
 	Provisioning      ProvisionState
 	Slots             []SlotStatus
+	PauseReasons      []PauseReason
 	RecentJobs        []JobFacts
 	LastJobFinishedAt *time.Time
 	LastError         string
@@ -146,6 +154,7 @@ type Controller struct {
 	nudge             chan struct{}
 	tickMu            sync.Mutex
 	disabledResetDone bool
+	thermal           thermalState
 }
 
 // NewController validates cfg.
@@ -170,6 +179,9 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	}
 	if cfg.SessionsDeclared == nil {
 		cfg.SessionsDeclared = func() (bool, error) { return false, nil }
+	}
+	if cfg.Temperatures == nil {
+		cfg.Temperatures = func(ThermalGuard) ThermalReading { return ThermalReading{} }
 	}
 	return &Controller{cfg: cfg, nudge: make(chan struct{}, 1)}, nil
 }
@@ -309,6 +321,18 @@ func (c *Controller) Tick(ctx context.Context) {
 			snap.LastError = "this node declares agent sessions; CI slots run only on dedicated CI nodes"
 		}
 	}
+	var thermal thermalVerdict
+	if want && pol.Thermal != nil {
+		thermal = c.thermal.evaluate(pol.Thermal, c.cfg.Temperatures(*pol.Thermal), c.cfg.Now())
+		if thermal.refuse {
+			want = false
+			snap.State = StateRefused
+			snap.LastError = "the thermal guard is required but no CPU temperature sensor could be read; CI slots refused"
+			snap.PauseReasons = []PauseReason{*thermal.reason}
+		}
+	} else {
+		c.thermal = thermalState{}
+	}
 	if want {
 		c.disabledResetDone = false
 	}
@@ -370,6 +394,19 @@ func (c *Controller) Tick(ctx context.Context) {
 	if !st.Ready {
 		snap.State = StateError
 		snap.LastError = "supervisor refuses slots: " + st.NotReadyReason
+		c.publish(c.withJobs(snap))
+		return
+	}
+
+	if thermal.paused {
+		// Refuse, not kill: busy slots finish; idle registrations go back.
+		for _, s := range st.Slots {
+			if s.StartedAt == nil && s.State != SlotDraining {
+				c.retireOne(ctx, s, "thermal_pause")
+			}
+		}
+		snap.State = StatePaused
+		snap.PauseReasons = []PauseReason{*thermal.reason}
 		c.publish(c.withJobs(snap))
 		return
 	}

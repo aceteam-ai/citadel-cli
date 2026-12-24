@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/desktop"
+	"github.com/aceteam-ai/citadel-cli/internal/heavyslot"
 )
 
 // NodeStatus represents the complete status of a Citadel node.
@@ -89,6 +90,11 @@ type NodeStatus struct {
 	// worker.LaneSnapshot by cmd/work.go's laneActivityFrom (internal/status
 	// cannot import internal/worker); TestLaneShapeParity pins the two shapes.
 	Lanes []LaneActivity `json:"lanes,omitempty"`
+	// HeavyRuns reports the host's heavy slot (citadel-cli#2181): how many
+	// heavy runs may execute at once and the recent finished runs with their
+	// queue wait, peak memory and exit code. Additive/omitempty: nil on a
+	// worker without the provider or a legacy build.
+	HeavyRuns *HeavyRunActivity `json:"heavy_runs,omitempty"`
 	// DocumentParse lists the installed document-parse engines (registry role
 	// document_parse, citadel-cli#2298) with their served model, native output
 	// format and whether each is running, so the platform can route document
@@ -125,6 +131,10 @@ type NodeStatus struct {
 	// nvrHealthFrom (internal/status cannot import internal/nvr);
 	// TestNVRHealthShapeParity pins the two shapes.
 	NVR *NVRHealth `json:"nvr,omitempty"`
+	// Radiology carries the radiology module's cached authenticated Orthanc
+	// health and its bridge state, absent in this slice (citadel-cli#1304).
+	// Fixed tokens only. Additive/omitempty: nil without the module.
+	Radiology *RadiologyHealth `json:"radiology,omitempty"`
 	// Integrations carries the per-integration health of every bridge this node
 	// hosts (citadel-cli#1598). Each entry is integration-health/1 metadata only
 	// (no message text, contacts, numbers, or pairing secrets), plus this node's
@@ -153,7 +163,8 @@ type CIStatus struct {
 	State        string         `json:"state"`
 	Provisioning CIProvisioning `json:"provisioning"`
 	Slots        []CISlot       `json:"slots,omitempty"`
-	// PauseReasons is reserved for the guards slice (S2); S1 never sets it.
+	// PauseReasons names the guards holding the role, with the reading
+	// behind each. Only the thermal guard sets it so far.
 	PauseReasons      []CIPauseReason `json:"pause_reasons,omitempty"`
 	LastJobFinishedAt *time.Time      `json:"last_job_finished_at,omitempty"`
 	// RecentJobs are the last finished jobs (bounded). A job stays listed
@@ -170,7 +181,7 @@ type CIProvisioning struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
-// CIPauseReason is reserved for the S2 guards.
+// CIPauseReason is one guard holding the CI role.
 type CIPauseReason struct {
 	Guard   string     `json:"guard"`
 	Reading string     `json:"reading,omitempty"`
@@ -343,6 +354,16 @@ type LegacyCacheReport struct {
 // VT-text-console mechanism). Later phases may add "pull"/"tui"/"gui".
 type PairingDisplayCapability struct {
 	Surfaces []string `json:"surfaces"`
+}
+
+// HeavyRunActivity is the heartbeat-facing view of the host's heavy slot.
+// Recent is oldest first and bounded by heavyslot.JournalLimit. Reason, when
+// set, says why Recent could not be read; Recent is then empty, which does
+// not mean no heavy run happened.
+type HeavyRunActivity struct {
+	Slots  int             `json:"slots"`
+	Recent []heavyslot.Run `json:"recent,omitempty"`
+	Reason string          `json:"reason,omitempty"`
 }
 
 // LaneActivity is the heartbeat-facing view of one bounded execution lane
@@ -646,11 +667,27 @@ type NodeCapabilities struct {
 	Files   *bool `json:"files,omitempty"`
 	GPU     *bool `json:"gpu,omitempty"`
 
-	// H264 reports whether the node can serve an H.264 desktop video stream over
-	// the mesh (citadel-cli#338): ffmpeg + an H.264 encoder + an X display are
-	// available. Clients use it to choose H.264 streaming and fall back to noVNC
-	// when absent. Additive to the four flags above (aceteam#4250).
+	// H264 reports whether the node is serving an H.264 desktop video stream
+	// over the mesh (citadel-cli#338): ffmpeg, an H.264 encoder and an X display
+	// are available AND this process's stream server is running
+	// (deskstream.Serving). Clients use it to choose H.264 streaming and fall
+	// back to noVNC when absent. Additive to the four flags above (aceteam#4250).
+	// A node that could encode but runs no stream server (citadel work mode)
+	// reports false here (citadel-cli#2440).
 	H264 *bool `json:"h264,omitempty"`
+
+	// H264Capable reports only whether the node could encode H.264 (ffmpeg, an
+	// encoder and an X display), whether or not a stream server is running.
+	// Informational: clients choose H.264 from H264, never from this.
+	H264Capable *bool `json:"h264_capable,omitempty"`
+
+	// H264Gateway reports whether the node serves the H.264 desktop stream
+	// through the HTTPS gateway route /desktop/h264 (citadel-cli#501), the
+	// transport citadel work uses: the node can encode, a gateway-only stream
+	// server is running, and the desktop permission is on. The route takes the
+	// same desktop permission and node passcode as /vnc. Independent of H264,
+	// which describes the raw mesh port only.
+	H264Gateway *bool `json:"h264_gateway,omitempty"`
 
 	// SandboxedModules advertises whether this node can run the generic
 	// sandboxed-module runtime (citadel-cli#1288): a container runtime that can

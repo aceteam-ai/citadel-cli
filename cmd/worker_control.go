@@ -12,7 +12,7 @@ func nodeWorkerControlHandler(opts nodeJobHandlerOpts) *worker.WorkerControlHand
 		OrgID: opts.OrgID, NodeID: opts.NodeID, StateDir: opts.PermissionsDir,
 		Managed: managedByServiceManager,
 		Schedule: func(valid func() bool) (func(), func(), error) {
-			return worker.PrepareWorkerRestart(func() { processExiter(1) }, valid)
+			return worker.PrepareWorkerRestart(func() { exitForIntentionalRestart(1) }, valid)
 		},
 		Log: opts.HandlerLog,
 	})

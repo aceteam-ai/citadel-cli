@@ -44,7 +44,8 @@ var (
 // Bounds on the directory names read to find a pi session. The file name
 // carries a timestamp that the session id does not, so the name is found in a
 // listing instead of being built. Past either bound the lookup fails closed.
-const (
+// They are variables only so a test can lower them; nothing else assigns them.
+var (
 	maxPiDirNames   = 16384
 	maxPiTotalNames = 65536
 )
