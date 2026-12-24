@@ -9,8 +9,10 @@ import (
 )
 
 func TestLocalBasaltRefusals(t *testing.T) {
-	originalCaps, originalVariant := gpuComputeCapsFn, localModelsVariant
-	t.Cleanup(func() { gpuComputeCapsFn, localModelsVariant = originalCaps, originalVariant })
+	originalCaps, originalVariant, originalAlias := gpuComputeCapsFn, localModelsVariant, localModelsAlias
+	t.Cleanup(func() {
+		gpuComputeCapsFn, localModelsVariant, localModelsAlias = originalCaps, originalVariant, originalAlias
+	})
 	gpuComputeCapsFn = func() []string { return []string{"8.6"} }
 
 	localModelsVariant = basaltVariant
@@ -32,5 +34,9 @@ func TestLocalBasaltRefusals(t *testing.T) {
 	localModelsVariant = "vulkan"
 	if err := runLocalBasalt(localModelsRunCmd, pack); err == nil || !strings.Contains(err.Error(), "basalt engine") {
 		t.Errorf("wrong variant error = %v", err)
+	}
+	localModelsVariant, localModelsAlias = "auto", "other-name"
+	if err := runLocalBasalt(localModelsRunCmd, pack); err == nil || !strings.Contains(err.Error(), "--alias") {
+		t.Errorf("alias error = %v", err)
 	}
 }

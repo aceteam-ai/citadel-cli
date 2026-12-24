@@ -54,6 +54,9 @@ func runLocalBasalt(cmd *cobra.Command, model string) error {
 	if localModelsVariant != "auto" && localModelsVariant != basaltVariant {
 		return fmt.Errorf("a .basalt pack runs on the basalt engine, not on %q", localModelsVariant)
 	}
+	if localModelsAlias != "" {
+		return fmt.Errorf("--alias applies to GGUF files only, not to the basalt engine")
+	}
 	root, err := localBasaltRoot()
 	if err != nil {
 		return err
@@ -65,7 +68,7 @@ func runLocalBasalt(cmd *cobra.Command, model string) error {
 	if info, err := os.Stat(server); err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("the basalt engine is not installed; run citadel local models engine install --variant basalt")
 	}
-	return runLocalEngine(cmd, func(ctx context.Context, keyPath string, port int, ready func() error) error {
+	return runLocalEngine(cmd, "", func(ctx context.Context, keyPath string, port int, ready func() error) error {
 		return localmodels.RunWindowsBasalt(ctx, server, model, keyPath, port, cmd.ErrOrStderr(), ready)
 	})
 }

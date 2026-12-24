@@ -15,12 +15,15 @@ import (
 
 // WindowsEngineRunArgs fixes the local server's network and tool posture.
 // The key lives in an owner-only file so it does not appear in process args.
-func WindowsEngineRunArgs(model, keyFile string, port int) ([]string, error) {
-	if model == "" || keyFile == "" || port < 1 || port > 65535 {
+// The alias is the served model id: without it llama-server reports the full
+// file path, which carries the user's folder names into every model list.
+func WindowsEngineRunArgs(model, alias, keyFile string, port int) ([]string, error) {
+	if model == "" || keyFile == "" || port < 1 || port > 65535 || !ValidModelAlias(alias) {
 		return nil, fmt.Errorf("invalid local engine launch settings")
 	}
 	return []string{
 		"--model", model,
+		"--alias", alias,
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(port),
 		"--api-key-file", keyFile,
@@ -35,9 +38,9 @@ func WindowsEngineRunArgs(model, keyFile string, port int) ([]string, error) {
 
 // RunWindowsEngine runs a verified installed binary in the foreground. The
 // command's context owns its lifetime, including interruption by the user.
-func RunWindowsEngine(ctx context.Context, server, model, keyFile string, port int,
+func RunWindowsEngine(ctx context.Context, server, model, alias, keyFile string, port int,
 	output io.Writer, ready func() error) error {
-	args, err := WindowsEngineRunArgs(model, keyFile, port)
+	args, err := WindowsEngineRunArgs(model, alias, keyFile, port)
 	if err != nil {
 		return err
 	}

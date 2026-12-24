@@ -8,7 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
 
@@ -18,6 +20,32 @@ type fakeEffectSession struct {
 	emu       sync.Mutex
 	decisions []string
 	reason    string
+	active    bool
+	offers    []effectguard.ViewerHeldRequest
+}
+
+func (s *fakeEffectSession) HeldEffects(string) HeldEffectMessage {
+	s.emu.Lock()
+	defer s.emu.Unlock()
+	return HeldEffectMessage{
+		Type: HeldEffectType, Active: s.active,
+		Effects: append([]effectguard.ViewerHeldRequest{}, s.offers...),
+	}
+}
+
+func (s *fakeEffectSession) setHeld(active bool, offers ...effectguard.HeldRequest) {
+	viewerOffers := make([]effectguard.ViewerHeldRequest, 0, len(offers))
+	for _, offer := range offers {
+		viewerOffers = append(viewerOffers, effectguard.ViewerHeldRequest{HeldRequest: offer})
+	}
+	s.setViewerHeld(active, viewerOffers...)
+}
+
+func (s *fakeEffectSession) setViewerHeld(active bool, offers ...effectguard.ViewerHeldRequest) {
+	s.emu.Lock()
+	s.active = active
+	s.offers = append([]effectguard.ViewerHeldRequest{}, offers...)
+	s.emu.Unlock()
 }
 
 func (s *fakeEffectSession) DecideHeldEffect(id, effectID string, allow bool) string {
@@ -28,7 +56,79 @@ func (s *fakeEffectSession) DecideHeldEffect(id, effectID string, allow bool) st
 		d = "allow"
 	}
 	s.decisions = append(s.decisions, effectID+":"+d)
+	if s.reason == "" {
+		for i, offer := range s.offers {
+			if offer.EffectID == effectID {
+				s.offers = append(s.offers[:i], s.offers[i+1:]...)
+				break
+			}
+		}
+	}
 	return s.reason
+}
+
+func readHeldEffect(t *testing.T, conn *websocket.Conn) HeldEffectMessage {
+	t.Helper()
+	for {
+		var msg HeldEffectMessage
+		if json.Unmarshal(readText(t, conn), &msg) == nil && msg.Type == HeldEffectType {
+			return msg
+		}
+	}
+}
+
+func TestHeldEffectFramesTrackLiveOffersWithoutViewerControl(t *testing.T) {
+	f := newFakeChrome()
+	defer f.close()
+	sess := &fakeEffectSession{fakeSession: &fakeSession{port: 9222, attachable: true}}
+	ts := newHarness(t, sess, f)
+	conn, _, err := dialViewer(t, ts, "cb-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if first := readHeldEffect(t, conn); first.Active || len(first.Effects) != 0 {
+		t.Fatalf("initial held offer = %+v", first)
+	}
+	id := strings.Repeat("ab", 16)
+	expires := time.Now().Add(2 * time.Minute).UTC()
+	sess.setViewerHeld(true, effectguard.ViewerHeldRequest{
+		HeldRequest: effectguard.HeldRequest{EffectID: id,
+			Summary:   effectguard.Summarize(effectguard.RequestFacts{Method: "POST", URL: "https://example.com/private/path?token=submitted-value", ResourceType: "XHR", HasBody: true}),
+			ExpiresAt: expires},
+		FormFieldNames: []string{"account", "csrf"},
+	})
+	offer := readHeldEffect(t, conn)
+	if !offer.Active || len(offer.Effects) != 1 || offer.Effects[0].EffectID != id || offer.Effects[0].Summary.Method != "POST" ||
+		len(offer.Effects[0].FormFieldNames) != 2 || offer.Effects[0].FormFieldNames[0] != "account" {
+		t.Fatalf("pending held offer = %+v", offer)
+	}
+	if b, err := json.Marshal(offer); err != nil || strings.Contains(string(b), "/private/path") || strings.Contains(string(b), "submitted-value") {
+		t.Fatalf("held offer leaks request content: %s, %v", b, err)
+	}
+	sendEffectDecision(t, conn, id, "deny")
+	var sawResult, sawClear bool
+	for !sawResult || !sawClear {
+		data := readText(t, conn)
+		var result EffectDecisionResult
+		if json.Unmarshal(data, &result) == nil && result.Type == EffectDecisionResultType {
+			if !result.OK || result.Decision != "deny" {
+				t.Fatalf("decision result = %+v", result)
+			}
+			sawResult = true
+		}
+		var cleared HeldEffectMessage
+		if json.Unmarshal(data, &cleared) == nil && cleared.Type == HeldEffectType {
+			if !cleared.Active || len(cleared.Effects) != 0 {
+				t.Fatalf("cleared held offer = %+v", cleared)
+			}
+			sawClear = true
+		}
+	}
+	sess.setHeld(false)
+	if gone := readHeldEffect(t, conn); gone.Active || len(gone.Effects) != 0 {
+		t.Fatalf("unavailable guard offer = %+v", gone)
+	}
 }
 
 func (s *fakeEffectSession) calls() []string {

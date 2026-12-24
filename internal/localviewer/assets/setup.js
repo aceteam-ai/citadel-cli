@@ -135,6 +135,19 @@
     "Audit log": ["The activity log failed its integrity check.", "Show details"],
     "Self-update": ["Citadel can't update itself.", "Show check"],
   };
+  // Page copy by the server's reason code: the sentence, and what to do about it.
+  const REASONS = {
+    policy_blocked: ["Your organization blocks automated browsing in this browser.", "Use a computer or a browser without that policy."],
+    autostart_disabled_by_user: ["Citadel is turned off in this computer's startup settings, so it won't start when you sign in.", "Turn Citadel on under startup apps or login items."],
+    autostart_elsewhere: ["Citadel starts a different copy when you sign in.", "The command to use this copy is below."],
+    autostart_off: ["Citadel isn't set to start when you sign in."],
+    autostart_unknown: ["Citadel couldn't read the sign-in setting."],
+    worker_off: ["No background worker is running."],
+    worker_log_large: ["The worker's log files are large.", "Citadel empties them the next time the worker starts."],
+  };
+  const AUTOSTART = { on: "On", off: "Off", disabled_by_user: "Off in startup settings", elsewhere: "Another copy starts", unknown: "Unknown" };
+  const WORKER_CHECKS = ["Autostart", "Worker", "Worker log"];
+  const toneOf = c => c.tone || (c.status === "FAIL" ? "problem" : c.status === "note" ? "note" : "ok");
   const rowCache = new Map();
   let lastChecks = [];
   let lastState = null;
@@ -147,10 +160,41 @@
     updateStatus();
   };
 
+  function isConnected() {
+    return permissionsAvailable || !!lastState?.connection?.registered || enrollState.stage === "connected" || enrollState.stage === "already";
+  }
+
   function updateEnrollControls() {
-    const connected = permissionsAvailable || enrollState.stage === "connected" || enrollState.stage === "already";
-    $("enroll-start").hidden = !!ACTIVE[enrollState.stage] || connected;
+    const connected = isConnected();
+    const active = !!ACTIVE[enrollState.stage];
+    $("enroll-start").hidden = active || connected;
     $("enroll-intro").hidden = connected;
+    const done = $("enroll-done");
+    done.hidden = !connected || active;
+    if (!done.hidden) {
+      const saved = lastState?.connection || {};
+      const name = enrollState.node_name || saved.node_name;
+      const orgName = enrollState.org_name || saved.org_name;
+      const node = name ? "\"" + name + "\"" : "This PC";
+      const org = orgName ? " in " + orgName : "";
+      setNodeText(done, enrollState.stage === "already" ? node + " is already connected" + org + "." : "Connected: " + node + org + ".");
+    }
+    const worker = lastState?.worker;
+    $("availability").hidden = !(connected && !active && worker);
+    if (worker) {
+      setText("availability-running", worker.running ? "On" : "Off");
+      setText("availability-autostart", AUTOSTART[worker.autostart] || "Unknown");
+    }
+  }
+
+  // The doctor's lines are from the last check. The worker is read on every
+  // poll, so its two lines follow that instead.
+  function liveCheck(c) {
+    const worker = lastState?.worker;
+    if (!worker || (c.what !== "Worker" && c.what !== "Autostart")) return c;
+    if (c.what === "Worker") return { ...c, status: "ok", tone: worker.running ? "ok" : "off", reason: worker.running ? "" : "worker_off" };
+    const tone = { on: "ok", off: "off", unknown: "note" }[worker.autostart] || "attention";
+    return { ...c, status: "ok", tone, reason: worker.autostart === "on" ? "" : "autostart_" + worker.autostart };
   }
 
   function setNodeText(el, value) {
@@ -204,9 +248,10 @@
   }
 
   function updateStatus() {
-    const connected = permissionsAvailable || enrollState.stage === "connected" || enrollState.stage === "already";
-    const checks = lastChecks.filter(c => c.status === "FAIL" && c.what !== "Harness" &&
-      (connected || !["Autostart", "Worker", "Worker log"].includes(c.what)));
+    const connected = isConnected();
+    const checks = lastChecks.filter(c => ["problem", "attention"].includes(toneOf(c)) && c.what !== "Harness" &&
+      (connected || !WORKER_CHECKS.includes(c.what)));
+    const worker = lastState?.worker;
     if (enrollState.posture_retry) checks.push({ what: "Posture", message: enrollState.posture });
     const apps = (lastState?.apps || []).filter(a => a.state !== "not_found");
     const active = !!ACTIVE[enrollState.stage];
@@ -224,7 +269,14 @@
       title = "Almost ready"; summary = "Connect an agent app to start.";
       const app = apps.find(a => a.state === "available");
       if (app) action = ["Connect " + app.title, () => askConnect(app)];
-    } else if (connected) summary = "Your agent apps can use Citadel. This PC is connected to AceTeam.";
+    } else if (connected && worker && !worker.running) {
+      title = "Connected, not available";
+      if (enrollState.stage === "connected" && enrollState.worker_offer) {
+        summary = "AceTeam agents can't use this PC until you make it available.";
+        action = ["Make available", () => $("worker-start").click()];
+      } else summary = "AceTeam agents can't use this PC while its background worker is off.";
+    } else if (connected) summary = worker ? "AceTeam agents can use this PC to browse public websites. Your agent apps work as before." :
+      "Your agent apps can use Citadel. This PC is connected to AceTeam.";
     setText("status-title", title);
     setText("status-summary", summary);
     setText("status-pill", pill);
@@ -239,7 +291,7 @@
     syncRows("attention-list", checks, c => c.what, (row, c) => {
       if (c.what === "Posture") postureRow = row;
       const [message, label] = c.what === "Posture" ? [c.message || "The connection settings could not be saved.", "Try again"] :
-        ATTENTION[c.what] || ["A Citadel check needs attention.", "Show details"];
+        REASONS[c.reason] ? [REASONS[c.reason][0], "Show details"] : ATTENTION[c.what] || ["A Citadel check needs attention.", "Show details"];
       if (!row._message) {
         row._message = document.createElement("span"); row.appendChild(row._message);
         row._button = document.createElement("button"); row.appendChild(row._button);
@@ -247,21 +299,22 @@
       setNodeText(row._message, message + " ");
       setNodeText(row._button, label);
       row._button.onclick = c.what === "Posture" ? () => $("posture-retry").click() :
-        c.what === "Test launch" ? () => $("full-check").click() : () => showDetails($("checks"));
+        c.what === "Test launch" && !REASONS[c.reason] ? () => $("full-check").click() : () => showDetails($("checks"));
     });
   }
 
   function renderChecks(checks) {
-    lastChecks = Array.isArray(checks) ? checks : [];
+    lastChecks = (Array.isArray(checks) ? checks : []).map(liveCheck);
+    $("advanced-autostart").hidden = !lastChecks.some(c => c.reason === "autostart_elsewhere");
     const visible = lastChecks.map((c, index) => ({ ...c, index })).filter(c => c.what !== "Harness");
     syncRows("checks", visible, c => c.what + ":" + c.index, (row, c) => {
       const [title, good, bad, note] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
-      const off = c.status === "note" && ["Autostart", "Worker", "Uploads"].includes(c.what);
-      const word = c.status === "FAIL" ? "Problem" : off ? "Off" : c.status === "note" ? "Note" : "OK";
-      const copy = c.status === "FAIL" ? bad : c.status === "note" && note ? note : good;
+      const tone = toneOf(c);
+      const word = { problem: "Problem", off: "Off", note: "Note", attention: "Note" }[tone] || "OK";
+      const copy = REASONS[c.reason] ? REASONS[c.reason].join(" ") : tone === "problem" ? bad : tone !== "ok" && note ? note : good;
       const value = title + ": " + word + ". " + copy;
       if (row.textContent !== value) row.textContent = value;
-      row.className = c.status === "FAIL" ? "danger" : "";
+      row.className = tone === "problem" ? "danger" : "";
     });
     updateStatus();
   }
@@ -331,6 +384,7 @@
       renderApps(st.apps);
       renderSessions(st);
       $("generic").value = st.generic_entry || "";
+      setText("setup-version", st.version ? "Version " + st.version : "");
       $("setup-updates").hidden = !st.auto_update;
       $("linux-service").hidden = !/Linux/i.test((typeof navigator === "undefined" ? "" :
         navigator.userAgentData?.platform || navigator.platform || ""));
@@ -340,6 +394,7 @@
           st.auto_update.enabled ? "Update automatically: On. A running worker installs signed updates when idle." : "Update automatically: Off.");
         $("setup-updates-off").hidden = !(st.auto_update.available && st.auto_update.enabled);
       }
+      updateEnrollControls();
       updateStatus();
     } catch (e) {
       serverLost = true;
@@ -349,7 +404,11 @@
 
   $("full-check").onclick = async () => {
     $("full-check").disabled = true;
-    try { renderChecks((await api("POST", "/api/setup/doctor", {})).checks); } catch (e) { /* shown by load */ }
+    try {
+      const checks = (await api("POST", "/api/setup/doctor", {})).checks;
+      if (lastState) lastState.checks = checks;
+      renderChecks(checks);
+    } catch (e) { /* shown by load */ }
     $("full-check").disabled = false;
   };
   $("copy").onclick = async () => {
@@ -357,15 +416,17 @@
     try { await navigator.clipboard.writeText($("generic").value); } catch (e) { document.execCommand("copy"); }
   };
   $("copy-report").onclick = async () => {
-    const report = lastChecks.filter(c => c.what !== "Harness").map(c => {
-      const [title, good, bad, note] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
-      return title + ": " + (c.status === "FAIL" ? bad : c.status === "note" && note ? note : good);
-    }).join("\n");
-    await navigator.clipboard.writeText(report);
+    // The report is the one place the doctor's own text is used.
+    const lines = ["Citadel " + (lastState?.version || "unknown version") + " (" + (lastState?.host || "browser") + ")"];
+    for (const c of lastState?.checks || []) lines.push("[" + c.status + "] " + c.what + ": " + (c.detail || ""));
+    const worker = lastState?.worker;
+    if (worker) lines.push("Worker now: " + (worker.running ? "running" : "not running") + ", autostart " + worker.autostart);
+    await navigator.clipboard.writeText(lines.join("\n"));
   };
   $("network-details").onclick = () => showDetails($("network-section"));
   $("copy-enroll").onclick = () => navigator.clipboard.writeText("citadel enroll");
   $("copy-passcode").onclick = () => navigator.clipboard.writeText("citadel passcode set");
+  $("copy-autostart").onclick = () => navigator.clipboard.writeText("citadel worker autostart enable");
   $("copy-service").onclick = () => navigator.clipboard.writeText("citadel service install");
   $("enroll-how").onclick = () => showDetails($("advanced-enroll"));
   $("details-back").onclick = () => {
@@ -438,13 +499,6 @@
       presentedCode = "";
       presentedLink = "";
       clearQR();
-    }
-    const done = $("enroll-done");
-    done.hidden = !(st.stage === "connected" || st.stage === "already");
-    if (!done.hidden) {
-      const node = st.node_name ? "\"" + st.node_name + "\"" : "This PC";
-      const org = st.org_name ? " in " + st.org_name : "";
-      setNodeText(done, st.stage === "connected" ? "Connected: " + node + org + "." : node + " is already connected" + org + ".");
     }
     $("enroll-posture").hidden = st.stage !== "connected" && st.stage !== "already";
     $("enroll-posture-failure").hidden = !st.posture_retry;
@@ -525,7 +579,7 @@
     const ok = await ask("Disconnect this PC from AceTeam?", "AceTeam agents can no longer use this PC. Citadel stops its background worker and won't start at sign-in. Your agent apps and saved logins keep working.", "Disconnect");
     if (!ok) return;
     const result = await runAction("/api/setup/disconnect", $("disconnect-start"), "disconnect-steps", "disconnect-message");
-    if (result?.ok) { permissionsAvailable = false; enrollState = { stage: "idle" }; updateStatus(); }
+    if (result?.ok) { permissionsAvailable = false; if (lastState) lastState.connection = null; enrollState = { stage: "idle" }; updateStatus(); }
     await pollEnroll();
   };
 
