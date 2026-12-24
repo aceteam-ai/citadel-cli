@@ -23,6 +23,7 @@ const (
 type RequestFacts struct {
 	Method        string
 	URL           string
+	ContentType   string
 	ResourceType  string
 	HasBody       bool
 	TopLevel      bool

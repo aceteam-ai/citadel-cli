@@ -235,7 +235,13 @@ See `docs/browser-appliance.md`; tests use temporary config and fake probes.
 `platform.browserRunner` owns the per-OS half of a co-browse session:
 discovery, launch, owner-lifetime binding and the orphan sweep. The Linux
 `xvfbRunner` is the historical managed-Xvfb path, and its argument list is pinned
-by `TestBuildChromeArgs_LinuxArgsUnchanged`. `windowsHeadlessRunner` launches
+by `TestBuildChromeArgs_LinuxArgsUnchanged`. `discoverLinuxBrowser` owns its
+browser choice (citadel-cli#1806): user-installed Chrome stable before Chromium,
+and `CITADEL_COBROWSE_BROWSER` (a path, or `chrome`/`chromium`) wins without
+fallback; `findChromiumOnPath` (meeting bot, render builtins) uses the same order
+but ignores that override. `TestDiscover*Chrome*`/`TestDiscoverLinuxBrowser*` pin
+Chrome first on all three OSes. Session status carries `browser_version`, read by
+`fillBrowserVersion` after launch and filtered by `cleanBrowserVersion`. `windowsHeadlessRunner` launches
 Chrome or Edge headless inside a kill-on-close Job Object, and
 `discoverWindowsBrowser` owns the search order. On Windows the sweep never kills
 by PID: it removes only dirs whose owner PID plus creation time no longer
@@ -1002,7 +1008,9 @@ in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
 `--publish-draft`. The two platform stages may swap places, and neither is
 optional: `release_draft.sign_draft` validates a receipt from each
 (`apple_receipt_from`, `windows_receipt_from`) before it touches the
-manifest key, and there is no skip flag. `windows_sign.py` owns the Authenticode
+manifest key, and there is no skip flag. `release_draft.patch_draft` owns every
+PATCH of a draft release and restates its tag and target: GitHub renames a draft
+whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_sign.py` owns the Authenticode
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
 

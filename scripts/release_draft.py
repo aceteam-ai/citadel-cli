@@ -913,13 +913,27 @@ def notarized_manifest_digest(text):
     return rows[0]
 
 
-def asset_snapshot(release, tag):
-    require(
-        release.get('tag_name') == tag
-        and release.get('prerelease') is False
-        and type(release.get('id')) is int,
-        'release metadata mismatch',
+def patch_draft(runner, release, tag, *fields):
+    """The only PATCH of a draft release; always restates its tag and target.
+
+    The draft's tag does not exist yet. A PATCH that omits tag_name makes GitHub
+    rename the draft to untagged-<hash>, which every later check then refuses.
+    """
+    runner.run(
+        ['gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
+         '-f', 'tag_name=' + tag,
+         '-f', 'target_commitish=' + release['target_commitish'], *fields]
     )
+
+
+def asset_snapshot(release, tag):
+    # Field names only: the values come from the remote release.
+    for field, valid in (
+        ('tag_name', release.get('tag_name') == tag),
+        ('prerelease', release.get('prerelease') is False),
+        ('id', type(release.get('id')) is int),
+    ):
+        require(valid, f'release metadata mismatch: {field}')
     names = release_asset_names(tag) + ['checksums.txt']
     assets = release['assets']
     require(
@@ -1542,10 +1556,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             # publication: the publish run only re-reads and compares this body.
             notarized_body = signed_release_body(release['body'], digest(checksums))
             snapshot = replace_notarized_assets(runner, release, initial, directory, tag, manifest=True)
-            runner.run(
-                ['gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{release["id"]}',
-                 '-f', 'body=' + notarized_body]
-            )
+            patch_draft(runner, release, tag, '-f', 'body=' + notarized_body)
             updated = runner.api(f'releases/{release["id"]}')
             require(
                 updated['id'] == release['id']
@@ -1577,19 +1588,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         )
         if release['draft']:
             require_tag_absent(runner, tag)
-            runner.run(
-                [
-                    'gh',
-                    'api',
-                    '--method',
-                    'PATCH',
-                    f'repos/{REPO}/releases/{release["id"]}',
-                    '-F',
-                    'draft=false',
-                    '-f',
-                    'make_latest=legacy',
-                ]
-            )
+            patch_draft(runner, release, tag, '-F', 'draft=false', '-f', 'make_latest=legacy')
         # Publication created the tag as this admin; it must be at the source.
         require_tag_at(runner, tag, source)
         # Published, verified retries can finish a failed tap update without
