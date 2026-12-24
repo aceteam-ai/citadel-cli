@@ -133,6 +133,9 @@ const (
 	// API on :8000), so `${CITADEL_GRANITE_DOCLING_HOST_PORT}` resolves at
 	// `docker compose up`.
 	EnvGraniteDoclingHostPort = "CITADEL_GRANITE_DOCLING_HOST_PORT"
+	// EnvBasaltHostPort carries the host port for the basalt engine (an embedded
+	// ServiceMap compose serving the OpenAI API on :8080).
+	EnvBasaltHostPort = "CITADEL_BASALT_HOST_PORT"
 )
 
 // Citadel-assigned host ports for the pre-packaged compose services. These are
@@ -273,6 +276,10 @@ const (
 	// bound to 127.0.0.1 only: no auth of its own, and its consumer is the
 	// node's own docparse adapter.
 	GraniteDoclingHostPort = 8218
+	// basalt: the Basalt engine for Blackwell GPUs (services/compose/basalt.yml,
+	// citadel-cli#2613). Next free slot after sanotts's 8219. Published on
+	// 127.0.0.1 only: no auth of its own, mesh reach is via the gateway.
+	BasaltHostPort = 8220
 )
 
 // defaultVLLMHostPort is the vLLM host port when CITADEL_VLLM_HOST_PORT is unset.
@@ -400,6 +407,7 @@ var ServiceHostPorts = map[string]int{
 	"radiology":       RadiologyHostPort,
 	"paw-compile":     PAWCompileHostPort,
 	"granite-docling": GraniteDoclingHostPort,
+	"basalt":          BasaltHostPort,
 }
 
 // serviceHostPortEnv maps each managed service to the compose env-var that
@@ -424,6 +432,7 @@ var serviceHostPortEnv = map[string]string{
 	"radiology":       EnvRadiologyHostPort,
 	"paw-compile":     EnvPAWCompileHostPort,
 	"granite-docling": EnvGraniteDoclingHostPort,
+	"basalt":          EnvBasaltHostPort,
 }
 
 // HostPortEnv returns "KEY=value" entries for every citadel-managed host port,
