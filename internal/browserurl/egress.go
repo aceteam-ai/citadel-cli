@@ -41,9 +41,13 @@ type EgressGuard struct {
 	srv               *http.Server
 	fwd               *http.Transport
 
-	refused atomic.Int64
-	mu      sync.Mutex
-	conns   map[net.Conn]struct{}
+	refused    atomic.Int64
+	mu         sync.Mutex
+	conns      map[net.Conn]struct{}
+	httpCancel map[uint64]context.CancelFunc
+	nextHTTP   atomic.Uint64
+	// trafficMu waits for requests admitted before a mid-session hold to finish.
+	trafficMu sync.RWMutex
 
 	// slots bounds the requests and tunnels served at once; idle ends a tunnel
 	// that has moved no bytes in either direction for that long.
@@ -84,7 +88,8 @@ type EgressGuardOptions struct {
 	HoldTraffic bool
 	// AllowAllAddresses makes this a routing and crash kill-switch proxy only.
 	// The default public-only policy remains in force when this is false.
-	// Use only with an armed browser effect guard on a node without public-only policy.
+	// Use only for a browser effect guard, armed or in standby, on a node
+	// without public-only policy.
 	AllowAllAddresses bool
 	// MaxConns bounds the forwarded requests and CONNECT tunnels open at once;
 	// one more is refused with 503. Zero takes DefaultEgressMaxConns.
@@ -137,7 +142,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 	}
 	g := &EgressGuard{
 		resolve: resolve, dial: dial, onRefused: o.OnRefused, own: newOwnNet(o.Interfaces), allowAllAddresses: o.AllowAllAddresses,
-		ln: ln, conns: map[net.Conn]struct{}{},
+		ln: ln, conns: map[net.Conn]struct{}{}, httpCancel: map[uint64]context.CancelFunc{},
 		canaryHost: hex.EncodeToString(tok[:]) + canarySuffix,
 		failed:     make(chan struct{}),
 	}
@@ -182,6 +187,24 @@ func (g *EgressGuard) CanarySeen() bool { return g.canarySeen.Load() }
 // AllowTraffic opens the proxy after the browser interceptor is armed.
 func (g *EgressGuard) AllowTraffic() { g.trafficAllowed.Store(true) }
 
+// HoldTraffic closes established tunnels and waits for all previously admitted
+// requests to finish. The caller can then attach browser interception before
+// reopening the proxy. A failed attachment must close the proxy.
+func (g *EgressGuard) HoldTraffic() {
+	g.mu.Lock()
+	g.trafficAllowed.Store(false)
+	for _, cancel := range g.httpCancel {
+		cancel()
+	}
+	for c := range g.conns {
+		_ = c.Close()
+	}
+	g.mu.Unlock()
+	g.trafficMu.Lock()
+	g.trafficMu.Unlock()
+	g.fwd.CloseIdleConnections()
+}
+
 // Failed is closed when the guard stops serving without Close being called.
 // A browser behind a dead guard has no route, but its session should end.
 func (g *EgressGuard) Failed() <-chan struct{} { return g.failed }
@@ -207,6 +230,11 @@ func (g *EgressGuard) Refused() int64 { return g.refused.Load() }
 // Close stops the guard and drops open tunnels.
 func (g *EgressGuard) Close() {
 	g.closing.Store(true)
+	g.mu.Lock()
+	for _, cancel := range g.httpCancel {
+		cancel()
+	}
+	g.mu.Unlock()
 	_ = g.srv.Close()
 	g.fwd.CloseIdleConnections()
 	g.mu.Lock()
@@ -341,6 +369,10 @@ func (g *EgressGuard) release() { <-g.slots }
 
 // ServeHTTP handles CONNECT tunnels and absolute-URI HTTP requests.
 func (g *EgressGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Taken before the slot so that HoldTraffic returns only after every
+	// drained request has also given its slot back.
+	g.trafficMu.RLock()
+	defer g.trafficMu.RUnlock()
 	if !g.acquire() {
 		http.Error(w, "Citadel co-browse: "+ErrEgressBusy.Error(), http.StatusServiceUnavailable)
 		return
@@ -362,7 +394,24 @@ func (g *EgressGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Citadel co-browse: guard not armed", http.StatusForbidden)
 		return
 	}
-	out := r.Clone(r.Context())
+	ctx, cancel := context.WithCancel(r.Context())
+	key := g.nextHTTP.Add(1)
+	g.mu.Lock()
+	if !g.trafficAllowed.Load() {
+		g.mu.Unlock()
+		cancel()
+		http.Error(w, "Citadel co-browse: guard not armed", http.StatusForbidden)
+		return
+	}
+	g.httpCancel[key] = cancel
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.httpCancel, key)
+		g.mu.Unlock()
+		cancel()
+	}()
+	out := r.Clone(ctx)
 	out.RequestURI = ""
 	for _, h := range []string{"Proxy-Connection", "Proxy-Authorization", "Connection", "Keep-Alive", "Te", "Trailer", "Upgrade"} {
 		out.Header.Del(h)
@@ -417,8 +466,16 @@ func (g *EgressGuard) serveConnect(w http.ResponseWriter, r *http.Request) {
 		_ = upstream.Close()
 		return
 	}
-	g.track(client, true)
-	g.track(upstream, true)
+	g.mu.Lock()
+	if !g.trafficAllowed.Load() {
+		g.mu.Unlock()
+		_ = client.Close()
+		_ = upstream.Close()
+		return
+	}
+	g.conns[client] = struct{}{}
+	g.conns[upstream] = struct{}{}
+	g.mu.Unlock()
 	_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 	// Either direction moving bytes keeps the whole tunnel alive.
 	var last atomic.Int64

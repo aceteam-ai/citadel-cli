@@ -1,53 +1,13 @@
 package platform
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"strings"
-	"time"
 )
 
 func (m *CobrowseSessionManager) SelectFrame(id, frame, selector, value, label string) (SelectResult, error) {
-	if frame == "" {
-		return m.Select(id, selector, value, label)
-	}
-	if err := validateActionFrame(frame); err != nil {
-		return SelectResult{}, err
-	}
-	s, err := m.sessionForEffectAction(id)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	p, err := s.pinAction()
-	if err != nil {
-		return SelectResult{}, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	conn, err := openCDPConn(ctx, p)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	defer conn.Close()
-	frameRef, err := prepareActionFrame(conn, frame)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	if err := p.check(); err != nil {
-		return SelectResult{}, err
-	}
-	result, err := evaluateOn(frameCaller{conn, frameRef.contextID}, selectExpression(selector, value, label), false)
-	if err != nil {
-		return SelectResult{}, err
-	}
-	if err := frameRef.check(conn); err != nil {
-		return SelectResult{}, err
-	}
-	if err := p.check(); err != nil {
-		return SelectResult{}, err
-	}
-	return decodeSelectResult(result)
+	return m.SelectOnSite(id, frame, selector, value, label, "")
 }
 
 type actionFrame struct {
@@ -63,6 +23,8 @@ func validateActionFrame(frame string) error {
 	return nil
 }
 
+// prepareActionFrame makes an isolated world in the frame selector names; an
+// empty selector is the top document.
 func prepareActionFrame(c cdpCaller, selector string) (actionFrame, error) {
 	if err := validateActionFrame(selector); err != nil {
 		return actionFrame{}, err
@@ -71,9 +33,11 @@ func prepareActionFrame(c cdpCaller, selector string) (actionFrame, error) {
 	if err != nil {
 		return actionFrame{}, err
 	}
-	id, err := resolveExtractFrame(c, tree, selector)
-	if err != nil {
-		return actionFrame{}, err
+	id := rootFrameID(tree)
+	if selector != "" {
+		if id, err = resolveExtractFrame(c, tree, selector); err != nil {
+			return actionFrame{}, err
+		}
 	}
 	loader := extractFrameLoader(tree, id)
 	if loader == "" {
@@ -122,6 +86,14 @@ func (f frameCaller) Call(method string, params map[string]any) (map[string]any,
 // For now only direct child frames can be clicked; nested frame coordinates
 // need a separate owner-chain mapping and fail closed here.
 func frameClickPoint(c cdpCaller, f actionFrame, selector string) (float64, float64, error) {
+	return framePagePoint(c, f, func() (float64, float64, error) {
+		return resolveSelectorCenterOn(frameCaller{c, f.contextID}, selector)
+	})
+}
+
+// framePagePoint maps the in-frame point locate returns, which runs after the
+// iframe was scrolled into view.
+func framePagePoint(c cdpCaller, f actionFrame, locate func() (float64, float64, error)) (float64, float64, error) {
 	tree, err := c.Call("Page.getFrameTree", nil)
 	if err != nil {
 		return 0, 0, err
@@ -151,7 +123,7 @@ func frameClickPoint(c cdpCaller, f actionFrame, selector string) (float64, floa
 	if _, err := c.Call("DOM.scrollIntoViewIfNeeded", ref); err != nil {
 		return 0, 0, err
 	}
-	localX, localY, err := resolveSelectorCenterOn(frameCaller{c, f.contextID}, selector)
+	localX, localY, err := locate()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -179,9 +151,20 @@ func frameClickPoint(c cdpCaller, f actionFrame, selector string) (float64, floa
 			return 0, 0, ErrTargetChanged
 		}
 	}
+	if !affineQuad(q) {
+		return 0, 0, ErrTargetChanged
+	}
 	x := q[0] + localX/w*(q[2]-q[0]) + localY/h*(q[6]-q[0])
 	y := q[1] + localX/w*(q[3]-q[1]) + localY/h*(q[7]-q[1])
-	resolved, err := c.Call("DOM.resolveNode", ref)
+	// The hit test runs in an isolated world: page script can replace
+	// elementFromPoint in its own.
+	top, err := prepareActionFrame(c, "")
+	if err != nil {
+		return 0, 0, err
+	}
+	resolved, err := c.Call("DOM.resolveNode", map[string]any{
+		"backendNodeId": int(backend), "executionContextId": top.contextID,
+	})
 	if err != nil {
 		return 0, 0, err
 	}
@@ -205,4 +188,17 @@ func frameClickPoint(c cdpCaller, f actionFrame, selector string) (float64, floa
 		return 0, 0, err
 	}
 	return x, y, nil
+}
+
+// affineQuad reports whether three corners of q are enough to map a point
+// inside it. A perspective transform breaks that: the corners no longer form a
+// parallelogram, and inner points shift. The shift grows with the frame's
+// longest side over its area, so the tolerance does too; it keeps the error
+// under a pixel. A quad with no area is refused.
+func affineQuad(q []float64) bool {
+	ax, ay, bx, by := q[2]-q[0], q[3]-q[1], q[6]-q[0], q[7]-q[1]
+	skew := math.Hypot(q[0]+q[4]-q[2]-q[6], q[1]+q[5]-q[3]-q[7])
+	longest := math.Max(math.Hypot(ax, ay), math.Hypot(bx, by))
+	area := math.Abs(ax*by - ay*bx)
+	return area > 0 && skew*longest*longest <= area
 }
