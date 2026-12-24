@@ -41,9 +41,18 @@ type EgressGuard struct {
 	srv               *http.Server
 	fwd               *http.Transport
 
-	refused atomic.Int64
-	mu      sync.Mutex
-	conns   map[net.Conn]struct{}
+	refused    atomic.Int64
+	mu         sync.Mutex
+	conns      map[net.Conn]struct{}
+	httpCancel map[uint64]context.CancelFunc
+	nextHTTP   atomic.Uint64
+	// trafficMu waits for requests admitted before a mid-session hold to finish.
+	trafficMu sync.RWMutex
+
+	// slots bounds the requests and tunnels served at once; idle ends a tunnel
+	// that has moved no bytes in either direction for that long.
+	slots chan struct{}
+	idle  time.Duration
 
 	// canaryHost is a random name the guard answers itself (VerifyRouted).
 	canaryHost     string
@@ -79,9 +88,26 @@ type EgressGuardOptions struct {
 	HoldTraffic bool
 	// AllowAllAddresses makes this a routing and crash kill-switch proxy only.
 	// The default public-only policy remains in force when this is false.
-	// Use only with an armed browser effect guard on a node without public-only policy.
+	// Use only for a browser effect guard, armed or in standby, on a node
+	// without public-only policy.
 	AllowAllAddresses bool
+	// MaxConns bounds the forwarded requests and CONNECT tunnels open at once;
+	// one more is refused with 503. Zero takes DefaultEgressMaxConns.
+	MaxConns int
+	// IdleTimeout closes a tunnel or a kept-alive proxy connection that has
+	// carried nothing for that long. Zero takes DefaultEgressIdleTimeout.
+	IdleTimeout time.Duration
 }
+
+// Defaults for EgressGuardOptions. A browser opens at most a few dozen
+// connections to one proxy, so the cap only stops a runaway local client.
+const (
+	DefaultEgressMaxConns    = 256
+	DefaultEgressIdleTimeout = 5 * time.Minute
+)
+
+// ErrEgressBusy is returned when the guard is at its connection cap.
+var ErrEgressBusy = errors.New("co-browse egress guard is at its connection limit")
 
 // StartEgressGuard listens on 127.0.0.1. resolve and dial default to the
 // system resolver and dialer.
@@ -116,11 +142,19 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 	}
 	g := &EgressGuard{
 		resolve: resolve, dial: dial, onRefused: o.OnRefused, own: newOwnNet(o.Interfaces), allowAllAddresses: o.AllowAllAddresses,
-		ln: ln, conns: map[net.Conn]struct{}{},
+		ln: ln, conns: map[net.Conn]struct{}{}, httpCancel: map[uint64]context.CancelFunc{},
 		canaryHost: hex.EncodeToString(tok[:]) + canarySuffix,
 		failed:     make(chan struct{}),
 	}
 	g.trafficAllowed.Store(!o.HoldTraffic)
+	maxConns, idle := o.MaxConns, o.IdleTimeout
+	if maxConns <= 0 {
+		maxConns = DefaultEgressMaxConns
+	}
+	if idle <= 0 {
+		idle = DefaultEgressIdleTimeout
+	}
+	g.slots, g.idle = make(chan struct{}, maxConns), idle
 	g.fwd = &http.Transport{
 		Proxy:                 nil,
 		DialContext:           g.guardedDial,
@@ -129,7 +163,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
-	g.srv = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second}
+	g.srv = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: idle}
 	go func() {
 		_ = g.srv.Serve(ln)
 		if !g.closing.Load() {
@@ -152,6 +186,24 @@ func (g *EgressGuard) CanarySeen() bool { return g.canarySeen.Load() }
 
 // AllowTraffic opens the proxy after the browser interceptor is armed.
 func (g *EgressGuard) AllowTraffic() { g.trafficAllowed.Store(true) }
+
+// HoldTraffic closes established tunnels and waits for all previously admitted
+// requests to finish. The caller can then attach browser interception before
+// reopening the proxy. A failed attachment must close the proxy.
+func (g *EgressGuard) HoldTraffic() {
+	g.mu.Lock()
+	g.trafficAllowed.Store(false)
+	for _, cancel := range g.httpCancel {
+		cancel()
+	}
+	for c := range g.conns {
+		_ = c.Close()
+	}
+	g.mu.Unlock()
+	g.trafficMu.Lock()
+	g.trafficMu.Unlock()
+	g.fwd.CloseIdleConnections()
+}
 
 // Failed is closed when the guard stops serving without Close being called.
 // A browser behind a dead guard has no route, but its session should end.
@@ -178,6 +230,11 @@ func (g *EgressGuard) Refused() int64 { return g.refused.Load() }
 // Close stops the guard and drops open tunnels.
 func (g *EgressGuard) Close() {
 	g.closing.Store(true)
+	g.mu.Lock()
+	for _, cancel := range g.httpCancel {
+		cancel()
+	}
+	g.mu.Unlock()
 	_ = g.srv.Close()
 	g.fwd.CloseIdleConnections()
 	g.mu.Lock()
@@ -298,8 +355,29 @@ func logHost(host string) string {
 	return b.String()
 }
 
+// acquire takes a connection slot without waiting; release returns it.
+func (g *EgressGuard) acquire() bool {
+	select {
+	case g.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *EgressGuard) release() { <-g.slots }
+
 // ServeHTTP handles CONNECT tunnels and absolute-URI HTTP requests.
 func (g *EgressGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Taken before the slot so that HoldTraffic returns only after every
+	// drained request has also given its slot back.
+	g.trafficMu.RLock()
+	defer g.trafficMu.RUnlock()
+	if !g.acquire() {
+		http.Error(w, "Citadel co-browse: "+ErrEgressBusy.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer g.release()
 	if r.Method == http.MethodConnect {
 		g.serveConnect(w, r)
 		return
@@ -316,7 +394,24 @@ func (g *EgressGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Citadel co-browse: guard not armed", http.StatusForbidden)
 		return
 	}
-	out := r.Clone(r.Context())
+	ctx, cancel := context.WithCancel(r.Context())
+	key := g.nextHTTP.Add(1)
+	g.mu.Lock()
+	if !g.trafficAllowed.Load() {
+		g.mu.Unlock()
+		cancel()
+		http.Error(w, "Citadel co-browse: guard not armed", http.StatusForbidden)
+		return
+	}
+	g.httpCancel[key] = cancel
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.httpCancel, key)
+		g.mu.Unlock()
+		cancel()
+	}()
+	out := r.Clone(ctx)
 	out.RequestURI = ""
 	for _, h := range []string{"Proxy-Connection", "Proxy-Authorization", "Connection", "Keep-Alive", "Te", "Trailer", "Upgrade"} {
 		out.Header.Del(h)
@@ -371,22 +466,59 @@ func (g *EgressGuard) serveConnect(w http.ResponseWriter, r *http.Request) {
 		_ = upstream.Close()
 		return
 	}
-	g.track(client, true)
-	g.track(upstream, true)
+	g.mu.Lock()
+	if !g.trafficAllowed.Load() {
+		g.mu.Unlock()
+		_ = client.Close()
+		_ = upstream.Close()
+		return
+	}
+	g.conns[client] = struct{}{}
+	g.conns[upstream] = struct{}{}
+	g.mu.Unlock()
 	_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	// Either direction moving bytes keeps the whole tunnel alive.
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
 	done := make(chan struct{}, 2)
 	go func() {
 		if buf != nil && buf.Reader.Buffered() > 0 {
 			_, _ = io.CopyN(upstream, buf, int64(buf.Reader.Buffered()))
 		}
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(upstream, idleReader{client, &last, g.idle})
 		done <- struct{}{}
 	}()
-	go func() { _, _ = io.Copy(client, upstream); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(client, idleReader{upstream, &last, g.idle}); done <- struct{}{} }()
 	<-done
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done
 	g.track(client, false)
 	g.track(upstream, false)
+}
+
+// idleReader reads from c with a deadline that bytes moving in either
+// direction of the tunnel push forward. A read that times out while the other
+// side moved recently is retried; one that times out after idle of silence
+// ends the copy, which closes the tunnel.
+type idleReader struct {
+	c    net.Conn
+	last *atomic.Int64
+	idle time.Duration
+}
+
+func (r idleReader) Read(p []byte) (int, error) {
+	for {
+		_ = r.c.SetReadDeadline(time.Unix(0, r.last.Load()).Add(r.idle))
+		n, err := r.c.Read(p)
+		if n > 0 {
+			r.last.Store(time.Now().UnixNano())
+		}
+		var ne net.Error
+		if n == 0 && errors.As(err, &ne) && ne.Timeout() &&
+			time.Since(time.Unix(0, r.last.Load())) < r.idle {
+			continue
+		}
+		return n, err
+	}
 }

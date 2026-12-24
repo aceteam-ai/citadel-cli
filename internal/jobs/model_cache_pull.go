@@ -227,11 +227,13 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		return h.pullPLEFile(ctx, job.ID, engine, ple, job.Payload, out)
 	case "bonsai":
 		return h.pullBonsai(ctx, job.ID, job.Payload)
+	case "basalt":
+		return h.pullBasalt(ctx, job.ID, modelName, job.Payload)
 	default:
 		if _, selfProvisioned := selfProvisioningEngines[engine]; selfProvisioned {
 			return skipSelfProvisioned(ctx, job.ID, engine, modelName)
 		}
-		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp, llamampere and bonsai; "+
+		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp, llamampere, bonsai and basalt; "+
 			"engines whose compose owns its weights (%s) are a no-op", engine, strings.Join(sortedSelfProvisioningEngines(), ", "))
 	}
 }
@@ -307,6 +309,9 @@ func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string, payload
 		// payload revision or sha256 pin would be silently ignored, so refuse:
 		// the pins name content the default download cannot verify or honor.
 		if err := refusePinnedPayloadWithoutStore(payload, "bonsai"); err != nil {
+			return nil, err
+		}
+		if err := checkDefaultCacheDirWritable(ctx, jobID, store.Root); err != nil {
 			return nil, err
 		}
 	}
@@ -634,6 +639,9 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		// aceteam-ai/citadel-cli#2238: see pullBonsai -- a payload pin against the
 		// default store is refused, never silently ignored.
 		if err := refusePinnedPayloadWithoutStore(payload, engine); err != nil {
+			return nil, err
+		}
+		if err := checkDefaultCacheDirWritable(ctx, jobID, store.Root); err != nil {
 			return nil, err
 		}
 	}

@@ -521,6 +521,16 @@ func TestLocalFlowDeterministicRunOnOwnedNode(t *testing.T) {
 		t.Fatalf("receipt output_sha256 = %v, want %s", receipt["output_sha256"], wantOut)
 	}
 	assertLocalFlowReceiptVerifies(t, receipt, f.signer)
+	// The attested result binds its step log to this receipt (citadel-cli#1445).
+	var steps []worker.TemplateStep
+	rawSteps, _ := json.Marshal(out["steps"])
+	if err := json.Unmarshal(rawSteps, &steps); err != nil || len(steps) != 6 || steps[5].Name != templateStepSignReceipt {
+		t.Fatalf("steps = %s (%v)", rawSteps, err)
+	}
+	stepsBinding, _ := out["steps_binding"].(map[string]any)
+	if err := verifyStepsBinding(&f.signer.key.PublicKey, steps, receipt, stepsBinding); err != nil {
+		t.Fatalf("attested steps binding: %v", err)
+	}
 	if ws, _ := out["work_receipts"].([]any); len(ws) != 1 {
 		t.Fatalf("work_receipts = %v", out["work_receipts"])
 	}

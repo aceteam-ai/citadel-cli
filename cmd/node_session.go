@@ -31,6 +31,11 @@ type nodeSessionWorkerProviders struct {
 	Worker func() *status.WorkerLiveness
 	Swap   func() *status.SwapActivity
 	Lanes  func() []status.LaneActivity
+
+	// Mesh, when set, lets local client commands (proxy, socks, connect)
+	// dial peers and read the peer list through this session instead of
+	// starting a second tsnet in its state directory (citadel-cli#2351).
+	Mesh network.SessionMeshSource
 }
 
 type nodeSessionStatus struct {
@@ -52,6 +57,12 @@ func startNodeSessionControl(mode nodesession.Mode, cancel context.CancelFunc, p
 	if mesh == nil || mesh.Mode() != network.ModeUserspace {
 		return nil, errors.New("node session control requires an owned userspace mesh; machine-wide TUN is separate")
 	}
+	var withMesh nodeSessionWorkerProviders
+	if len(providers) > 0 {
+		withMesh = providers[0]
+	}
+	withMesh.Mesh = mesh
+	providers = []nodeSessionWorkerProviders{withMesh}
 	return serveNodeSessionControl(network.GetStateDir(), mode, cancel, func(ctx context.Context) nodeSessionStatus {
 		status := nodeSessionStatus{}
 		if meshStatus, err := network.GetGlobalStatus(ctx); err == nil && meshStatus != nil {
@@ -76,6 +87,9 @@ func serveNodeSessionControl(stateDir string, mode nodesession.Mode, cancel cont
 		workerProviders = providers[0]
 	}
 	mux := http.NewServeMux()
+	if workerProviders.Mesh != nil {
+		network.RegisterSessionMeshRoutes(mux, workerProviders.Mesh)
+	}
 	mux.HandleFunc("GET "+sessionWorkerDetailRoute, nodeSessionWorkerDetailHandler(mode, liveStatus, workerProviders, started, time.Now))
 	mux.HandleFunc("GET "+sessionStatusRoute, func(w http.ResponseWriter, r *http.Request) {
 		status := liveStatus(r.Context())
