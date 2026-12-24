@@ -119,6 +119,7 @@ func TestMain(m *testing.M) {
 	}
 	nodeConfigDirFn = network.GetNodeConfigDir
 	fixStatePermissionsFn = func() {}
+	gpuComputeCapsFn = func() []string { return nil } // never query this machine's GPU
 	passcodeHookNodeDir = func() string { return passcodeDir }
 	wiredLegacyPasscodeLockout = config.LegacyPasscodeLockout
 	config.LegacyPasscodeLockout = nil

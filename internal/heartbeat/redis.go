@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/pulse"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
@@ -74,6 +75,11 @@ type StatusMessage struct {
 	// API-mode durable transport binds this payload through the platform relay's
 	// existing HMAC envelope. This field is not a device-origin signature.
 	ControlTLS *status.ControlTLSReport `json:"control_tls,omitempty"`
+	// DeclaredSessions summarizes the agent sessions this node supervises
+	// (#1177), from the reconciler's last pass. Nil when there are none. It
+	// carries names and lifecycle state, never argv, paths, environment or
+	// console output.
+	DeclaredSessions *declaredsession.Report `json:"declared_sessions,omitempty"`
 }
 
 // PermissionState mirrors config.Permissions for the heartbeat payload.
@@ -189,6 +195,8 @@ type RedisPublisher struct {
 	// heartbeat). Optional.
 	autoUpdateFn func() *status.AutoUpdateReport
 
+	declaredSessionsFn func() *declaredsession.Report
+
 	// markerDir, when non-empty, is where the cross-process heartbeat
 	// freshness marker is written after every publish attempt (#726; see
 	// marker.go). Empty (the default, including in every test in this
@@ -215,6 +223,12 @@ func (p *RedisPublisher) SetStatsProvider(fn func() *pulse.StatsBlock) {
 // touch disk. Mirrors SetStatsProvider's envelope-provider contract.
 func (p *RedisPublisher) SetAutoUpdateProvider(fn func() *status.AutoUpdateReport) {
 	p.autoUpdateFn = fn
+}
+
+// SetDeclaredSessionsProvider registers the reconciler's cached report reader.
+// Same contract as SetAutoUpdateProvider: a memory read that never blocks.
+func (p *RedisPublisher) SetDeclaredSessionsProvider(fn func() *declaredsession.Report) {
+	p.declaredSessionsFn = fn
 }
 
 // SetOnStatus registers a callback invoked with each collected status. Used to
@@ -432,6 +446,9 @@ func (p *RedisPublisher) publishStatus(ctx context.Context) error {
 	}
 	if p.autoUpdateFn != nil {
 		msg.AutoUpdate = p.autoUpdateFn()
+	}
+	if p.declaredSessionsFn != nil {
+		msg.DeclaredSessions = p.declaredSessionsFn()
 	}
 
 	return p.publishMessage(ctx, msg, deviceCode)

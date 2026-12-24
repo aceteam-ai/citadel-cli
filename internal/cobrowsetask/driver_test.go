@@ -10,7 +10,17 @@ type taskBrowser struct {
 	starts    int
 	navigates int
 	extracts  int
+	scrolls   []float64
+	scrollErr error
 	snapErr   error
+}
+
+func (b *taskBrowser) Scroll(_ context.Context, _ string, dy float64) error {
+	b.scrolls = append(b.scrolls, dy)
+	if b.scrollErr == nil {
+		b.url += "#scrolled"
+	}
+	return b.scrollErr
 }
 
 func (b *taskBrowser) Start(_ context.Context, url string) (string, error) {
@@ -59,6 +69,25 @@ func TestReadOnlyTaskRunsBrowserAndValidatesResult(t *testing.T) {
 		result.SessionID != "session" || result.Tokens != 6 || len(result.Steps) != 2 ||
 		result.Steps[1].Observation != "Ada" || browser.starts != 1 || browser.navigates != 1 || browser.extracts != 1 {
 		t.Fatalf("task result = %+v, error = %v, browser = %+v", result, err, browser)
+	}
+}
+
+func TestReadOnlyTaskScrollsThroughBrowser(t *testing.T) {
+	browser := &taskBrowser{}
+	model := &taskModel{answers: []string{
+		`{"action":"scroll","dy":600}`,
+		`{"action":"done","result":{"name":"Ada"}}`,
+	}}
+	result, err := Run(context.Background(), taskInput(), browser, model)
+	if err != nil || result.Status != "done" || len(result.Steps) != 1 || result.Steps[0].Action != "scroll" ||
+		len(browser.scrolls) != 1 || browser.scrolls[0] != 600 {
+		t.Fatalf("scroll result = %+v, error = %v, browser = %+v", result, err, browser)
+	}
+
+	handedOff := &taskBrowser{scrollErr: ErrNeedsHuman}
+	result, err = Run(context.Background(), taskInput(), handedOff, &taskModel{answers: []string{`{"action":"scroll","dy":-200}`}})
+	if err != nil || result.Status != "needs_human" {
+		t.Fatalf("handed-off scroll result = %+v, error = %v", result, err)
 	}
 }
 

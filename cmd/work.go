@@ -28,6 +28,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clockstate"
 	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
 	"github.com/aceteam-ai/citadel-cli/internal/footprint"
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/heartbeat"
@@ -794,6 +795,13 @@ func runWork(cmd *cobra.Command, args []string) {
 		} else {
 			Debug("skipping default-serve reconcile: this process does not hold the single-instance worker lock")
 		}
+	}
+
+	// Host-process declared sessions (#1177). Same single-worker precondition,
+	// but independent of a service manifest: a node may only host sessions.
+	var declaredSessionsFn func() *declaredsession.Report
+	if workerLockHeld {
+		declaredSessionsFn = startDeclaredReconciler(ctx, network.GetNodeConfigDir())
 	}
 
 	// Pairing-display manager (citadel #659 P0): render a platform-pushed
@@ -2446,6 +2454,7 @@ func runWork(cmd *cobra.Command, args []string) {
 					}
 					apiPublisher.SetAutoUpdateProvider(autoUpdateReportFn)
 					apiPublisher.SetControlTLSProvider(controlTLSProvider)
+					apiPublisher.SetDeclaredSessionsProvider(declaredSessionsFn)
 					startStatusPublisher = func() {
 						go func() {
 							fmt.Printf("   - API status: %s (every 30s)\n", apiPublisher.PubSubChannel())
@@ -2510,6 +2519,7 @@ func runWork(cmd *cobra.Command, args []string) {
 					redisPublisher.SetStatsProvider(pulseStats.Latest)
 				}
 				redisPublisher.SetAutoUpdateProvider(autoUpdateReportFn)
+				redisPublisher.SetDeclaredSessionsProvider(declaredSessionsFn)
 				startStatusPublisher = func() {
 					go func() {
 						fmt.Printf("   - Redis status: %s (every 30s)\n", redisPublisher.PubSubChannel())
@@ -3423,8 +3433,10 @@ func startManagedServicesForHost(ctx context.Context, probe func() int, nativeSe
 			}); err != nil {
 				// A GPU admission refusal leaves this one service down by
 				// design: a skip, not a failure.
+				// So is a GPU the engine's build does not support.
 				var refused *jobs.GPUAdmissionError
-				if errors.As(err, &refused) {
+				var unavailable *cudaServiceUnavailableError
+				if errors.As(err, &refused) || errors.As(err, &unavailable) {
 					skipped++
 					fmt.Printf("   - Not starting %s: %v\n", service.Name, err)
 					continue

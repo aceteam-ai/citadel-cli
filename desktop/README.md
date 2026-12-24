@@ -67,6 +67,38 @@ check source command construction and failure paths; they do not prove a native
 binary or distribution artifact. No local candidate script/test/build execution
 accompanied this source change.
 
+## Build unsigned Linux bundles
+
+`scripts/build-linux-bundles.sh` accepts exactly `x86_64-unknown-linux-gnu`
+or `aarch64-unknown-linux-gnu` and must run on a Linux host of the same
+architecture (AppImage tooling does not cross-build). It stages the matching
+Go helper, checks that helper's ELF header, clears Tauri's derived outputs for
+that target, then runs `tauri build --bundles deb,appimage --no-sign`.
+
+```sh
+cd desktop
+npm ci
+./scripts/build-linux-bundles.sh x86_64-unknown-linux-gnu
+```
+
+Before reporting success it requires the desktop executable and the copied
+helper in `src-tauri/target/<target>/release/` to be non-symlink regular
+executables whose ELF header is 64-bit little-endian with the target's machine
+type, read directly with `od` rather than a file-type tool. It also requires
+exactly one nonempty regular `.deb` and one `.AppImage`. Output paths are
+rechecked for symlinks after staging and after Tauri. Like the DMG builder,
+this is path-based output validation: it does not open the package or the
+AppImage, and it is not native, install or signing proof.
+
+`scripts/build-linux-bundles-test.sh` drives the entrypoint with fake host
+probes, a fake stager and a fake Tauri that writes synthetic ELF headers; the
+DMG test suite runs it. It builds nothing real.
+
+Still open under #618: a native build and launch of each architecture, deep
+link registration from the installed desktop entry, Secret Service credential
+behavior, user-level (systemd user) supervision of the bundled helper, package
+installation and upgrade acceptance, and publishing.
+
 ## Windows helper staging source
 
 The shared script accepts exactly `x86_64-pc-windows-msvc` for the first #619

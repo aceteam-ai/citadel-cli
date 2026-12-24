@@ -1,9 +1,12 @@
 package platform
 
 import (
+	"context"
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 )
 
 // gpu_compute_cap.go: NVIDIA compute-capability detection for the TEI GPU-aware
@@ -28,18 +31,47 @@ func GetGPUComputeCaps() []string {
 	return parseGPUComputeCaps(out)
 }
 
+// computeCapProbeTimeout leaves room for a cold driver: a timeout reads as "no
+// capability known", which changes what is offered.
+const computeCapProbeTimeout = 10 * time.Second
+
+// gpuComputeCapsCache holds one answer for nvidiaGPUCountCacheTTL, for the same
+// reason NvidiaGPUCountForCompose caches: every heartbeat and start asks.
+var gpuComputeCapsCache struct {
+	mu   sync.Mutex
+	at   time.Time
+	caps []string
+}
+
+// GPUComputeCapsCached is GetGPUComputeCaps with its answer, including "none",
+// reused for a short time (citadel-cli#2613). The result must not be modified.
+func GPUComputeCapsCached() []string {
+	cache := &gpuComputeCapsCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if !cache.at.IsZero() && time.Since(cache.at) < nvidiaGPUCountCacheTTL {
+		return cache.caps
+	}
+	cache.caps = GetGPUComputeCaps()
+	cache.at = time.Now()
+	return cache.caps
+}
+
 // nvidiaSmiComputeCapOutput runs
 // `nvidia-smi --query-gpu=compute_cap --format=csv,noheader` and returns its
 // stdout. On Windows it prefers the standard install path the existing
-// WindowsGPUDetector uses, falling back to PATH; elsewhere it uses PATH.
+// WindowsGPUDetector uses, falling back to PATH; elsewhere it uses PATH. It is
+// bounded, since a hung driver would otherwise block the caller.
 func nvidiaSmiComputeCapOutput() (string, error) {
 	args := []string{"--query-gpu=compute_cap", "--format=csv,noheader"}
-	var cmd *exec.Cmd
+	bin := "nvidia-smi"
 	if runtime.GOOS == "windows" {
-		cmd = (&WindowsGPUDetector{}).nvidiaSmiCommand(args...)
-	} else {
-		cmd = exec.Command("nvidia-smi", args...)
+		bin = (&WindowsGPUDetector{}).nvidiaSmiCommand().Path
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), computeCapProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = 100 * time.Millisecond
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
