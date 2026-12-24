@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/desktop"
+	"github.com/aceteam-ai/citadel-cli/internal/heavyslot"
 )
 
 // NodeStatus represents the complete status of a Citadel node.
@@ -89,6 +90,11 @@ type NodeStatus struct {
 	// worker.LaneSnapshot by cmd/work.go's laneActivityFrom (internal/status
 	// cannot import internal/worker); TestLaneShapeParity pins the two shapes.
 	Lanes []LaneActivity `json:"lanes,omitempty"`
+	// HeavyRuns reports the host's heavy slot (citadel-cli#2181): how many
+	// heavy runs may execute at once and the recent finished runs with their
+	// queue wait, peak memory and exit code. Additive/omitempty: nil on a
+	// worker without the provider or a legacy build.
+	HeavyRuns *HeavyRunActivity `json:"heavy_runs,omitempty"`
 	// DocumentParse lists the installed document-parse engines (registry role
 	// document_parse, citadel-cli#2298) with their served model, native output
 	// format and whether each is running, so the platform can route document
@@ -343,6 +349,16 @@ type LegacyCacheReport struct {
 // VT-text-console mechanism). Later phases may add "pull"/"tui"/"gui".
 type PairingDisplayCapability struct {
 	Surfaces []string `json:"surfaces"`
+}
+
+// HeavyRunActivity is the heartbeat-facing view of the host's heavy slot.
+// Recent is oldest first and bounded by heavyslot.JournalLimit. Reason, when
+// set, says why Recent could not be read; Recent is then empty, which does
+// not mean no heavy run happened.
+type HeavyRunActivity struct {
+	Slots  int             `json:"slots"`
+	Recent []heavyslot.Run `json:"recent,omitempty"`
+	Reason string          `json:"reason,omitempty"`
 }
 
 // LaneActivity is the heartbeat-facing view of one bounded execution lane
