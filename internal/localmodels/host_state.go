@@ -24,13 +24,16 @@ const (
 const maxHostStateBytes = 4 << 10
 
 // HostState is what a running model host publishes for local readers, such
-// as discovery and `citadel chat`. It names the key file, never the key.
+// as `citadel chat`. It names the key file, never the key. The control token is
+// new for every host, and the file is owner-only.
 type HostState struct {
 	Version int    `json:"version"`
 	PID     int    `json:"pid"`
 	Port    int    `json:"port"`
 	Model   string `json:"model"`
 	KeyFile string `json:"key_file"`
+	// ControlToken opens the host's control routes.
+	ControlToken string `json:"control_token,omitempty"`
 }
 
 // Endpoint is the OpenAI-compatible base URL.
@@ -108,15 +111,22 @@ func EnsureHostKey(dir string) (string, string, error) {
 	if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
 		return "", "", fmt.Errorf("model host key: %w", err)
 	}
-	var random [32]byte
-	if _, err := rand.Read(random[:]); err != nil {
+	if key, err = NewHostToken(); err != nil {
 		return "", "", err
 	}
-	key = hex.EncodeToString(random[:])
 	if err := writePrivateFileAtomic(dir, HostKeyFileName, []byte(key+"\n")); err != nil {
 		return "", "", err
 	}
 	return key, path, nil
+}
+
+// NewHostToken returns a random 32-byte credential in hex.
+func NewHostToken() (string, error) {
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(random[:]), nil
 }
 
 func readBounded(path string, limit int64) ([]byte, error) {

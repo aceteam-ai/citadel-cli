@@ -40,7 +40,7 @@ func TestLaunchEngineServesThroughHostAndStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	host, err := NewHost(HostConfig{Alias: spec.Alias, Key: testHostKey,
-		Launch: func(context.Context) (*RunningEngine, error) { return engine, nil }})
+		Launch: func(context.Context, func(int)) (*RunningEngine, error) { return engine, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

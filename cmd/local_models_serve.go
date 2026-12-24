@@ -11,12 +11,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/worklock"
+	"github.com/aceteam-ai/citadel-cli/services"
 	"github.com/spf13/cobra"
 )
 
@@ -62,7 +64,9 @@ var localModelsServeCmd = &cobra.Command{
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
 		return serveLocalModelHost(ctx, stateDir, alias, localModelsIdleTimeout,
-			func(ctx context.Context) (*localmodels.RunningEngine, error) {
+			func(ctx context.Context, progress func(int)) (*localmodels.RunningEngine, error) {
+				spec := spec
+				spec.Progress = progress
 				return localmodels.LaunchEngine(ctx, spec)
 			}, cmd.OutOrStdout())
 	},
@@ -90,14 +94,25 @@ func serveLocalModelHost(ctx context.Context, stateDir, alias string, idle time.
 	if err != nil {
 		return err
 	}
+	control, err := localmodels.NewHostToken()
+	if err != nil {
+		return err
+	}
+	ctx, stopHost := context.WithCancel(ctx)
+	defer stopHost()
 	host, err := localmodels.NewHost(localmodels.HostConfig{
 		Alias: alias, Key: key, Launch: launch, IdleTimeout: idle,
+		ControlToken: control, Shutdown: stopHost,
 		Logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
 	})
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	// A fixed port keeps connected apps working across host restarts.
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(services.ModelHostPort)))
+	if err != nil {
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
 	if err != nil {
 		return err
 	}
@@ -106,7 +121,7 @@ func serveLocalModelHost(ctx context.Context, stateDir, alias string, idle time.
 		return err
 	}
 	state := localmodels.HostState{Version: 1, PID: os.Getpid(),
-		Port: listener.Addr().(*net.TCPAddr).Port, Model: alias, KeyFile: keyPath}
+		Port: listener.Addr().(*net.TCPAddr).Port, Model: alias, KeyFile: keyPath, ControlToken: control}
 	statePath := filepath.Join(stateDir, localmodels.HostStateFileName)
 	if err := localmodels.WriteHostState(stateDir, state); err != nil {
 		_ = listener.Close()

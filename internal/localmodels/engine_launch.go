@@ -22,6 +22,8 @@ type EngineLaunchSpec struct {
 	Alias   string
 	KeyFile string
 	Key     string
+	// Progress, when set, receives the load progress in percent.
+	Progress func(percent int)
 }
 
 // LaunchEngine starts the verified engine on a fresh loopback port, hidden
@@ -63,6 +65,11 @@ func LaunchEngine(ctx context.Context, spec EngineLaunchSpec) (*RunningEngine, e
 			<-done
 			release()
 		})
+	}
+	loading, loaded := context.WithCancel(ctx)
+	defer loaded()
+	if spec.Progress != nil {
+		go watchLoadProgress(loading, port, spec.Key, spec.Progress)
 	}
 	if readyErr, _ := waitForWindowsEngine(ctx, port, exited, EngineLoadTimeout); readyErr != nil {
 		stop()
