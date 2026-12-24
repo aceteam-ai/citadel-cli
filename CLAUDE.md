@@ -735,6 +735,18 @@ only provider, state and `checked_at` (UTC) and never emails, cookies or tokens;
 the observed final URL is consumed for classification and dropped, and the
 navigation error text names no URL.
 
+`cobrowseprofile.SealedUnlocker` owns the sealed unlock of a saved browser profile (citadel-cli#2595):
+`ChallengeTable.Take` consumes the challenge before anything is decrypted, `SealingKeyStore.OpenSealed`
+opens the browser's `sealed_unlock` and the platform's `sealed_share` (the construction and its committed
+vector are in `sealedunlock.go` and `testdata/sealed_unlock_vector.json`), and `SealedUnlocker.classify`
+decides the secret-free result code. A challenge or envelope failure never reaches the browser PIN lockout.
+`SealingKeyStore` creates the key on first use and replaces it only through `Rotate`
+(`citadel browser-unlock-key rotate`); a damaged key file is an error, never regenerated. The challenge
+table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whether the channel exists
+(only with a configured node id), `unlock_challenge` reserves the session id, and `sealedStart` launches
+under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
+Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
+
 `computeruse.Ledger` (`internal/computeruse/ledger.go`, #2583, S7.2) owns the per-task controller action
 ledger: `Open` resumes only a file that `Verify` accepts (a torn final line, edited record or broken link
 refuses), `Append` decides what may be recorded (closed token fields, a path with its query reduced to a hash,
@@ -851,8 +863,21 @@ header and no credential (loopback is admitted by the gateway), redirects are ne
 flushed through. `forward` absorbs a `model_warming` 503 up to `WarmingRetries` and then hands the 503 to the
 caller unchanged; `usageTap` reads the engine's own usage block for the per-call `ModelReceipt`, and a missing
 block is `UsageKnown=false`, never zero. It reuses `modelpin` and copies the shape of `lanegateway.Forwarder`
-rather than importing it (that type owns a real key and one pinned model). Binding it to the per-run bridge
-address is S7.5's job. Tests: `internal/computeruse/modelface_test.go` with a fake gateway.
+rather than importing it (that type owns a real key and one pinned model). `computeruse.ListenBridge` binds it
+(with the controller face, behind one mux) to the per-run bridge address. Tests: `internal/computeruse/modelface_test.go`
+with a fake gateway.
+
+`computeruse.RunSpec` (`runspec.go`, citadel-cli#2586, S7.5 of #1214) owns the per-run agent container's argv, and
+`computeruse.Engine` runs it through the `catalog.ContainerRuntime` seam. `RunSpec.Validate` refuses first (unpinned
+image: `PinnedAgentImage` is empty until a release pins one), then `Engine.Prepare` proves the cpu, memory and pids
+controllers, creates the internal per-run network fresh (an existing one is a failure, never reused) and reads its
+gateway; only a private IPv4 gateway counts. `ListenBridge` is the only place the broker binds, and a bind failure
+refuses the run on that runtime: nothing falls back to loopback, host networking or a wider bind (rootless Podman is
+the runtime expected to fail it, unproven). `RunSpec.RunArgs` publishes no port and puts no credential in argv; the
+stand-ins reach the container only through the read-only `agent.toml` that `WriteAgentConfig` writes under an
+owner-only parent. `RenderAgentConfig` (`render.go`) owns that file: its input has no target, token or guest address,
+and its keys are the ones NVIDIA/NOCA `agent/src/noca_agent/config.py` accepts at the commit named there. Tests:
+`runspec_test.go` (a fake engine behind `Engine.Exec`) and `render_test.go`.
 
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
