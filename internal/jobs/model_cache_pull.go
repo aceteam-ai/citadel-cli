@@ -309,6 +309,9 @@ func (h *ModelCachePullHandler) pullBonsai(ctx JobContext, jobID string, payload
 		if err := refusePinnedPayloadWithoutStore(payload, "bonsai"); err != nil {
 			return nil, err
 		}
+		if err := checkDefaultCacheDirWritable(ctx, jobID, store.Root); err != nil {
+			return nil, err
+		}
 	}
 	if store.Custom {
 		// The single file's size comes from the repo tree like llamacpp's; without a
@@ -634,6 +637,9 @@ func (h *ModelCachePullHandler) pullLlamaCppGGUF(ctx JobContext, jobID, modelNam
 		// aceteam-ai/citadel-cli#2238: see pullBonsai -- a payload pin against the
 		// default store is refused, never silently ignored.
 		if err := refusePinnedPayloadWithoutStore(payload, engine); err != nil {
+			return nil, err
+		}
+		if err := checkDefaultCacheDirWritable(ctx, jobID, store.Root); err != nil {
 			return nil, err
 		}
 	}

@@ -371,6 +371,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 			OutputRoot:  filepath.Join(opts.ConfigDir, "finetune", "adapters"),
 			SafetyDir:   finetunesafety.Dir(opts.ConfigDir),
 			CacheDir:    fineTuneModelCacheDir(),
+			DatasetDir:  filepath.Join(opts.ConfigDir, "finetune", "datasets"),
 			Image:       "citadel-finetune:local",
 			Control:     control,
 			Reservation: &fineTuneServiceReservation{service: service},
