@@ -652,8 +652,12 @@ before that check: a guarded browser launches on about:blank, a restored
 profile's saved tabs are removed first (`clearSessionRestore`), and
 `startSession` sends the start URL once afterwards (`egressFirstNavigate`).
 Besides `BlockedAddr`, the guard refuses this machine's own addresses and
-on-link networks (`ownNet`, refreshed every 30s, fail-closed with no list):
-`browserurl.DefaultInterfacePrefixes` owns that list, the interface masks plus
+on-link networks (`egresspolicy.OwnNet`, refreshed every 30s, fail-closed with
+no list). `internal/egresspolicy` owns both lists, shared with the VM slot
+network (#2510), and `egresspolicy.Policy` is the pre-dial check (IPv4 only by
+default, plus DNS answer filtering) a forwarder runs on the address it dials;
+`browserurl.BlockedAddr` and `DefaultInterfacePrefixes` only delegate.
+`egresspolicy.DefaultInterfacePrefixes` owns the own-network list, the interface masks plus
 the directly connected (no-gateway) routes read by the per-OS
 `osOnLinkRoutes` (procfs, GetIpForwardTable2, the route sysctl), so a /128
 DHCPv6 or /32 address still covers its LAN, and the /64 around each global

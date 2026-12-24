@@ -2,13 +2,5 @@
 
 package browserurl
 
-import (
-	"errors"
-	"net/netip"
-)
-
-// osOnLinkRoutes has no reader on this OS; the guard falls back to the
-// interface masks.
-func osOnLinkRoutes() ([]netip.Prefix, error) {
-	return nil, errors.New("route table not read on this OS")
-}
+// The route reader moved to internal/egresspolicy (routes_other.go). This
+// file is empty and can be deleted.

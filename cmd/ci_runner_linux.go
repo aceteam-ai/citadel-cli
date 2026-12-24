@@ -25,8 +25,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
+	"github.com/aceteam-ai/citadel-cli/internal/egresspolicy"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/spf13/cobra"
 )
@@ -214,7 +214,7 @@ func applyCIFirewall(ciUser string) error {
 	}
 	// Refresh local routes and interface masks for every application, including
 	// resets after network changes.
-	spec.OnLink, err = browserurl.DefaultInterfacePrefixes()
+	spec.OnLink, err = egresspolicy.DefaultInterfacePrefixes()
 	if err != nil {
 		return fmt.Errorf("read on-link prefixes for CI confinement: %w", err)
 	}
