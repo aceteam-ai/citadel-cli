@@ -188,6 +188,10 @@ type CobrowseSessionStatus struct {
 	PageScroll *CobrowseDimensions `json:"page_scroll,omitempty"`
 	// ViewportControl lets older callers detect this node-side action contract.
 	ViewportControl string `json:"viewport_control,omitempty"`
+	// Device is the active page's device preset, DeviceDesktop when none.
+	Device string `json:"device,omitempty"`
+	// DevicePresets names the set_device and full_page contract (DevicePresetsV1).
+	DevicePresets string `json:"device_presets,omitempty"`
 	// EffectGuard is standby_v1 before server arming or held_effects_v1 after
 	// interception covers the running browser.
 	EffectGuard      string                    `json:"effect_guard,omitempty"`
@@ -421,13 +425,16 @@ type cobrowseSession struct {
 	lastActionAt time.Time
 	// firstLoadPending marks a start URL whose navigation had not committed
 	// when StartSession returned; pendingOrigin is its origin only.
-	firstLoadPending   bool
-	pendingOrigin      string
-	viewportConfigured bool
-	viewportWidth      int
-	viewportHeight     int
-	viewportConn       *cdpConn
-	viewportCancel     context.CancelFunc
+	firstLoadPending bool
+	pendingOrigin    string
+	// emulation is the viewport or device override held by viewportConn on the
+	// page emulationTarget, all guarded by mu.
+	emulation       emulation
+	emulationTarget string
+	viewportConn    *cdpConn
+	viewportCancel  context.CancelFunc
+	// emulationMu serializes CDP calls on viewportConn. Taken before mu.
+	emulationMu sync.Mutex
 	// throttle holds the network throttle in force, nil when there is none.
 	throttle *throttleConn
 	// explicitHandoff blocks agent actions and enables viewer input until
@@ -1404,6 +1411,7 @@ func (s *cobrowseSession) statusProbed(parent context.Context) (st CobrowseSessi
 			st.OpenTargets = len(snap.Targets)
 			st.ActiveTarget = snap.Active
 			s.mu.Lock()
+			st.Device = s.deviceLocked(snap.Active)
 			if s.throttle != nil && !strings.HasSuffix(s.throttle.page, "/"+snap.Active) {
 				// The throttle is on a page that is no longer the active one.
 				st.Throttle = ThrottleNone
@@ -1431,6 +1439,9 @@ func (s *cobrowseSession) statusProbed(parent context.Context) (st CobrowseSessi
 	}
 	st.URL = t.URL
 	s.noteURL(t.URL)
+	s.mu.Lock()
+	st.Device = s.deviceLocked(t.ID)
+	s.mu.Unlock()
 	return st
 }
 
@@ -1465,6 +1476,8 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		Generation:      s.generation,
 		Egress:          s.egress,
 		ViewportControl: CobrowseViewportV1,
+		Device:          s.deviceLocked(""),
+		DevicePresets:   DevicePresetsV1,
 		Throttle:        s.throttleLocked(),
 		NetworkThrottle: NetworkThrottleV1,
 	}
@@ -1484,7 +1497,7 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.FileUploadPageFence = FileUploadPageFenceV1
 		st.InputEdit = InputEditV1
 	} else {
-		st.Features = []string{"tabs"}
+		st.Features = []string{"tabs", DevicePresetsV1}
 	}
 	// Batch fill and the site fence run on tracked and untracked sessions alike.
 	st.BatchFill = BatchFillV1

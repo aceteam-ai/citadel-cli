@@ -72,8 +72,10 @@ const (
 	CobrowseSessionActionKey           = "key"
 	CobrowseSessionActionScroll        = "scroll"
 	CobrowseSessionActionSetViewport   = "set_viewport"
-	CobrowseSessionActionExtract       = "extract"
-	CobrowseSessionActionFormSchema    = "form_schema"
+	// CobrowseSessionActionSetDevice applies a device preset (platform.DevicePresetsV1).
+	CobrowseSessionActionSetDevice  = "set_device"
+	CobrowseSessionActionExtract    = "extract"
+	CobrowseSessionActionFormSchema = "form_schema"
 	// CobrowseSessionActionFill fills up to 50 fields in one job
 	// (platform.BatchFillV1); see parseFillAction for the payload.
 	CobrowseSessionActionFill = "fill"
@@ -186,7 +188,7 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionSetViewport:
+	case CobrowseSessionActionSetViewport, CobrowseSessionActionSetDevice:
 		err = run()
 	case CobrowseSessionActionSetFileInput:
 		// The approved chooser path validates target_id under the session
@@ -278,7 +280,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
-		features = append(features, platform.BatchFillV1)
+		features = append(features, platform.BatchFillV1, platform.DevicePresetsV1)
 		out := map[string]any{}
 		out["profile_isolation"] = platform.ProfileIsolation()
 		out["features"] = h.sealedCapabilities(ctx, out, features)
@@ -490,21 +492,44 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		return sessionStatusResult(st)
 
+	case CobrowseSessionActionSetDevice:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("set_device requires a 'session_id' field")
+		}
+		st, err := mgr.SetDevice(id, job.Payload["target_id"], job.Payload["device"])
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+
 	case CobrowseSessionActionScreenshot:
 		id := job.Payload["session_id"]
 		if id == "" {
 			return nil, fmt.Errorf("screenshot requires a 'session_id' field")
 		}
+		fullPage := false
+		switch job.Payload["full_page"] {
+		case "", "false":
+		case "true":
+			fullPage = true
+		default:
+			return nil, fmt.Errorf("screenshot 'full_page' must be true or false")
+		}
 		var img string
 		var st platform.CobrowseSessionStatus
 		var page platform.CobrowseTarget
 		var err error
-		if !mgr.SessionTargetsEnabled(id) && job.Payload["target_id"] == "" {
+		if !fullPage && !mgr.SessionTargetsEnabled(id) && job.Payload["target_id"] == "" {
 			// Preserve main's single-connection screenshot and status read for
 			// legacy sessions; tracked reads also carry the selected page.
 			img, st, err = mgr.ScreenshotStatus(id)
 		} else {
-			img, page, err = mgr.ScreenshotTarget(id, job.Payload["target_id"])
+			if fullPage {
+				img, page, err = mgr.ScreenshotFullPage(id, job.Payload["target_id"])
+			} else {
+				img, page, err = mgr.ScreenshotTarget(id, job.Payload["target_id"])
+			}
 			if err == nil {
 				var ok bool
 				st, ok = mgr.SessionStatus(id)
