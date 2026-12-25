@@ -107,14 +107,14 @@ func (c *swapController) StopNonDurable(name string) error {
 }
 
 // swapStartModel returns the model a swap's SERVICE_START should carry. For a
-// GGUF engine (llamacpp, bonsai) the file is the one an earlier SERVICE_START
+// model-file engine (llamacpp, bonsai, basalt) the file is the one an earlier SERVICE_START
 // already resolved and persisted, which is also what the swap advertised; the
 // inference request's model string is only a substring match against it, and
 // re-resolving that string could rewrite the stored selection or fail as
 // ambiguous. So the persisted file is passed (and "" when none is stored, which
 // leaves the compose default). Other engines keep the requested model.
 func swapStartModel(configDir, backend, requested string) string {
-	if !svcports.IsGGUFModelEngine(backend) {
+	if !svcports.IsModelFileEngine(backend) {
 		return requested
 	}
 	envPath := compose.SiblingEnvPath(filepath.Join(configDir, "services", backend+".yml"))
