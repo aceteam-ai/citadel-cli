@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"mime/multipart"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -219,6 +220,16 @@ func TestApprovalMasksDisguisedCredentials(t *testing.T) {
 		"next=https%3A%2F%2Fexample.com%2F%3Ftoken%3D" + sentinel,
 		"next=https%253A%252F%252Fexample.com%252F%253Ftoken%253D" + sentinel,
 		"variables=%7B%22password%22%3A%22" + sentinel + "%22%7D", "a=1;password=" + sentinel,
+		"pw=" + sentinel, "userpwd=" + sentinel, "newpass=" + sentinel, "pincode=" + sentinel, "PINCode=" + sentinel,
+		"PINnumber=" + sentinel, "userpin=" + sentinel, "otpcode=" + sentinel, "OTPCode=" + sentinel, "smscode=" + sentinel,
+		"authcode=" + sentinel, "cardno=" + sentinel, "privatekey=" + sentinel, "accesskey=" + sentinel,
+		"name=password&value=" + sentinel, "value=" + sentinel + "&name=userpwd", "label=Your+new+password&value=" + sentinel,
+		"value=" + sentinel + strings.Repeat("&a=1", MaxApprovalFields) + "&name=password",
+		"data=" + url.QueryEscape(`{"name":"password","value":"`+sentinel+`"}`),
+		"data=" + url.QueryEscape(`["password","`+sentinel+`"]`),
+		"data=" + url.QueryEscape(`{"name":"p\u0061ssword","value":"`+sentinel+`"}`),
+		"data=" + url.QueryEscape("name=password&value="+sentinel),
+		"data=" + url.QueryEscape("5% "+url.QueryEscape("name=password&value="+sentinel)),
 	} {
 		a := BuildApproval(postFacts("https://example.com/x?"+body, "application/x-www-form-urlencoded"), []byte(body))
 		if b, _ := json.Marshal(a); strings.Contains(string(b), sentinel) || len(a.Fields) == 0 {
@@ -236,6 +247,55 @@ func TestApprovalMasksDisguisedCredentials(t *testing.T) {
 	a = BuildApproval(postFacts("https://example.com/x", mw.FormDataContentType()), buf.Bytes())
 	if len(a.Fields) != 1 || !a.Fields[0].Masked {
 		t.Errorf("long multipart token shown: %+v", a.Fields)
+	}
+	for _, body := range []string{
+		`{"fields":[{"name":"password","value":"` + sentinel + `"}]}`,
+		`{"name":"password","value":"` + sentinel + `"}`,
+		`{"value":"` + sentinel + `","name":"PINCode"}`,
+		`{"value":{"raw":["` + sentinel + `"]},"name":"password"}`,
+		`{"field":{"name":"password"},"value":"` + sentinel + `"}`,
+		`{"pair":["password","` + sentinel + `"]}`,
+		`{"names":["user","password"],"values":["bob","` + sentinel + `"]}`,
+		`{"data":"{\"name\":\"password\",\"value\":\"` + sentinel + `\"}"}`,
+	} {
+		a := BuildApproval(postFacts("https://example.com/x", "application/json"), []byte(body))
+		if b, _ := json.Marshal(a); a.BodyFormat != BodyJSON || len(a.Fields) == 0 || strings.Contains(string(b), sentinel) {
+			t.Errorf("%s: %s", body, b)
+		}
+	}
+	buf.Reset()
+	mw = multipart.NewWriter(&buf)
+	_ = mw.WriteField("name", "password")
+	_ = mw.WriteField("value", sentinel)
+	_ = mw.Close()
+	pairs := buf.String()
+	for _, body := range []string{pairs, strings.ReplaceAll(pairs, `name="value"`, `x="y"`), strings.ReplaceAll(strings.ReplaceAll(pairs, `name="value"`, `x="y"`), "password", "Ada")} {
+		a := BuildApproval(postFacts("https://example.com/x", mw.FormDataContentType()), []byte(body))
+		if b, _ := json.Marshal(a); len(a.Fields) != 2 || strings.Contains(string(b), sentinel) {
+			t.Errorf("multipart: %s", b)
+		}
+	}
+	for path, want := range map[string]string{
+		"/reset/0123456789abcdef0123456789abcdef": "/reset/[masked]",
+		"/token/" + sentinel + "/done":            "/token/[masked]/done",
+		"/blog/top-10-places-to-visit-in-2026":    "/blog/top-10-places-to-visit-in-2026",
+	} {
+		if got := maskPath(path); got != want {
+			t.Errorf("path %s = %s, want %s", path, got, want)
+		}
+	}
+	for _, v := range []string{"4111111111111111", "pay 4111 1111 1111 1111 123", "4111-1111-1111-1111"} {
+		if !field("n", v).Masked {
+			t.Errorf("card number shown: %s", v)
+		}
+	}
+	// An ordinary form stays readable, or the human cannot decide on it.
+	form := BuildApproval(postFacts("https://example.com/x", "application/x-www-form-urlencoded"),
+		[]byte("shipping_address=12+Main+St&country=Philippines&email=kpinto%40example.com&site=https%3A%2F%2Fexample.com%2Fa&phone=415-555-0100"))
+	for _, f := range form.Fields {
+		if f.Masked {
+			t.Errorf("ordinary field masked: %+v", f)
+		}
 	}
 	plain := field("comment", "meet at 10:30, 50% off")
 	if plain.Masked || plain.Value != "meet at 10:30, 50% off" {

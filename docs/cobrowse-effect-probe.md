@@ -37,7 +37,8 @@ request itself (D6). `effectguard.BuildApproval` owns that presentation:
 origin, the path and its query parameters, and the body fields of a form,
 JSON or multipart body, with credential values masked (by field name, and by
 value shape, including tokens in a path segment and credential-named pairs
-nested inside a value; a value with no name is hidden), file parts named without their
+nested inside a value; a value with no name is hidden, and so is every value
+beside one that itself names a credential, as in `name=password&value=...`), file parts named without their
 file name or contents, and every part bounded. Other or malformed bodies, and
 bodies over 64 KiB, show only their size. The presentation lives in the held
 table entry and is dropped when the request is decided, expires or the
