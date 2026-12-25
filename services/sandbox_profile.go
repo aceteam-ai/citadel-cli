@@ -48,10 +48,15 @@
 // into its image. This is a contract term on consumers (e.g. #1264's extractor
 // image).
 //
-// Residual, documented (not a defect this profile can close): a container on an
-// internal bridge can still reach the bridge's own gateway IP, i.e. host services
-// bound to 0.0.0.0 (ollama's default host publish). Compose cannot block that;
-// callers who care must bind such host services loopback-only (services/bind.go).
+// Residual (citadel-cli#1293): a container on an internal bridge can still reach
+// the bridge's own gateway IP, i.e. host services bound to 0.0.0.0. Compose
+// cannot block that. The dispatch guard (jobs.EnsureSandboxedModuleAvailable)
+// checks every manifest compose file and every running container in the selected
+// runtime, refusing exposure or an unknown result. `citadel doctor` warns about
+// embedded engines. Still open: host listeners outside that runtime (a native
+// engine or another host process) are not covered without a host firewall
+// rule, and the isolation proof has run on rootful Docker only, not on rootless
+// Podman. Until both close, no consumer may run untrusted input on this profile.
 //
 // services is a leaf package (pure, yaml only); the runtime-seam probe, the typed
 // dispatch-refusal error, and the #1287 lifecycle preset live in internal/jobs

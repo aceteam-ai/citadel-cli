@@ -431,7 +431,7 @@ func TestRenderDoctorReport_BindExposureWarns(t *testing.T) {
 	}
 	renderDoctorReport(&buf, r)
 	out := buf.String()
-	for _, want := range []string{"ENGINE NETWORK EXPOSURE", "[WARN]", "vllm is published on ALL network interfaces", "Overall: OK"} {
+	for _, want := range []string{"ENGINE NETWORK EXPOSURE", "[WARN]", "vllm is published on ALL network interfaces", sandboxExposureDoctorNote, "Overall: OK"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered report missing %q\nfull output:\n%s", want, out)
 		}
@@ -453,6 +453,9 @@ func TestRenderDoctorReport_NoBindExposure(t *testing.T) {
 	}
 	if !strings.Contains(out, "no embedded engine is published on all interfaces") {
 		t.Errorf("expected the no-exposure OK line:\n%s", out)
+	}
+	if strings.Contains(out, sandboxExposureDoctorNote) {
+		t.Errorf("the sandbox refusal note must only accompany an exposure warning:\n%s", out)
 	}
 }
 
