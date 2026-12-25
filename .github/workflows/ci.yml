@@ -142,7 +142,7 @@ jobs:
     name: Build + Test
     runs-on: ubuntu-latest
     if: always()
-    needs: [check, test, macos-cobrowse]
+    needs: [check, test, macos-cobrowse, workspace-quota]
     steps:
       - name: All build and test jobs succeeded
         env:
@@ -155,6 +155,31 @@ jobs:
               exit 1
             fi
           done
+
+  # A GPU workspace's disk limit against real engines (citadel-cli#2505): a
+  # write past the limit fails in the container, the host keeps its space, and
+  # an engine that cannot enforce the limit is refused with the reason.
+  workspace-quota:
+    name: Workspace disk quota (runtime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install XFS tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xfsprogs
+
+      - name: Quota enforcement and refusal
+        run: ./scripts/workspace-quota-runtime-fixture.sh
 
   # macOS co-browse gate (citadel-cli#1903, #1909). Runs the darwin-tagged
   # host-runner, session-dir and local-mode tests on GitHub-hosted macos-latest.

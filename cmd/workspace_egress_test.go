@@ -98,6 +98,8 @@ func newWorkspaceEgressFixture(t *testing.T) *workspaceEgressFixture {
 
 	f.ops = &liveModuleOps{
 		log: func(string, ...any) {},
+		// Never ask this machine's engine for a volume.
+		probeWorkspaceVolume: func(context.Context, catalog.ContainerRuntime, map[string]string) error { return nil },
 		resolveWorkspace: func() (*catalog.ResolvedCatalogService, error) {
 			return &catalog.ResolvedCatalogService{
 				SourceName: catalog.DefaultSourceName, ComposePath: source,

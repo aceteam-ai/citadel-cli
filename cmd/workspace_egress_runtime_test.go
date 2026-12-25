@@ -45,6 +45,13 @@ func TestWorkspaceEgressRuntime(t *testing.T) {
 	}
 	t.Setenv(catalog.RuntimeOverrideEnv, engine)
 	writeManifestWithServices(t, nil)
+	// A hosted runner's storage cannot enforce a disk limit; the quota fixture
+	// covers that. The owner's opt-in lands in the scratch node directory.
+	uncapped := newPermissionWorkspaceUncappedDiskCommand(nodePermissionsDir)
+	uncapped.SetArgs([]string{"enable"})
+	if err := uncapped.Execute(); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("XDG_DATA_HOME", filepath.Join(account.HomeDir, ".local", "share"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(account.HomeDir, ".config"))
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/"+account.Uid)

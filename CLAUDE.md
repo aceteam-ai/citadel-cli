@@ -94,6 +94,21 @@ readiness route choice and `guest.screenshot` the saved image rules; the package
 config dir, cmd injects it. It runs no model and no container, and does not dial-filter own or
 hypervisor addresses yet (S7.3). Tests: `internal/computeruse/target_test.go`, `cmd/computer_use_test.go`.
 
+`cmd.decideWorkspaceDisk` (`cmd/workspace_quota.go`, citadel-cli#2505) owns whether a GPU workspace volume is
+capped, refused or uncapped. It asks the engine to create a throwaway volume with the cap
+(`probeWorkspaceVolume`) rather than inspecting the host filesystem, because only the engine knows where its
+volumes live and whether it may set project quotas. It runs before any teardown, so a refused update leaves the
+installed workspace running. The uncapped opt-in is `workspace_uncapped_disk`, local only
+(`citadel permission workspace-uncapped-disk` is its only writer, `savePermissionsChecked` keeps it): never read it
+from an assignment's config, which a tenant may influence. It never removes a cap the engine can enforce, and
+`workspaceDisk.validate` refuses the zero value. A project quota alone does not bind a tenant: a file's owner may move
+it to another project, so a capped workspace also needs `workspaceSeccompProfile`, the vendored engine default with
+the `workspaceDeniedIoctls` removed. Podman takes that profile through Docker Compose only from
+`minWorkspaceCapPodman` on, so `workspaceSeccompSupport` counts an older one, or an unreadable version, as unable to
+enforce the cap; never drop the seccomp option to make such a workspace start. Review that list if `browserruntime.SeccompProfileJSON` is updated to allow
+`file_setattr`. The Workspace disk quota CI job runs `scripts/workspace-quota-runtime-fixture.sh`, which proves both
+the cap and the refusal.
+
 `streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
 (#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
 fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
