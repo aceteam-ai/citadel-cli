@@ -160,18 +160,18 @@ var keywordCategory = map[string]FieldCategory{
 
 // Category computes the field category of a descriptor: the strictest of what
 // the input type, the autocomplete tokens and the keywords say. A search
-// control is none unless it is a password input; typing into it can still be
-// personal through DetectValue.
+// control is none unless it is a password input or has a credential or payment
+// autocomplete token; typing into it can still be personal through DetectValue.
 func Category(d Descriptor) FieldCategory {
 	ty := strings.ToLower(strings.TrimSpace(d.InputType))
 	if ty == "password" {
 		return CategoryCredential
 	}
 	ac := autofillFieldCategory(d.Autocomplete)
-	if ac == CategoryCredential || ac == CategoryPayment {
-		return ac
-	}
 	if d.Search || ty == "search" || strings.EqualFold(strings.TrimSpace(d.Role), "searchbox") {
+		if ac == CategoryCredential || ac == CategoryPayment {
+			return ac
+		}
 		return CategoryNone
 	}
 	switch ty {

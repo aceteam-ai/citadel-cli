@@ -27,10 +27,17 @@ var ErrDetect = errors.New("value could not be checked")
 
 var (
 	emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+`)
-	cardRe  = regexp.MustCompile(`\d{4}[ .-]\d{4}[ .-]\d{4}[ .-]\d{4}|\d{4}[ .-]\d{6}[ .-]\d{5}|\d{13,19}`)
-	phoneRe = regexp.MustCompile(`\+\d{1,3}[ .-]?\d{2,4}[ .-]?\d{3,4}[ .-]?\d{3,4}|\(\d{3}\)[ .-]?\d{3}[ .-]?\d{4}|\d{3}[ .-]\d{3}[ .-]\d{4}|\d{10,11}`)
-	ssnRe   = regexp.MustCompile(`\d{3}[- ]?\d{2}[- ]?\d{4}`)
-	sinRe   = regexp.MustCompile(`\d{3}[- ]?\d{3}[- ]?\d{3}`)
+	cardRes = []*regexp.Regexp{
+		regexp.MustCompile(`^\d{4}[ .-]\d{4}[ .-]\d{4}[ .-]\d{4}[ .-]\d{3}`),
+		regexp.MustCompile(`^\d{4}[ .-]\d{4}[ .-]\d{4}[ .-]\d{4}`),
+		regexp.MustCompile(`^\d{4}[ .-]\d{6}[ .-]\d{5}`),
+		regexp.MustCompile(`^\d{4}[ .-]\d{6}[ .-]\d{4}`),
+		regexp.MustCompile(`^\d{4}[ .-]\d{4}[ .-]\d{5}`),
+		regexp.MustCompile(`^\d{13,19}`),
+	}
+	phoneRe = regexp.MustCompile(`^\+\d{1,3}(?:[ .-]\(?\d{1,4}\)?){2,6}|^\(\d{2,3}\)[ .-]?\d{3,4}[ .-]?\d{3,4}|^\d{2}(?:[ .-]\d{2}){4}|^\d{3}[ .-]\d{3}[ .-]\d{4}|^\d{10,11}`)
+	ssnRe   = regexp.MustCompile(`^\d{3}-\d{2}-\d{4}|^\d{3} \d{2} \d{4}|^\d{9}`)
+	sinRe   = regexp.MustCompile(`^\d{3}-\d{3}-\d{3}|^\d{3} \d{3} \d{3}|^\d{9}`)
 	ibanRe  = regexp.MustCompile(`[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]){11,30}`)
 )
 
@@ -60,33 +67,20 @@ func DetectValue(v string) ([]string, error) {
 			found[DetectIBAN] = true
 		}
 	}
-	for _, loc := range cardRe.FindAllStringIndex(v, -1) {
-		if !numericBoundary(v, loc[0], loc[1]) {
-			continue
-		}
-		d := digitsOnly(v[loc[0]:loc[1]])
-		if luhn(d) {
+	for _, re := range cardRes {
+		if scanNumericCandidates(v, re, func(m string) bool { return luhn(digitsOnly(m)) }) {
 			found[DetectCard] = true
+			break
 		}
 	}
-	for _, loc := range ssnRe.FindAllStringIndex(v, -1) {
-		if numericBoundary(v, loc[0], loc[1]) && ssnValid(digitsOnly(v[loc[0]:loc[1]])) {
-			found[DetectSSN] = true
-		}
+	if scanNumericCandidates(v, ssnRe, func(m string) bool { return ssnValid(digitsOnly(m)) }) {
+		found[DetectSSN] = true
 	}
-	for _, loc := range sinRe.FindAllStringIndex(v, -1) {
-		if numericBoundary(v, loc[0], loc[1]) && sinValid(digitsOnly(v[loc[0]:loc[1]])) {
-			found[DetectSIN] = true
-		}
+	if scanNumericCandidates(v, sinRe, func(m string) bool { return sinValid(digitsOnly(m)) }) {
+		found[DetectSIN] = true
 	}
-	for _, loc := range phoneRe.FindAllStringIndex(v, -1) {
-		if !numericBoundary(v, loc[0], loc[1]) {
-			continue
-		}
-		m := v[loc[0]:loc[1]]
-		if phoneShape(m, digitsOnly(m)) {
-			found[DetectPhone] = true
-		}
+	if scanNumericCandidates(v, phoneRe, func(m string) bool { return phoneShape(m, digitsOnly(m)) }) {
+		found[DetectPhone] = true
 	}
 	out := make([]string, 0, len(found))
 	for _, n := range []string{DetectCard, DetectEmail, DetectIBAN, DetectPhone, DetectSIN, DetectSSN} {
@@ -95,6 +89,29 @@ func DetectValue(v string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// scanNumericCandidates retries each token start, including starts inside a
+// rejected match. The expressions are anchored, so a failed candidate cannot
+// consume a valid value that follows it.
+func scanNumericCandidates(s string, re *regexp.Regexp, valid func(string) bool) bool {
+	for i := 0; i < len(s); i++ {
+		if (s[i] < '0' || s[i] > '9') && s[i] != '+' && s[i] != '(' {
+			continue
+		}
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		loc := re.FindStringIndex(s[i:])
+		if loc == nil || loc[0] != 0 {
+			continue
+		}
+		end := i + loc[1]
+		if numericBoundary(s, i, end) && valid(s[i:end]) {
+			return true
+		}
+	}
+	return false
 }
 
 func numericBoundary(s string, start, end int) bool {
@@ -184,14 +201,6 @@ func ssnValid(d string) bool {
 // that is issued (not 0 or 8).
 func sinValid(d string) bool {
 	return d[0] != '0' && d[0] != '8' && luhn(d)
-}
-
-// sinShape accepts nine plain digits or the 3-3-3 grouping.
-func sinShape(m string) bool {
-	if len(m) == 9 {
-		return true
-	}
-	return len(m) == 11 && (m[3] == ' ' || m[3] == '-') && m[7] == m[3]
 }
 
 // phoneShape accepts 10 to 15 digits that are written as a phone number: a

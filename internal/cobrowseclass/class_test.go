@@ -59,8 +59,11 @@ func TestCategory(t *testing.T) {
 		{"email and password keywords", Descriptor{Label: "Email or password"}, CategoryCredential},
 		{"email address", Descriptor{Label: "Email address"}, CategoryContact},
 		{"type email, ac off, name pwd", Descriptor{InputType: "email", Autocomplete: "off", Name: "pwd"}, CategoryCredential},
+		{"payment ac and password name", Descriptor{InputType: "text", Autocomplete: "cc-csc", Name: "password"}, CategoryCredential},
+		{"payment ac and pin label", Descriptor{InputType: "text", Autocomplete: "cc-number", Label: "PIN"}, CategoryCredential},
 		// non-text types
 		{"checkbox named email", Descriptor{InputType: "checkbox", Name: "email"}, CategoryNone},
+		{"checkbox with payment ac", Descriptor{InputType: "checkbox", Autocomplete: "cc-number"}, CategoryNone},
 		{"hidden named ssn", Descriptor{InputType: "hidden", Name: "ssn"}, CategoryNone},
 	}
 	for _, c := range cases {
@@ -146,6 +149,56 @@ func TestDetectValue(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDetectValueAfterRejectedNumericCandidate(t *testing.T) {
+	cases := []struct {
+		name, value, hit string
+	}{
+		{"year before card", "2026 4111 1111 1111 1111", DetectCard},
+		{"newline before card", "2026\n4111 1111 1111 1111", DetectCard},
+		{"zip before card", "90210 4111 1111 1111 1111", DetectCard},
+		{"short number before ssn", "101 123456789", DetectSSN},
+		{"short number before sin", "101 130692544", DetectSIN},
+		{"group before sin", "100 130 692 544", DetectSIN},
+		{"group before phone", "123 456 5551234567", DetectPhone},
+		{"four six four card", "3622 720609 3210", DetectCard},
+		{"nineteen digit grouped card", "4000 0000 0000 0000 006", DetectCard},
+		{"phone with one and two digit groups", "+33 1 42 68 53 00", DetectPhone},
+		{"phone with one digit group and dashes", "+81-3-1234-5678", DetectPhone},
+		{"phone with trunk prefix", "+44 (0) 20 7946 0958", DetectPhone},
+		{"phone with parenthesized area", "(020) 7946 0958", DetectPhone},
+		{"phone with local two digit groups", "06 12 34 56 78", DetectPhone},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			hits, err := DetectValue(c.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !containsHit(hits, c.hit) {
+				t.Fatalf("DetectValue(%q) = %v, missing %q", c.value, hits, c.hit)
+			}
+		})
+	}
+	for _, value := range []string{"123-45 6789", "130-692 544"} {
+		hits, err := DetectValue(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if containsHit(hits, DetectSSN) || containsHit(hits, DetectSIN) {
+			t.Errorf("inconsistent grouping %q detected as SSN or SIN: %v", value, hits)
+		}
+	}
+}
+
+func containsHit(hits []string, want string) bool {
+	for _, hit := range hits {
+		if hit == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestDetectorErrorIsPersonal(t *testing.T) {
