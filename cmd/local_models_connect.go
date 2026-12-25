@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -139,6 +140,12 @@ func runLocalModelsConnect(name, stateDir string, env harnessEnv, write, yes, re
 	}
 	if err != nil {
 		return fmt.Errorf("read the model host state: %w", err)
+	}
+	if state.KeyFile != filepath.Join(stateDir, localmodels.HostKeyFileName) {
+		return errors.New("model host state names an unexpected key file")
+	}
+	if err := platform.ValidatePrivateFile(state.KeyFile); err != nil {
+		return fmt.Errorf("model host key file is unsafe: %w", err)
 	}
 	h, err := app.spec(env, state)
 	if err != nil {

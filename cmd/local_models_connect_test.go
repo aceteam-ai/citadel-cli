@@ -56,7 +56,11 @@ func TestLocalModelsConnectPrintsWithoutWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	for _, want := range []string{`"baseURL": "http://127.0.0.1:41234/v1"`, `"@ai-sdk/openai-compatible"`, `"qwen-test"`, "{file:" + filepath.Join(stateDir, localmodels.HostKeyFileName) + "}"} {
+	fileReference, err := json.Marshal("{file:" + filepath.Join(stateDir, localmodels.HostKeyFileName) + "}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"baseURL": "http://127.0.0.1:41234/v1"`, `"@ai-sdk/openai-compatible"`, `"qwen-test"`, string(fileReference)} {
 		if !strings.Contains(got, want) {
 			t.Errorf("output missing %q:\n%s", want, got)
 		}
@@ -177,5 +181,21 @@ func TestOpencodeProviderSpecRefusesUnsafeKeyPath(t *testing.T) {
 		if _, err := opencodeProviderSpec(harnessEnv{goos: "linux", home: "/h"}, state); err == nil {
 			t.Errorf("key file %q was accepted", keyFile)
 		}
+	}
+}
+
+func TestLocalModelsConnectRejectsUnexpectedKeyFile(t *testing.T) {
+	stateDir, _, env := connectFixture(t)
+	state, err := localmodels.ReadHostState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.KeyFile = filepath.Join(stateDir, "different-key")
+	if err := localmodels.WriteHostState(stateDir, state); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runLocalModelsConnect("opencode", stateDir, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "unexpected key file") {
+		t.Fatalf("unexpected key file: %v", err)
 	}
 }

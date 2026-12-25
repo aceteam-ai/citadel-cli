@@ -983,7 +983,8 @@ first-run checks, and the windows CI job runs the built binary's
 `cmd.modelProviderApps` owns which agent apps `citadel local models connect`
 (#2148 S10) writes an OpenAI-compatible provider entry into, and its shape; it
 reuses `mergeHarnessConfig` (consent, backup, `--replace`). The entry comes
-only from the running model host's published state (`localmodels.ReadHostState`):
+only from the model host's published state (`localmodels.ReadHostState`), with
+the key path confined to the canonical private host-key file:
 no account, no network call, and the key is referenced by file
 (opencode's `{file:...}`), never copied. The host's port is not yet stable
 across restarts, so the command says to re-run it.
