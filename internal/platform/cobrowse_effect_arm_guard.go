@@ -44,12 +44,22 @@ func (m *CobrowseSessionManager) ArmEffectGuard(id, approvalID string, grantedSi
 	s.effectSites = sites
 	s.mu.Unlock()
 
+	// Every failure below returns only after the proxy has stopped accepting.
+	// Closing the watcher is not enough: that returns at once when another
+	// goroutine is already closing it.
+	armed := false
+	defer func() {
+		if !armed {
+			proxy.Close()
+		}
+	}()
 	var w *effectWatcher
 	err := proxy.HoldTraffic()
 	if err == nil {
 		w, err = startEffectWatcher(s, proc, proxy, func() { _ = m.Stop(id) })
 	}
 	if err != nil {
+		// Close the route before the browser starts to shut down.
 		proxy.Close()
 		go m.Stop(id)
 		return CobrowseSessionStatus{}, err
@@ -68,6 +78,7 @@ func (m *CobrowseSessionManager) ArmEffectGuard(id, approvalID string, grantedSi
 		return CobrowseSessionStatus{}, ErrEffectArmUnavailable
 	}
 	s.effectWatcher = w
+	armed = true
 	s.mu.Unlock()
 	return s.status(), nil
 }

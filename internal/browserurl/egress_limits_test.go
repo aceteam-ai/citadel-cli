@@ -347,3 +347,35 @@ func TestHoldTrafficFailsClosedAtTheBound(t *testing.T) {
 		t.Fatalf("hold on a closed guard = %v", err)
 	}
 }
+
+// Close must not return while the proxy still accepts connections, even when it
+// runs before the server goroutine has started (citadel-cli#2737) or while
+// another Close is under way.
+func TestCloseReturnsAfterTheListenerStopped(t *testing.T) {
+	for i := range 300 {
+		g, err := StartEgressGuard(nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := strings.TrimPrefix(g.ProxyURL(), "http://")
+		open := make(chan bool, 2)
+		for range 2 {
+			go func() {
+				g.Close()
+				c, err := net.Dial("tcp", addr)
+				if err == nil {
+					_ = c.Close()
+				}
+				open <- err == nil
+			}()
+		}
+		if first, second := <-open, <-open; first || second {
+			t.Fatalf("guard %d still accepts connections after Close", i)
+		}
+		select {
+		case <-g.Failed():
+			t.Fatal("Close was reported as a server failure")
+		default:
+		}
+	}
+}

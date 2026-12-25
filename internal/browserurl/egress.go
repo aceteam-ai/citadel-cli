@@ -64,6 +64,8 @@ type EgressGuard struct {
 	// closing is set by Close; failed is closed when Serve exits without it.
 	closing atomic.Bool
 	failed  chan struct{}
+	// served is closed when Serve has returned, which closes the listener.
+	served chan struct{}
 }
 
 // ErrEgressRefused is returned when a destination is not a public address.
@@ -156,6 +158,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		ln: ln, conns: map[net.Conn]struct{}{}, ends: map[uint64]func(){},
 		canaryHost: hex.EncodeToString(tok[:]) + canarySuffix,
 		failed:     make(chan struct{}),
+		served:     make(chan struct{}),
 	}
 	g.trafficAllowed.Store(!o.HoldTraffic)
 	maxConns, idle := o.MaxConns, o.IdleTimeout
@@ -180,6 +183,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 	g.srv = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: idle}
 	go func() {
 		_ = g.srv.Serve(ln)
+		close(g.served)
 		if !g.closing.Load() {
 			close(g.failed)
 		}
@@ -289,11 +293,16 @@ func (g *EgressGuard) ProxyURL() string { return "http://" + g.ln.Addr().String(
 // Refused reports how many connections were refused.
 func (g *EgressGuard) Refused() int64 { return g.refused.Load() }
 
-// Close stops the guard and drops open tunnels. It cannot be reopened.
+// Close stops the guard and drops open tunnels. It cannot be reopened. No
+// request is admitted once Close has begun, and the listener no longer accepts
+// connections when it returns.
 func (g *EgressGuard) Close() {
 	g.closing.Store(true)
 	g.stopTraffic()
 	_ = g.srv.Close()
+	// The server closes only a listener that Serve has already registered. When
+	// Serve starts later it sees the shutdown and closes the listener itself.
+	<-g.served
 	g.fwd.CloseIdleConnections()
 }
 
