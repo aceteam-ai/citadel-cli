@@ -279,7 +279,9 @@ get_latest_version() {
   local version
 
   msg "Fetching latest stable version information..."
-  version=$(curl -sSL "$latest_url" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+  # -f keeps an HTTP error page from ever being parsed as a version.
+  version=$(curl -fsSL --max-time 60 --max-filesize 1048576 "$latest_url" |
+    grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/') || version=""
 
   if [ -z "$version" ]; then
     err "Could not determine the latest stable version. Check the repository releases."
@@ -312,10 +314,11 @@ install_citadel() {
     err "Invalid release version."
   fi
   # A checksum is trusted only after verifying its release signature.
-  if ! curl -fsSL -o "${tmp_dir}/${checksum_file}" "${download_url_base}/${checksum_file}"; then
+  if ! curl -fsSL --max-time 300 --max-filesize 65536 \
+      -o "${tmp_dir}/${checksum_file}" "${download_url_base}/${checksum_file}"; then
     err "Failed to download checksums file."
   fi
-  if ! curl -fsSL -o "${tmp_dir}/checksums.txt.sig" "${download_url_base}/checksums.txt.sig"; then
+  if ! curl -fsSL --max-time 300 --max-filesize 4096 -o "${tmp_dir}/checksums.txt.sig" "${download_url_base}/checksums.txt.sig"; then
     err "Failed to download release signature."
   fi
   msg "Verifying release signature..."
