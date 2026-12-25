@@ -117,6 +117,7 @@ func runStandardStatus(commandCtx context.Context) {
 	manifest, _, _ := findAndReadManifest()
 
 	printBackendRefusalBanner(w)
+	printCloneBanner(w)
 
 	headerColor.Fprintf(w, "--- 📊 Citadel Node Status (%s) ---\n", Version)
 	printStatusServer(w, authServiceURL)
@@ -728,7 +729,23 @@ func dashboardPeerFrom(peer network.PeerInfo) dashboard.PeerInfo {
 		IP:       peer.IP,
 		Online:   peer.Online,
 		Protocol: peer.Protocol,
+
+		ExitNode:       peer.ExitNode,
+		ExitNodeOption: peer.ExitNodeOption,
 	}
+}
+
+// exitNodeLabel describes a peer's exit-node role for the text status: in use
+// when this process routes through it, available when it offers an approved
+// exit route, and nothing otherwise.
+func exitNodeLabel(peer network.PeerInfo) string {
+	switch {
+	case peer.ExitNode:
+		return " [exit node: in use]"
+	case peer.ExitNodeOption:
+		return " [exit node: available]"
+	}
+	return ""
 }
 
 func dashboardServiceStatus(check managedServiceHealth) dashboard.ServiceStatus {
@@ -1314,6 +1331,7 @@ func printPeerInfo(w *tabwriter.Writer) {
 		if peer.Protocol != "" {
 			extraInfo += fmt.Sprintf(" {%s}", peer.Protocol)
 		}
+		extraInfo += exitNodeLabel(peer)
 
 		fmt.Fprintf(w, "    %s %s%s\n", statusStr, peerDisplay, extraInfo)
 	}

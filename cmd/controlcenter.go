@@ -208,6 +208,10 @@ func controlCenterAPIPublisherConfig(client *redisapi.Client, nodeID, headscaleN
 	}
 }
 
+// gpuComputeCapsFn is the compute-capability probe behind the service choices
+// and the start admission; a var so tests need no GPU.
+var gpuComputeCapsFn = platform.GPUComputeCapsCached
+
 // Keep a live, adoptable external engine visible without advertising a new
 // managed CUDA launch. An isolated node never observes the shared endpoint.
 func controlCenterAvailableServicesForHost(goos string, gpuCount func() int, serving func(context.Context, string, int) ([]string, bool)) []string {
@@ -223,7 +227,8 @@ func controlCenterAvailableServicesForHost(goos string, gpuCount func() int, ser
 			}
 		}
 	}
-	return services.AvailableServicesForHost(goos, func() int { return count }, observed...)
+	return services.FilterByComputeCap(
+		services.AvailableServicesForHost(goos, func() int { return count }, observed...), gpuComputeCapsFn)
 }
 
 func externalEngineServingForChoices(_ context.Context, name string, _ int) ([]string, bool) {
@@ -267,6 +272,9 @@ func runControlCenter() {
 	// Start the demo server in the background
 	startDemoServer()
 
+	// The Control Center's activity log does not exist until New returns, so
+	// the live permission apply below reaches it through this variable.
+	var ccActivity func(level, msg string)
 	cfg := controlcenter.Config{
 		Version:          Version,
 		AuthServiceURL:   authServiceURL,
@@ -304,6 +312,11 @@ func runControlCenter() {
 			},
 			SaveToggle: func(name string, enabled bool) error {
 				return toggleNodePermission(nodePermissionsDir(), name, enabled)
+			},
+			// Console and Desktop start or stop their listeners in this
+			// process instead of waiting for a restart (citadel-cli#1502).
+			Apply: func(name string, enabled bool) (string, error) {
+				return ccApplyPermissionToggle(liveCCSurfaceOps(ccActivity), name, enabled)
 			},
 		},
 		Sharing: controlcenter.SharingCallbacks{
@@ -418,6 +431,7 @@ func runControlCenter() {
 	}
 
 	cc := controlcenter.New(cfg)
+	ccActivity = cc.AddActivity
 	// tview owns the terminal; a device-link warning written to stderr would
 	// garble the screen, so route it to the activity log instead.
 	deviceLinkWarnFn = func(msg string) {
@@ -690,6 +704,25 @@ func ccConnectToPeer(ip string) error {
 // ccOnNetworkConnect starts terminal server, VNC server, and worker after VPN connects.
 // Called both on auto-reconnect at startup and after interactive login.
 func ccOnNetworkConnect(activityFn func(level, msg string)) {
+	ccStartPermittedSurfaces(activityFn)
+
+	deviceConfig := getDeviceConfigFromFile()
+	if deviceConfig != nil && deviceConfig.DeviceAPIToken != "" {
+		time.Sleep(500 * time.Millisecond)
+		activityFn("info", "Starting worker...")
+		if err := ccStartWorker(activityFn); err != nil {
+			activityFn("warning", fmt.Sprintf("Worker auto-start failed: %v", err))
+		}
+	}
+}
+
+// ccStartPermittedSurfaces starts the terminal, VNC and H.264 listeners the
+// saved permissions allow. It holds ccSurfaceMu so a live Built-in Services
+// toggle cannot start or stop the same listener concurrently.
+func ccStartPermittedSurfaces(activityFn func(level, msg string)) {
+	ccSurfaceMu.Lock()
+	defer ccSurfaceMu.Unlock()
+
 	if orgID := getOrgIDFromConfig(); orgID != "" {
 		// Detect if credentials changed (e.g., after re-pairing). If the terminal
 		// server is already running with stale credentials, restart it so the
@@ -736,15 +769,6 @@ func ccOnNetworkConnect(activityFn func(level, msg string)) {
 			activityFn("info", fmt.Sprintf("H.264 stream unavailable (using VNC only): %v", err))
 		} else {
 			activityFn("info", fmt.Sprintf("H.264 stream server listening on port %d", ccH264Port))
-		}
-	}
-
-	deviceConfig := getDeviceConfigFromFile()
-	if deviceConfig != nil && deviceConfig.DeviceAPIToken != "" {
-		time.Sleep(500 * time.Millisecond)
-		activityFn("info", "Starting worker...")
-		if err := ccStartWorker(activityFn); err != nil {
-			activityFn("warning", fmt.Sprintf("Worker auto-start failed: %v", err))
 		}
 	}
 }
@@ -1763,6 +1787,9 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// No -p: the default compose project (dir basename, "services") is the
 				// standardized convention shared with the boot/run/stop/job paths and
 				// the no-`-p` status reads (#528).
+				if err := rt.PreflightNetworkNone(fullComposePath); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				composeArgs := composeFileArgs(fullComposePath, fullComposePath)
 				composeArgs = append(composeArgs, "up", "-d")
 				// Warn (never refuse) when an embedded engine will be published on
@@ -1902,6 +1929,9 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				// clear above already happened (it must run even when the compose
 				// call fails transiently).
 				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
+				}
+				if err := rt.PreflightNetworkNone(fullComposePath); err != nil {
 					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")

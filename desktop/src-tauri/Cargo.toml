@@ -28,5 +28,9 @@ base64 = "0.22"
 getrandom = "0.4"
 sha2 = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+windows-registry = "0.5.3"
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]

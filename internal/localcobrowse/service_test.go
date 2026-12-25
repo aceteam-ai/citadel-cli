@@ -37,6 +37,8 @@ type fakeBrowser struct {
 	// startErr fails StartSession and StartSessionWithID; stopErr fails Stop.
 	startErr error
 	stopErr  error
+	// pageStateErr fails PageState for a live session.
+	pageStateErr error
 	// target, when set, is what InspectTarget reports (default: a plain
 	// element on the current page).
 	target *platform.TargetInfo
@@ -202,12 +204,29 @@ func (f *fakeBrowser) Click(id, sel string, x, y *float64) (platform.CobrowseSes
 func (f *fakeBrowser) Type(id, text string) (platform.CobrowseSessionStatus, error) {
 	return f.act(id, "type", nil)
 }
+func (f *fakeBrowser) TypeWith(id, _ string, o platform.TypeOptions) (platform.CobrowseSessionStatus, error) {
+	call := "type"
+	if o.Selector != "" {
+		call += " " + o.Selector
+	}
+	if o.Clear {
+		call += " clear"
+	}
+	return f.act(id, call, nil)
+}
 func (f *fakeBrowser) Select(id, sel, value, label string) (platform.SelectResult, error) {
 	_, err := f.act(id, "select "+sel, nil)
 	return platform.SelectResult{Value: value, Label: label}, err
 }
 func (f *fakeBrowser) Key(id, key string) (platform.CobrowseSessionStatus, error) {
 	return f.act(id, "key "+key, nil)
+}
+func (f *fakeBrowser) KeyWith(id, key string, modifiers int) (platform.CobrowseSessionStatus, error) {
+	call := "key " + key
+	if modifiers != 0 {
+		call += fmt.Sprintf(" modifiers %d", modifiers)
+	}
+	return f.act(id, call, nil)
 }
 func (f *fakeBrowser) Scroll(id, sel string, x, y *float64, dx, dy float64) (platform.CobrowseSessionStatus, error) {
 	return f.act(id, "scroll", nil)
@@ -226,6 +245,9 @@ func (f *fakeBrowser) PageState(id string) (platform.PageState, error) {
 	s, err := f.drivable(id)
 	if err != nil {
 		return platform.PageState{}, err
+	}
+	if f.pageStateErr != nil {
+		return platform.PageState{}, f.pageStateErr
 	}
 	rs := "complete"
 	if f.notReady {

@@ -1036,6 +1036,9 @@ func (s *selectingRunner) PrepareBaseDir(dir string) error { return s.host.Prepa
 
 func (s *selectingRunner) Launch(profileDir, startURL string, lo LaunchOptions) (*cobrowseProc, error) {
 	if lo.UseContainer {
+		if lo.Pipe {
+			return nil, errPipeRefused // a container publishes its automation port
+		}
 		c := s.cr()
 		if c == nil {
 			return nil, errNoContainerRuntime
@@ -1180,6 +1183,7 @@ func (m *CobrowseSessionManager) recoverContainer(rec sessionRecord, dir, regDir
 	s.persistRecord()
 	// Tracking sessions get the watcher too: it follows the active page
 	// (citadel-cli#1738 S3).
+	s.console.dropUntilNow() // see Recover
 	s.startChooserWatch(proc.debugPort)
 	log.Printf("[cobrowse] re-adopted container session %s (generation %d)", rec.ID, s.generation)
 	m.startEgressSweep()

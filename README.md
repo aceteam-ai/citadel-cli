@@ -53,6 +53,8 @@ reference. This typed job requires
 a short-lived coordinator capability and SHA-256; it streams into the workspace
 and atomically creates a new destination for the verified file, refusing an existing
 destination. See [the FILE_FETCH contract](docs/file-fetch.md).
+The same nodes accept large uploads as verified chunks through `FILE_WRITE_CHUNK`;
+see [its contract](docs/file-write-chunk.md).
 
 ## Documentation
 
@@ -279,18 +281,21 @@ ask your administrator if the install is blocked.
 **Optional graphical setup:** Download the `citadel_vX.Y.Z_windows_amd64_setup.exe`
 or `citadel_vX.Y.Z_windows_arm64_setup.exe` asset for your device from the
 [releases page](https://github.com/aceteam-ai/citadel-cli/releases). It installs
-to `%LOCALAPPDATA%\Citadel` without administrator access, adds a Start menu
-shortcut that opens `citadel local setup`, and registers a per-user uninstaller.
-The uninstaller removes the installed binary and shortcut while retaining user
-data. It asks the background worker to stop and removes this installation's
+to `%LOCALAPPDATA%\Citadel` without administrator access and registers a
+per-user uninstaller. The amd64 setup also installs the Citadel desktop app,
+opens it when setup finishes, and adds two Start menu entries: **Citadel** opens
+the app, and **Citadel browser setup** opens `citadel local setup` in your
+browser. The arm64 setup has no app yet; its **Citadel** entry opens browser
+setup. Installing or uninstalling closes a running app first.
+The uninstaller removes the installed binaries, shortcuts and the app's browser
+cache while retaining user data and the node registration. It asks the background worker to stop and removes this installation's
 sign-in autostart entry. Installing again asks an existing worker to stop before
 replacing the binary; run
 `citadel work --background` to resume it, or sign in again if autostart is on.
 The version shown in Windows Apps is the setup version and may lag after a CLI
 self-update until setup is run again.
-The setup executable itself is Authenticode-signed by AceTeam, but the
-`citadel.exe` and uninstaller it currently installs are not signed. Use the
-PowerShell installer above or the signed release zip for a signed `citadel.exe`.
+The setup executable and every program it installs are Authenticode-signed by
+AceTeam.
 The PowerShell installer checks the release signature and archive digest before
 installing.
 <!-- TODO(#1615): Make setup the primary double-click path after its installed executables are signed. -->

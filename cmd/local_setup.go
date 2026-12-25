@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -110,7 +111,9 @@ func harnessNextStep(h harnessSpec) string {
 
 // setupConnect is the Connect click. expectedPath is the file the page showed;
 // a mismatch means the page is stale, so nothing is written.
-func setupConnect(name, expectedPath, exe string, env harnessEnv, now time.Time) (localviewer.SetupConnectResult, error) {
+// replace is the human's second confirmation to overwrite a different citadel
+// entry in that file.
+func setupConnect(name, expectedPath, exe string, replace bool, env harnessEnv, now time.Time) (localviewer.SetupConnectResult, error) {
 	h, ok := findHarness(name)
 	if !ok {
 		return localviewer.SetupConnectResult{}, fmt.Errorf("unknown app %q", name)
@@ -124,19 +127,23 @@ func setupConnect(name, expectedPath, exe string, env harnessEnv, now time.Time)
 	}
 	_, statErr := os.Stat(path)
 	existed := statErr == nil
-	// The click consents to adding Citadel. Replacing a different existing
-	// citadel entry is not covered by it, so that is declined here and left to
-	// `citadel local config --write`, which asks.
-	written, err := mergeHarnessConfig(h, path, exe, func(string) bool { return false }, false, now)
+	// The Connect click consents to adding Citadel. Replacing a different
+	// existing citadel entry is not covered by it, so that is declined unless the
+	// page's second dialog confirmed it.
+	written, err := mergeHarnessConfig(h, path, exe, func(string) bool { return replace }, replace, now)
 	res := localviewer.SetupConnectResult{Path: path}
+	var differs entryDiffersError
 	switch {
 	case errors.Is(err, errAlreadyConfigured):
 		res.Outcome = "already"
 		res.Message = fmt.Sprintf("%s already has Citadel; nothing changed.", h.title)
-	case errors.Is(err, errWriteDeclined):
+	case errors.Is(err, errWriteDeclined), errors.As(err, &differs):
 		res.Outcome = "declined"
 		res.Message = fmt.Sprintf("%s already has a different \"citadel\" entry, so nothing was changed. To replace it, run: %s local config %s --write", h.title, quoteExe(exe), h.name)
 		return res, nil
+	case err != nil && replace:
+		log.Printf("[setup] replace the entry of %s: %v", h.name, err)
+		return localviewer.SetupConnectResult{}, fmt.Errorf("Citadel couldn't replace the entry, so nothing was changed. Edit %s's settings file by hand.", h.title)
 	case err != nil:
 		return localviewer.SetupConnectResult{}, err
 	default:
@@ -189,8 +196,14 @@ type localSetupDeps struct {
 	disconnect func() localviewer.SetupActionResult
 	worker     func(offered func() bool) setupWorkerDeps
 	updates    *setupUpdateDeps
-	appHosted  bool
-	focusApp   func() error
+	// connection and workerState are the page's live, read-only facts about
+	// this PC's registration and background worker.
+	connection  func() localviewer.SetupConnection
+	workerState func() *localviewer.SetupWorker
+	// reveal is Show in folder; nil hides it.
+	reveal    *setupRevealDeps
+	appHosted bool
+	focusApp  func() error
 }
 
 // errDesktopAppUnavailable means no bundled desktop app binary is known (a
@@ -240,6 +253,12 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 		posture: func(dir string) error {
 			return writeSetupPosture(dir, platform.ConfigDir())
 		},
+		reveal: &setupRevealDeps{
+			env: systemHarnessEnv, logDir: setupLogDir(runtime.GOOS),
+			workspace: workspaceDirPathAbs, show: platform.RevealPath,
+		},
+		connection:  productionSetupConnection,
+		workerState: func() *localviewer.SetupWorker { return productionSetupWorkerState(runtime.GOOS, exe) },
 		nodePerms: func(busy func() bool) *localviewer.NodePermissionHooks {
 			return newNodePermissionHooks(productionNodePermissionDeps("setup_page", busy))
 		},
@@ -251,7 +270,7 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 			checks, _ := collectLocalDoctor(realLocalDoctorDeps(!full))
 			out := make([]localviewer.SetupCheck, len(checks))
 			for i, c := range checks {
-				out[i] = localviewer.SetupCheck(c)
+				out[i] = setupCheck(c)
 			}
 			return out
 		},
@@ -281,6 +300,7 @@ func newCachedSetupDoctor(run func(full bool) []localviewer.SetupCheck) func(ful
 // enroller is nil when d has no enroll function.
 func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller) {
 	dir := d.stateDir()
+	var enroller *setupEnroller
 	setup := &localviewer.SetupConfig{
 		Doctor: newCachedSetupDoctor(func(full bool) []localviewer.SetupCheck {
 			checks := d.doctor(full)
@@ -291,8 +311,14 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 		}),
 		Apps:        func() []localviewer.SetupApp { return setupApps(d.env()) },
 		MaxSessions: localcobrowse.DefaultMaxSessions,
-		Connect: func(name, path string) (localviewer.SetupConnectResult, error) {
-			return setupConnect(name, path, d.exe, d.env(), d.now())
+		Connect: func(name, path string, replace bool) (localviewer.SetupConnectResult, error) {
+			if replace && enroller != nil {
+				if err := enroller.beginAction(); err != nil {
+					return localviewer.SetupConnectResult{}, err
+				}
+				defer enroller.endAction()
+			}
+			return setupConnect(name, path, d.exe, replace, d.env(), d.now())
 		},
 		Sessions: func() ([]localviewer.SetupSession, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -313,8 +339,10 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 			return d.openURL(file)
 		},
 		GenericEntry: genericEntry(d.exe),
+		Version:      Version,
+		Connection:   d.connection,
+		Worker:       d.workerState,
 	}
-	var enroller *setupEnroller
 	if d.enroll != nil && d.enrollOptions != nil {
 		enroller = newSetupEnroller(d.enrollOptions, d.enroll, d.openURL, d.enrollAlready)
 		enroller.check = d.enrollCheck
@@ -359,6 +387,15 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 	if d.updates != nil {
 		setup.UpdateState = d.updates.view
 		setup.DisableAutoUpdate = exclusive(d.updates.turnOff)
+		setup.EnableAutoUpdate = exclusive(d.updates.turnOn)
+	}
+	if d.reveal != nil {
+		setup.Reveal = func(target string) error {
+			_, err := exclusive(func() (localviewer.SetupActionResult, error) {
+				return localviewer.SetupActionResult{}, revealForSetup(*d.reveal, target)
+			})()
+			return err
+		}
 	}
 	var nodePerms *localviewer.NodePermissionHooks
 	if d.nodePerms != nil {
@@ -423,6 +460,12 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 		if err := json.NewEncoder(out).Encode(handshake); err != nil {
 			return fmt.Errorf("write setup app handshake: %w", err)
 		}
+		if enroller != nil {
+			reportCtx, stopReport := context.WithCancel(ctx)
+			defer stopReport()
+			// Not waited for: a stalled app must not delay the shutdown below.
+			go reportSetupProgress(reportCtx, out, enroller.State, setupProgressPoll)
+		}
 		stdinDone := make(chan struct{})
 		go func() {
 			_, _ = io.Copy(io.Discard, in)
@@ -448,6 +491,38 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 	fmt.Fprintln(out, "Setup is open in your browser. Close this window to stop.")
 	<-ctx.Done()
 	return nil
+}
+
+// setupProgressPoll is how often an app-hosted setup looks for a new stage.
+const setupProgressPoll = time.Second
+
+// setupProgress is one line on the app-hosted stdout pipe after the handshake.
+type setupProgress struct {
+	EnrollStage  string `json:"enroll_stage"`
+	PostureRetry bool   `json:"posture_retry"`
+}
+
+// reportSetupProgress tells the desktop app, over their private pipe, when the
+// page's enrollment stage changes, so the tray can show it. No code, link or
+// name is sent. It returns when ctx ends or the app stops reading.
+func reportSetupProgress(ctx context.Context, out io.Writer, state func() localviewer.SetupEnrollState, poll time.Duration) {
+	last := setupProgress{EnrollStage: setupEnrollIdle}
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	for {
+		st := state()
+		if now := (setupProgress{EnrollStage: st.Stage, PostureRetry: st.PostureRetry}); now != last && st.Stage != "" {
+			if err := json.NewEncoder(out).Encode(now); err != nil {
+				return
+			}
+			last = now
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 var localSetupCmd = &cobra.Command{

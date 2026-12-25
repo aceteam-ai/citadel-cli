@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/gorilla/websocket"
 )
 
@@ -302,6 +303,8 @@ func (s *cobrowseSession) startChooserWatch(port int) {
 	stop := make(chan struct{})
 	s.watchStop = stop
 	s.mu.Unlock()
+	// The console capture (cobrowse_console.go) lives exactly as long.
+	go s.watchConsole(port, stop)
 	go func() {
 		if tracking {
 			s.watchChooserTracked(port, stop)
@@ -326,6 +329,7 @@ func (s *cobrowseSession) stopChooserWatch() {
 		if stop != nil {
 			close(stop)
 		}
+		s.console.close()
 	})
 }
 
@@ -397,7 +401,7 @@ func (s *cobrowseSession) dialChooserTarget(ctx context.Context, port int) (*web
 	if err != nil {
 		return nil, "", err
 	}
-	ws, _, err := websocket.DefaultDialer.DialContext(dctx, target.WebSocketDebuggerURL, nil)
+	ws, _, err := cdppipe.Dialer().DialContext(dctx, target.WebSocketDebuggerURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -547,7 +551,7 @@ func (s *cobrowseSession) watchChooserTracked(port int, stop <-chan struct{}) {
 // pending chooser and calls for a redial.
 func (s *cobrowseSession) watchTrackedOnce(ctx context.Context, port int, tg cdpTarget) bool {
 	dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
-	ws, _, err := websocket.DefaultDialer.DialContext(dctx, tg.WebSocketDebuggerURL, nil)
+	ws, _, err := cdppipe.Dialer().DialContext(dctx, tg.WebSocketDebuggerURL, nil)
 	dcancel()
 	if err != nil {
 		return false

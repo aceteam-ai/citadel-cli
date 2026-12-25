@@ -11,7 +11,11 @@
 // wire contract defined here.
 package cobrowsestream
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
+)
 
 // StreamPath is the WebSocket route the server serves. The session id is passed
 // as the "id" query parameter (e.g. ws://<mesh-ip>:5911/cobrowse/stream?id=cb-…).
@@ -103,6 +107,20 @@ type DialogDecisionResult struct {
 // effect_decision input.
 const EffectDecisionResultType = "effect_decision_result"
 
+// HeldEffectType announces the current requests paused by the browser guard.
+// The screenshot remains a separate BINARY frame. An empty list clears prior
+// offers, including when the guard is no longer available.
+const HeldEffectType = "held_effect"
+
+// HeldEffectMessage contains the site, method and bounded form field names for
+// the attached viewer. It never carries a URL path, query, request body,
+// headers or submitted field values.
+type HeldEffectMessage struct {
+	Type    string                          `json:"type"` // always "held_effect"
+	Active  bool                            `json:"active"`
+	Effects []effectguard.ViewerHeldRequest `json:"effects"`
+}
+
 // EffectDecisionResult answers one effect_decision. Error is a fixed code
 // (unsupported, busy, no_viewer, unknown_effect, guard_unavailable,
 // decision_failed), never a URL or browser text.
@@ -112,6 +130,20 @@ type EffectDecisionResult struct {
 	EffectID string `json:"effect_id,omitempty"`
 	Decision string `json:"decision,omitempty"`
 	Error    string `json:"error,omitempty"`
+}
+
+// HeldEffectsType is the "type" of the TEXT frame that shows the attached
+// viewer what each held request would send. The server sends it when the set
+// changes, starting with the first held request.
+const HeldEffectsType = "held_effects"
+
+// HeldEffectsMessage lists the live held requests in a viewer-only form: the
+// origin, the path with its query and the body fields, with credential values
+// masked and every part bounded (see effectguard.Approval). It is sent only
+// to the viewer connection; status and audit keep the origin-only summary.
+type HeldEffectsMessage struct {
+	Type    string                 `json:"type"` // always "held_effects"
+	Effects []effectguard.Approval `json:"effects"`
 }
 
 // FileChooserType is the "type" of the TEXT frame that tells the viewer whether

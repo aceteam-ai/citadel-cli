@@ -1,0 +1,45 @@
+# services/compose/basalt.yml
+#
+# Basalt: an OpenAI- and Anthropic-compatible engine for NVIDIA Blackwell GPUs
+# (compute capability 12.x, driver R580 or newer), citadel-cli#2613. Citadel
+# advertises and starts it only there (services/compute_cap.go).
+#
+# Like bonsai it builds its image: upstream publishes none. The pins are in
+# services/compose/basalt/Dockerfile. The image tag carries the engine version,
+# so a bump builds a new image rather than reusing the old one.
+
+services:
+  basalt:
+    build:
+      context: ./basalt
+      dockerfile: Dockerfile
+    image: localhost/citadel-basalt:v0.11.0
+    container_name: citadel-basalt
+    # Loopback-only publish: the engine runs without an API key, and mesh reach
+    # is the gateway's model-routed /v1/chat/completions. `bind: all` in
+    # citadel.yaml is the opt-out (services.ResolvePortSpecBind). Keep the bare
+    # host-port token: a `:?`/`:-` guard breaks the host-port parsers.
+    ports:
+      - "${CITADEL_BASALT_BIND:-127.0.0.1}:${CITADEL_BASALT_HOST_PORT}:8080"
+    # The .basalt packs. services.ModelStoreComposeEnv sets both variables when
+    # the manifest configures a model_store for basalt.
+    volumes:
+      - "${CITADEL_BASALT_MODEL_STORE:-~/citadel-cache/basalt}:/models${CITADEL_BASALT_MODEL_STORE_MODE:+:ro}"
+    # --alias makes /v1/models report the pack file, the name Citadel persists
+    # and routes by. --health-loading 503 makes /health the readiness signal:
+    # the server listens, and lists its model, before the weights are loaded.
+    # Experts that do not fit in VRAM stay in system RAM.
+    command: >-
+      --model /models/${BASALT_MODEL:-Qwen4-35B-A3B-NVFP4.basalt}
+      --alias ${BASALT_MODEL:-Qwen4-35B-A3B-NVFP4.basalt}
+      --host 0.0.0.0
+      --port 8080
+      --health-loading 503
+      --max-context ${BASALT_CTX:-8192}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

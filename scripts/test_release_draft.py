@@ -77,6 +77,13 @@ def stage_a(fake):
     return record
 
 
+DESKTOP_APP = windows_fixtures.pe(b'desktop app')
+
+
+def desktop_bundle(members=None):
+    return windows_fixtures.windows_zip(members or {'citadel-desktop.exe': DESKTOP_APP})
+
+
 def windows_assets(fake, signed):
     """Synthetic Windows assets: real zips of synthetic PEs, signed or not."""
     result = {}
@@ -112,6 +119,10 @@ def stage_w(fake):
             signed_uninstaller = windows_fixtures.pe(b'uninstaller', signed=True)
             files['Uninstall.exe'] = windows_row(
                 hashlib.sha256(unsigned_uninstaller).hexdigest(), signed_uninstaller)
+            if arch == 'amd64':
+                files['citadel-desktop.exe'] = windows_row(
+                    hashlib.sha256(DESKTOP_APP).hexdigest(),
+                    windows_fixtures.pe(b'desktop app', signed=True))
         rows[name] = dict(old_sha256=old[name], new_sha256=hashlib.sha256(data).hexdigest(), files=files)
     record = dict(version=release.WINDOWS_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8,
                   original_digests=old, windows=rows)
@@ -193,7 +204,10 @@ class Fake(release.Runner):
             'ci_run': 11,
             'pr': 5,
             'checksums_sha256': '',
+            'desktop_app_sha256': hashlib.sha256(DESKTOP_APP).hexdigest(),
         }
+        self.desktop_zip = desktop_bundle()
+        self.desktop_edit = lambda row: None
         self.bytes = {
             name: ('synthetic ' + name).encode() for name in release.release_asset_names(TAG)
         }
@@ -266,6 +280,15 @@ class Fake(release.Runner):
                 'size_in_bytes': sum(len(self.original_bytes[
                     f'citadel_{TAG}_darwin_{arch}.tar.gz']) for arch in ('amd64', 'arm64')),
             }]}
+        if path == f'actions/runs/{self.receipt["ci_run"]}/artifacts?per_page=100':
+            row = {
+                'id': 77, 'name': release.DESKTOP_ARTIFACT, 'expired': False,
+                'size_in_bytes': len(self.desktop_zip),
+                'digest': 'sha256:' + hashlib.sha256(self.desktop_zip).hexdigest(),
+                'workflow_run': {'id': 11, 'head_sha': SHA, 'head_branch': BRANCH},
+            }
+            self.desktop_edit(row)
+            return {'total_count': 1, 'artifacts': [row]}
         if path.startswith('actions/runs/'):
             return copy.deepcopy(self.runs[path.rsplit('/', 1)[1]])
         if path == 'pulls/5':
@@ -324,6 +347,10 @@ class Fake(release.Runner):
                 return f'{self.tag_sha}\trefs/tags/{TAG}'
             return ''
         return ''
+
+    def download_artifact(self, artifact_id, path, size):
+        self.calls.append(('artifact', artifact_id))
+        path.write_bytes(self.desktop_zip)
 
     def download(self, asset_id, path, size):
         self.calls.append(('download', path.name))
@@ -411,8 +438,14 @@ class Fake(release.Runner):
                 del self.asset_ids[name]
                 self.sync_assets()
                 return ''
-            if any(item.startswith('body=') for item in argv):
-                self.release['body'] = next(item[5:] for item in argv if item.startswith('body='))
+            fields = dict(item.split('=', 1) for item in argv[5:] if '=' in item)
+            if 'body' in fields:
+                # GitHub renames a draft whose tag does not exist yet when an
+                # update omits tag_name.
+                self.release['tag_name'] = fields.get('tag_name', 'untagged-0123456789abcdef')
+                self.release['target_commitish'] = fields.get(
+                    'target_commitish', self.release['target_commitish'])
+                self.release['body'] = fields['body']
                 return ''
             self.release['draft'] = False
             self.tag_sha = self.created_tag_sha
@@ -459,12 +492,6 @@ class NotaryFake(Fake):
             del self.asset_ids[name]
             del self.bytes[name]
             self.sync_assets()
-            return ''
-        if argv[:4] == ['gh', 'api', '--method', 'PATCH'] and any(
-            item.startswith('body=') for item in argv
-        ):
-            self.calls.append(('run', argv))
-            self.release['body'] = next(item[5:] for item in argv if item.startswith('body='))
             return ''
         if argv[:3] == ['gh', 'release', 'upload'] and len(argv) > 7:
             self.calls.append(('run', argv))
@@ -568,9 +595,7 @@ class ReleaseDraftTests(unittest.TestCase):
                 release.sign_draft(self.fake, TAG, notarize=True)
         self.assertTrue(self.fake.release['draft'])
         self.assertFalse(self.fake.has_command(['bash', 'scripts/update-homebrew-tap.sh']))
-        self.assertFalse(self.fake.has_command(['gh', 'api', '--method', 'PATCH',
-                                                 'repos/aceteam-ai/citadel-cli/releases/8',
-                                                 '-F', 'draft=false']))
+        self.assertFalse(self.fake.has_command(['gh', 'api', '--method', 'PATCH']))
         self.assertEqual(release.receipt_from(self.fake.release['body']), self.fake.receipt)
         self.assertIsNone(release.notarized_manifest_digest(self.fake.release['body']))
         self.assertEqual(self.fake.bytes['checksums.txt'], original['checksums.txt'])
@@ -644,6 +669,39 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(self.fake.release['body'], body)
         self.assertFalse(any(kind == 'run' and any(i.startswith('body=') for i in argv)
                              for kind, argv in self.fake.calls))
+
+    def test_every_draft_patch_restates_tag_and_target(self):
+        self.staged_and_signed()
+        self.assertEqual(self.fake.release['tag_name'], TAG)
+        self.assertEqual(self.fake.release['target_commitish'], SHA)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sign_draft(self.fake, TAG, publish=True)
+        patches = [argv for kind, argv in self.fake.calls
+                   if kind == 'run' and argv[:4] == ['gh', 'api', '--method', 'PATCH']]
+        self.assertEqual(len(patches), 2)
+        self.assertTrue(any(item.startswith('body=') for item in patches[0]))
+        self.assertIn('draft=false', patches[1])
+        for argv in patches:
+            self.assertIn('tag_name=' + TAG, argv)
+            self.assertIn('target_commitish=' + SHA, argv)
+
+    def test_body_patch_without_tag_name_never_reaches_success(self):
+        stage_a(self.fake)
+        stage_w(self.fake)
+        original = self.fake.run
+
+        def drop_tag(argv, **kwargs):
+            if argv[:4] == ['gh', 'api', '--method', 'PATCH']:
+                at = argv.index('tag_name=' + TAG)
+                argv = argv[:at - 1] + argv[at + 1:]
+            return original(argv, **kwargs)
+
+        output = io.StringIO()
+        with mock.patch.object(self.fake, 'run', side_effect=drop_tag):
+            with self.assertRaisesRegex(release.Refused, 'metadata mismatch: tag_name'):
+                with contextlib.redirect_stdout(output):
+                    release.sign_draft(self.fake, TAG)
+        self.assertNotIn('Signed draft verified', output.getvalue())
 
     def test_signed_body_keeps_receipt_and_manifest_lines_byte_identical(self):
         draft = self.fake.release['body']
@@ -1192,6 +1250,12 @@ class ReleaseDraftTests(unittest.TestCase):
             sum(1 for kind, args in self.fake.calls if kind == 'run' and args[0] == 'makensis'),
             2,
         )
+        # Only the amd64 setup carries the app, and the receipt names its bytes.
+        self.assertEqual(receipt['desktop_app_sha256'], hashlib.sha256(DESKTOP_APP).hexdigest())
+        for args in (v for k, v in self.fake.calls if k == 'run' and v[0] == 'makensis'):
+            self.assertEqual(any(x.startswith('-DDESKTOP_EXE=') for x in args),
+                             any(x.endswith('_windows_amd64_setup.exe') for x in args))
+        self.assertFalse(any('citadel-desktop' in item for item in create))
         self.assertFalse(
             self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign'])
         )
@@ -1212,6 +1276,51 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(len(builds), 8)
         for command in builds:
             self.assertEqual(command.count('-tags=ts_omit_peerapiserver'), 1)
+
+    def test_ci_refuses_a_desktop_app_not_bound_to_the_approved_run(self):
+        app = {'citadel-desktop.exe': DESKTOP_APP}
+        arm = bytearray(DESKTOP_APP)
+        arm[68:70] = (0xaa64).to_bytes(2, 'little')
+        run = {'id': 11, 'head_sha': SHA, 'head_branch': BRANCH}
+        for label, change, members in (
+            ('other run', {'workflow_run': dict(run, id=12)}, app),
+            ('other commit', {'workflow_run': dict(run, head_sha='b' * 40)}, app),
+            ('other branch', {'workflow_run': dict(run, head_branch='main')}, app),
+            ('no origin', {'workflow_run': None}, app),
+            ('expired', {'expired': True}, app),
+            ('oversized', {'size_in_bytes': release.MAX_DESKTOP + 1}, app),
+            ('other name', {'name': 'other'}, app),
+            ('digest', {'digest': 'sha256:' + 'a' * 64}, app),
+            ('no digest', {'digest': None}, app),
+            ('extra file', {}, dict(app, extra=b'x')),
+            ('wrong file', {}, {'citadel.exe': DESKTOP_APP}),
+            ('not a program', {}, {'citadel-desktop.exe': b'x' * 512}),
+            ('arm64', {}, {'citadel-desktop.exe': bytes(arm)}),
+            ('signed', {}, {'citadel-desktop.exe': windows_fixtures.pe(b'app', signed=True)}),
+        ):
+            with self.subTest(case=label):
+                self.fake.listed = False
+                self.fake.calls.clear()
+                self.fake.desktop_zip = desktop_bundle(members)
+                self.fake.desktop_edit = lambda row, change=change: row.update(change)
+                with (mock.patch.object(release.version, 'plan',
+                                        return_value={'candidate': True, 'tag': TAG}),
+                      contextlib.redirect_stdout(io.StringIO()),
+                      self.assertRaisesRegex(release.Refused, 'CI desktop app')):
+                    release.ci_draft(self.fake, SHA, '11', '12')
+                self.assertFalse(self.fake.has_command(['go', 'build']))
+                self.assertFalse(self.fake.has_command(['gh', 'release', 'create']))
+
+    def test_ci_builds_and_uploads_the_app_on_every_push(self):
+        ci = (pathlib.Path(__file__).resolve().parent.parent / '.github/workflows/ci.yml').read_text()
+        job = ci[ci.index('\n  windows-desktop:'):]
+        self.assertIn('name: ' + release.DESKTOP_ARTIFACT, job)
+        self.assertIn('path: desktop/src-tauri/target/release/' + release.windows.DESKTOP_MEMBER, job)
+        # A version bump changes nothing under desktop/, so a push never filters.
+        for step in job.split('\n      - ')[1:]:
+            for line in step.splitlines():
+                if line.strip().startswith('if:') and 'Detect desktop changes' not in step:
+                    self.assertIn("github.event_name == 'push' ||", line)
 
     def test_ci_retains_exact_darwin_archives_for_stage_b(self):
         self.fake.listed = False
@@ -1429,6 +1538,12 @@ class ReleaseDraftTests(unittest.TestCase):
                             release.Runner(self.tmp.name).download(20, path, 2)
                     self.assertIn('/releases/assets/20', popen.call_args.args[0][2])
                     self.assertNotIn('--pattern', popen.call_args.args[0])
+                    if accepted:
+                        path.unlink()
+                        process.stdout = io.BytesIO(data)
+                        release.Runner(self.tmp.name).download_artifact(77, path, 2)
+                        self.assertEqual(popen.call_args.args[0], [
+                            'gh', 'api', f'repos/{release.REPO}/actions/artifacts/77/zip'])
 
     def test_pagination_bound_refuses_incomplete_gate_inventory(self):
         runner = release.Runner(self.tmp.name)

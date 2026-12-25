@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
 
@@ -102,9 +103,8 @@ func (h *frameHolder) peek() []byte {
 // handleStream serves one viewer: it attaches CDP screencast to the addressed
 // session, streams JPEG frames to the viewer, and forwards the viewer's input
 // back to the session. Every exit path tears the CDP attachment down (defer
-// Close), flips the session out of "attached" (defer MarkDetached), and frees the
-// single-viewer claim (defer release) -- so no CDP attachment and no stuck
-// "attached" state can leak.
+// Close) and releases its viewer claim. Only the current viewer's release
+// detaches the session, so a takeover preserves explicit driver state.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 
@@ -143,17 +143,19 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	actSess, _ := s.session.(SessionActivity)
 	var lastViewerInput atomic.Int64 // unix nanos of the latest viewer input; 0 = none
 
-	// Single-viewer gate: refuse a second viewer so input is never ambiguous.
-	// Claim BEFORE MarkAttached so a refused second viewer never touches state.
-	vc, claimed := s.claim(id, cancel)
-	if !claimed {
-		s.rejectViewer(conn, "session already has a viewer")
+	vc := s.claim(id, cancel)
+	defer s.release(id, vc)
+	defer func() {
+		if vc.superseded.Load() {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"superseded"}`))
+			_ = conn.WriteMessage(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, "superseded"))
+		}
+	}()
+	if ctx.Err() != nil {
 		return
 	}
-	defer s.release(id, vc)
-
-	s.session.MarkAttached(id)
-	defer s.session.MarkDetached(id)
 
 	atomic.AddInt64(&s.totalConns, 1)
 	atomic.AddInt64(&s.activeConns, 1)
@@ -183,6 +185,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	csess, hasChooser := s.session.(FileChooserSession)
 	var attachBusy atomic.Bool
 	esess, hasEffects := s.session.(EffectDecisionSession)
+	heldSession, hasHeldEffects := s.session.(HeldEffectSession)
 	var effectBusy atomic.Bool
 	tsess, hasTargets := s.session.(TargetSession)
 	if mode, ok := s.session.(interface{ TracksTargets(string) bool }); ok {
@@ -251,6 +254,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			if mt == websocket.TextMessage {
 				if m, ok := parseInputMessage(data); ok {
+					if !s.withViewer(vc, func() {}) {
+						return
+					}
 					// Any recognized input marks the viewer ACTIVE for the pacing
 					// window, whether or not it has control (observing counts).
 					lastViewerInput.Store(time.Now().UnixNano())
@@ -282,7 +288,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						}
 						go func(m InputMessage) {
 							defer effectBusy.Store(false)
-							if reason := esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow"); reason != "" {
+							var reason string
+							if !s.withViewer(vc, func() { reason = esess.DecideHeldEffect(id, m.EffectID, m.Decision == "allow") }) {
+								return
+							}
+							if reason != "" {
 								pushEffect(EffectDecisionResult{Type: EffectDecisionResultType, Error: reason})
 								return
 							}
@@ -295,13 +305,17 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						// answer one even while the agent holds page control.
 						go func(m InputMessage) {
 							result := DialogDecisionResult{Type: DialogDecisionResultType}
-							c := current.Load()
-							if c == nil {
-								result.Error = "page_unavailable"
-							} else if reason := c.decideDialog(m.DialogID, m.Decision, m.PromptText); reason != "" {
-								result.Error = reason
-							} else {
-								result.OK = true
+							if !s.withViewer(vc, func() {
+								c := current.Load()
+								if c == nil {
+									result.Error = "page_unavailable"
+								} else if reason := c.decideDialog(m.DialogID, m.Decision, m.PromptText); reason != "" {
+									result.Error = reason
+								} else {
+									result.OK = true
+								}
+							}) {
+								return
 							}
 							b, _ := json.Marshal(result)
 							var msg map[string]any
@@ -313,7 +327,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						}(m)
 						continue
 					}
-					if !s.session.ViewerHasControl(id) {
+					controlled := false
+					if !s.withViewer(vc, func() { controlled = s.session.ViewerHasControl(id) }) || !controlled {
 						continue
 					}
 					switch m.Type {
@@ -322,7 +337,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						if c == nil {
 							continue
 						}
-						result, err := c.selectAt(m)
+						var result map[string]any
+						var err error
+						if !s.withViewer(vc, func() { result, err = c.selectAt(m) }) {
+							return
+						}
 						if err != nil {
 							s.logger.Printf("viewer select failed: %v", err)
 						}
@@ -364,7 +383,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						}
 						go func(m InputMessage) {
 							defer attachBusy.Store(false)
-							reason := fsess.AttachStagedFile(ctx, id, m.BackendNodeID, m.StagedName)
+							var reason string
+							if !s.withViewer(vc, func() { reason = fsess.AttachStagedFile(ctx, id, m.BackendNodeID, m.StagedName) }) {
+								return
+							}
 							if reason != "" {
 								push(FileAttachResult{Type: FileAttachResultType, Error: reason})
 								return
@@ -376,10 +398,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 							continue
 						}
 						var terr error
-						if m.Type == InputTypeTargetSwitch {
-							terr = tsess.SwitchTarget(id, m.Target)
-						} else {
-							terr = tsess.CloseTarget(id, m.Target)
+						if !s.withViewer(vc, func() {
+							if m.Type == InputTypeTargetSwitch {
+								terr = tsess.SwitchTarget(id, m.Target)
+							} else {
+								terr = tsess.CloseTarget(id, m.Target)
+							}
+						}) {
+							return
 						}
 						if terr != nil {
 							s.logger.Printf("viewer %s failed: %v", m.Type, terr)
@@ -389,8 +415,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						default:
 						}
 					default:
-						if c := current.Load(); c != nil {
-							s.dispatchInput(c, m)
+						if !s.withViewer(vc, func() {
+							if c := current.Load(); c != nil {
+								s.dispatchInput(c, m)
+							}
+						}) {
+							return
 						}
 					}
 				}
@@ -426,6 +456,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		t := time.NewTicker(targetPollPeriod)
 		defer t.Stop()
 		fileTick = t.C
+	}
+	var heldTick <-chan time.Time
+	var lastHeldEffects []byte
+	if hasHeldEffects {
+		t := time.NewTicker(targetPollPeriod)
+		defer t.Stop()
+		heldTick = t.C
 	}
 	// Pacing state, written only by this writer loop: when the last frame went
 	// out, that frame's bytes (for identical-frame skipping), and the
@@ -497,6 +534,24 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if hasChooser && !sendFileChooser() {
 		return
 	}
+	// Send the current held set on attach and whenever it changes. Sending an
+	// empty set clears an expired, denied or unavailable offer in the viewer.
+	sendHeldEffects := func() bool {
+		msg := heldSession.HeldEffects(id)
+		b, merr := json.Marshal(msg)
+		if merr != nil || bytes.Equal(b, lastHeldEffects) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastHeldEffects = b
+		return true
+	}
+	if hasHeldEffects && !sendHeldEffects() {
+		return
+	}
 	var lastDialog []byte
 	sendDialog := func() bool {
 		msg := DialogMessage{Type: DialogType}
@@ -519,6 +574,39 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if !sendDialog() {
 		return
+	}
+	// sendApprovals shows the viewer what each held request would send. It
+	// stays quiet until the first request is held, then sends each change
+	// (including the empty list once the last one is decided or expires). The
+	// presentation is written to this connection only and never logged.
+	asess, hasApprovals := s.session.(EffectApprovalSession)
+	var lastHeld []byte
+	sendApprovals := func() bool {
+		if !hasApprovals {
+			return true
+		}
+		var effects []effectguard.Approval
+		var ok bool
+		// A replaced viewer gets nothing more, even before its stream ends.
+		if !s.withViewer(vc, func() { effects, ok = asess.HeldEffectApprovals(id) }) {
+			return false
+		}
+		if !ok || effects == nil {
+			effects = []effectguard.Approval{}
+		}
+		if len(effects) == 0 && len(lastHeld) == 0 {
+			return true
+		}
+		b, merr := json.Marshal(HeldEffectsMessage{Type: HeldEffectsType, Effects: effects})
+		if merr != nil || bytes.Equal(b, lastHeld) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastHeld = b
+		return true
 	}
 	dialogTick := time.NewTicker(200 * time.Millisecond)
 	defer dialogTick.Stop()
@@ -610,7 +698,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-dialogTick.C:
-			if !sendDialog() {
+			if !sendDialog() || !sendApprovals() {
 				return
 			}
 		case msg := <-uiMessages:
@@ -664,6 +752,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-fileTick:
 			if !sendFileChooser() {
+				return
+			}
+		case <-heldTick:
+			if !sendHeldEffects() {
 				return
 			}
 		case <-targetTick:

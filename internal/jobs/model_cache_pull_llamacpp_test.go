@@ -340,7 +340,7 @@ func TestEvictLlamaCppGGUF(t *testing.T) {
 		}
 
 		h := &ModelCacheEvictHandler{}
-		out, err := h.evictLlamaCppGGUF(JobContext{}, "job-906", "model-Q4_K_M.gguf")
+		out, err := h.evictModelFile(JobContext{}, "job-906", "model-Q4_K_M.gguf", "llamacpp")
 		if err != nil {
 			t.Fatalf("expected eviction to succeed, got: %v", err)
 		}
@@ -361,7 +361,7 @@ func TestEvictLlamaCppGGUF(t *testing.T) {
 		llamaCppCacheDirFn = func() string { return dir }
 
 		h := &ModelCacheEvictHandler{}
-		_, err := h.evictLlamaCppGGUF(JobContext{}, "job-906", "TheBloke/Llama-2-7B-GGUF")
+		_, err := h.evictModelFile(JobContext{}, "job-906", "TheBloke/Llama-2-7B-GGUF", "llamacpp")
 		if err == nil {
 			t.Fatal("expected an error for a model name with no matching cached file")
 		}
@@ -383,7 +383,7 @@ func TestEvictLlamaCppGGUF(t *testing.T) {
 		// does not exist) rather than the real file above -- fails via the
 		// ordinary "not found" path, not the guard, but the safety property
 		// (never touches the file outside dir) is what this test pins.
-		_, err := h.evictLlamaCppGGUF(JobContext{}, "job-906", "../outside.gguf")
+		_, err := h.evictModelFile(JobContext{}, "job-906", "../outside.gguf", "llamacpp")
 		if err == nil {
 			t.Fatal("expected an error: no file named outside.gguf exists inside the cache dir")
 		}

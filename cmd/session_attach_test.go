@@ -296,13 +296,14 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		seatGuardSeen := false
 		ciRunnerGuardSeen := false
 		workspaceShimGuardSeen := false
+		workerStateGuardSeen := false
 		for index, statement := range function.Body.List[2:] {
 			if guard, ok := statement.(*ast.IfStmt); ok && len(guard.Body.List) == 1 {
 				if _, returns := guard.Body.List[0].(*ast.ReturnStmt); returns {
 					switch {
 					case auditedHousekeepingStartupGuard(guard, index, function.Body.List[2]):
 						housekeepingGuardSeen = true
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isHarnessSeatCLI", 2):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isHarnessLocalCLI", 2):
 						seatGuardSeen = true
 					// The CI runner tree (citadel-cli#1536) runs as the CI
 					// account or as root from its unit: no node startup.
@@ -310,6 +311,9 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 						ciRunnerGuardSeen = true
 					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkspaceProxyShimCommand", 4):
 						workspaceShimGuardSeen = true
+					// The desktop tray polls this one read-only leaf (citadel-cli#2136).
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkerStateCommand", 5):
+						workerStateGuardSeen = true
 					default:
 						t.Fatal("an unaudited top-level startup bypass was introduced")
 					}
@@ -324,6 +328,9 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		}
 		if !workspaceShimGuardSeen {
 			t.Fatal("workspace shim guard was not audited")
+		}
+		if !workerStateGuardSeen {
+			t.Fatal("worker state guard was not audited")
 		}
 		if !housekeepingGuardSeen {
 			t.Fatal("housekeeping guard was not audited")
@@ -379,21 +386,21 @@ func TestSeatStartupAuditRefusesOtherBypasses(t *testing.T) {
 		index int
 		want  bool
 	}{
-		{"if isHarnessSeatCLI(cmd) { return }", 2, true},
-		{"if isHarnessSeatCLI(cmd) { return }", 1, false},
-		{"if isHarnessSeatCLI(cmd) { return }", 3, false},
+		{"if isHarnessLocalCLI(cmd) { return }", 2, true},
+		{"if isHarnessLocalCLI(cmd) { return }", 1, false},
+		{"if isHarnessLocalCLI(cmd) { return }", 3, false},
 		{"if isHousekeepingReadOnlyCommand(cmd) { return }", 2, false},
-		{"if isHarnessSeatCLI(other) { return }", 2, false},
-		{"if isHarnessSeatCLI(cmd) || other(cmd) { return }", 2, false},
-		{"if isHarnessSeatCLI(cmd) { other(); return }", 2, false},
-		{"if isHarnessSeatCLI(cmd) { return } else { return }", 2, false},
+		{"if isHarnessLocalCLI(other) { return }", 2, false},
+		{"if isHarnessLocalCLI(cmd) || other(cmd) { return }", 2, false},
+		{"if isHarnessLocalCLI(cmd) { other(); return }", 2, false},
+		{"if isHarnessLocalCLI(cmd) { return } else { return }", 2, false},
 	} {
 		file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", "package fixture; func f(){"+profile+";"+tc.guard+"}", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		body := file.Decls[0].(*ast.FuncDecl).Body.List
-		if auditedMetadataStartupGuard(body[1].(*ast.IfStmt), tc.index, body[0], "isHarnessSeatCLI", 2) != tc.want {
+		if auditedMetadataStartupGuard(body[1].(*ast.IfStmt), tc.index, body[0], "isHarnessLocalCLI", 2) != tc.want {
 			t.Fatalf("seat startup audit changed scope: index %d, %s", tc.index, tc.guard)
 		}
 	}

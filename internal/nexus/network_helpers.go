@@ -44,6 +44,13 @@ func NetworkLogout() error {
 // GetNetworkChoice checks the current network status and, if offline, prompts the
 // user to select a connection method. It accepts the authkey from a flag as a parameter.
 func GetNetworkChoice(authkey string) (choice NetworkChoice, key string, err error) {
+	return GetNetworkChoiceOpts(authkey, false)
+}
+
+// GetNetworkChoiceOpts is GetNetworkChoice with forceDevice, which skips any
+// reuse of saved network state and goes straight to device authorization. An
+// explicit authkey still wins, since it is itself a fresh credential.
+func GetNetworkChoiceOpts(authkey string, forceDevice bool) (choice NetworkChoice, key string, err error) {
 	debug := func(format string, args ...any) {
 		if DebugFunc != nil {
 			DebugFunc(format, args...)
@@ -53,6 +60,11 @@ func GetNetworkChoice(authkey string) (choice NetworkChoice, key string, err err
 	if authkey != "" {
 		debug("authkey provided via flag, using NetChoiceAuthkey")
 		return NetChoiceAuthkey, authkey, nil
+	}
+
+	if forceDevice {
+		debug("fresh sign-in required, skipping saved network state")
+		return NetChoiceDevice, "", nil
 	}
 
 	// Check if already connected

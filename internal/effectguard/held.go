@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
@@ -18,6 +19,13 @@ type HeldRequest struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// ViewerHeldRequest adds bounded form field names to one attached viewer
+// offer. Status and audit continue to use HeldRequest without these names.
+type ViewerHeldRequest struct {
+	HeldRequest
+	FormFieldNames []string `json:"form_field_names,omitempty"`
+}
+
 // PausedRequest is the CDP handle needed to resolve one paused request. The
 // request bytes remain in the browser, not in this table.
 type PausedRequest struct {
@@ -27,6 +35,10 @@ type PausedRequest struct {
 
 type heldEntry struct {
 	public     HeldRequest
+	fieldNames []string
+	// approval is the viewer-only presentation. It leaves this table only
+	// through Approvals and is dropped with the entry.
+	approval   Approval
 	paused     PausedRequest
 	generation uint64
 }
@@ -73,8 +85,12 @@ func (t *HeldTable) Hold(p PausedRequest, facts RequestFacts, body []byte, gener
 	_, _ = mac.Write(id[:])
 	_, _ = mac.Write(fingerprint[:])
 	effectID := hex.EncodeToString(mac.Sum(nil)[:16])
+	approval := BuildApproval(facts, body)
+	approval.EffectID, approval.ExpiresAt = effectID, now.Add(expiry)
 	entry := heldEntry{
 		public:     HeldRequest{EffectID: effectID, Summary: Summarize(facts), ExpiresAt: now.Add(expiry)},
+		approval:   approval,
+		fieldNames: previewFormFieldNames(facts.ContentType, body),
 		paused:     p,
 		generation: generation,
 	}
@@ -133,6 +149,44 @@ func (t *HeldTable) List(now time.Time) []HeldRequest {
 	for _, e := range t.entries {
 		if now.Before(e.public.ExpiresAt) {
 			out = append(out, e.public)
+		}
+	}
+	return out
+}
+
+// Approvals returns the viewer-only presentation of every live held request
+// of the current browser generation, soonest expiry first. Callers must deliver it only to an attached viewer and
+// must not log, audit or store it.
+func (t *HeldTable) Approvals(now time.Time, generation uint64) []Approval {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]Approval, 0, len(t.entries))
+	for _, e := range t.entries {
+		if generation == e.generation && now.Before(e.public.ExpiresAt) {
+			out = append(out, e.approval)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ExpiresAt.Equal(out[j].ExpiresAt) {
+			return out[i].ExpiresAt.Before(out[j].ExpiresAt)
+		}
+		return out[i].EffectID < out[j].EffectID
+	})
+	return out
+}
+
+// ViewerList returns only current-generation offers for the attached viewer.
+// The names are stored with the held request and disappear on every path that
+// removes that request, including decision, expiry and drain.
+func (t *HeldTable) ViewerList(now time.Time, generation uint64) []ViewerHeldRequest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]ViewerHeldRequest, 0, len(t.entries))
+	for _, e := range t.entries {
+		if generation == e.generation && now.Before(e.public.ExpiresAt) {
+			out = append(out, ViewerHeldRequest{
+				HeldRequest: e.public, FormFieldNames: append([]string(nil), e.fieldNames...),
+			})
 		}
 	}
 	return out

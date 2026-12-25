@@ -20,7 +20,14 @@ type NodeGuard struct {
 
 // StartNodeGuard creates an owner-only socket directory beneath a trusted run
 // directory. The returned guard is the sole outbound policy and dial point.
-func StartNodeGuard(runParent string) (_ *NodeGuard, err error) {
+func StartNodeGuard(runParent string) (*NodeGuard, error) {
+	return StartNodeGuardWithOptions(runParent, browserurl.EgressGuardOptions{})
+}
+
+// StartNodeGuardWithOptions is StartNodeGuard with a caller's resolver, dialer
+// or interface list. The listener, the initial hold and the public-only address
+// policy are always the guard's own.
+func StartNodeGuardWithOptions(runParent string, options browserurl.EgressGuardOptions) (_ *NodeGuard, err error) {
 	if !filepath.IsAbs(runParent) {
 		return nil, errors.New("workspace proxy: run directory must be absolute")
 	}
@@ -45,9 +52,8 @@ func StartNodeGuard(runParent string) (_ *NodeGuard, err error) {
 		_ = listener.Close()
 		return nil, err
 	}
-	guard, err := browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{
-		Listener: listener, HoldTraffic: true,
-	})
+	options.Listener, options.HoldTraffic, options.AllowAllAddresses = listener, true, false
+	guard, err := browserurl.StartEgressGuardWithOptions(options)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err

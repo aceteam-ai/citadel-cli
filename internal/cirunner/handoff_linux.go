@@ -15,9 +15,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// maxHandoffMessage bounds one handoff message in either direction.
-const maxHandoffMessage = 1 << 20
-
 const handoffIOTimeout = 15 * time.Second
 
 // HandoffServer serves the supervisor side of the handoff socket.
