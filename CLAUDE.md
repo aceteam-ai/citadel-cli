@@ -1979,6 +1979,22 @@ delivery too (one error event, then Fail with the reason): SHELL_COMMAND, the
 desktop handlers, and WORKFLOW_RUN when its Shell gate refuses at submit. A
 Shell node refused mid-run fails the workflow as an ordinary failure.
 
+**A SHELL_COMMAND runs only inside a containment that holds every process it
+starts.** `jobs.openShellContainment` decides, per platform: a child cgroup of the
+worker's own on Linux, a kill-on-close job object on Windows, always an error
+elsewhere, so macOS refuses shell. `ShellCommandHandler.Execute` asks after the
+gate passes and refuses with `ReasonContainmentUnavailable` rather than run
+uncontained; do not add a process-group fallback, because a child leaves its group
+with `setsid`. The containment is killed on a revoke, a deadline or a cancellation,
+and when the command ends, so a background child does not outlive its job.
+A long-lived process belongs in a service or a `TMUX_SESSION`. A non-root worker in
+a system unit needs `Delegate=` (`service.generateSystemUnit`) to create the child.
+Not contained: work the command asks another service to start (Docker, cron, an
+already running tmux server), and a command that writes its own pid into another
+cgroup the same account owns. The workflow Shell node does not use this; see
+`docs/workflow-cancellation.md`. `TestShellContainment_NothingSurvivesTheJob` pins
+the kill, and CI runs it as root because the runner's cgroup is not delegated.
+
 Files/Desktop permission refusals retain static tool names and enable/confirm
 hints, including the direct `FILE_WRITE_BYTES` classifier. `MEETING_JOIN` and
 `HUDDLE_JOIN` share one live meeting gate for dispatch and refusal; re-enabling

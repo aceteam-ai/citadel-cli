@@ -2,7 +2,10 @@
 package jobs
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -25,6 +28,13 @@ const (
 	// Phase 0: a node accepts remote commands only after an operator explicitly
 	// enables the `shell` permission.
 	ReasonShellDisabled = "shell_disabled"
+	// ReasonPermissionRevoked means a running command was stopped after the
+	// local shell permission was disabled.
+	ReasonPermissionRevoked = "permission_revoked"
+	// ReasonContainmentUnavailable means the node has no way to hold every
+	// process a shell job starts, so it could not stop them all on a revoke.
+	// Fails CLOSED: the job is refused before its command runs.
+	ReasonContainmentUnavailable = "containment_unavailable"
 	// ReasonPasscodeNotSet means shell is ENABLED but no node passcode is
 	// configured, so there is nothing to check the presented passcode against.
 	// Fails CLOSED: the operator must set a passcode before shell can run.
@@ -38,9 +48,12 @@ const (
 // so the handler and its tests agree on the wording without duplicating the
 // literals.
 const (
-	msgShellDisabled   = "shell command execution is not enabled on this node; enable Shell in the AceTeam control center or run `citadel permission shell enable` on the node (no worker restart is needed)"
-	msgPasscodeNotSet  = "shell command execution requires a node passcode, but none is set; set a node passcode (APPLY_DEVICE_CONFIG `nodePasscode` or the AceTeam control center) before dispatching shell commands"
-	msgPasscodeInvalid = "shell command execution requires the node passcode; present the correct passcode in the SHELL_COMMAND payload `passcode` field"
+	msgShellDisabled          = "shell command execution is not enabled on this node; enable Shell in the AceTeam control center or run `citadel permission shell enable` on the node (no worker restart is needed)"
+	msgPermissionRevoked      = "shell command stopped because its node permission was revoked"
+	msgRevokedNotDrained      = "shell command was killed because its node permission was revoked, but the node could not confirm that every process it started has exited"
+	msgContainmentUnavailable = "shell commands are refused because this node cannot contain every process a shell job starts, so it could not stop them all if Shell were revoked; on Linux the worker needs cgroup v2 on kernel 5.14 or later and its own delegated cgroup (reinstall the citadel service, or run it as a systemd user service), and macOS has no supported containment"
+	msgPasscodeNotSet         = "shell command execution requires a node passcode, but none is set; set a node passcode (APPLY_DEVICE_CONFIG `nodePasscode` or the AceTeam control center) before dispatching shell commands"
+	msgPasscodeInvalid        = "shell command execution requires the node passcode; present the correct passcode in the SHELL_COMMAND payload `passcode` field"
 )
 
 // ShellRefusal is the typed error returned when a SHELL_COMMAND is refused. Its
@@ -69,6 +82,10 @@ func shellCommandRefusalMessage(reason string) string {
 	switch reason {
 	case ReasonShellDisabled:
 		return msgShellDisabled
+	case ReasonPermissionRevoked:
+		return msgPermissionRevoked
+	case ReasonContainmentUnavailable:
+		return msgContainmentUnavailable
 	case ReasonPasscodeNotSet:
 		return msgPasscodeNotSet
 	case ReasonPasscodeThrottled:
@@ -419,16 +436,79 @@ func (h *ShellCommandHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, e
 	}
 	ctx.Log("info", "     - [Job %s] Running shell command: '%s'", job.ID, cmdString)
 
-	// Bind the command to the job context so a per-job deadline / cancellation
-	// terminates the child process instead of leaking it (aceteam#6000).
-	// CommandContext sends Kill when ctx is done; WaitDelay bounds how long
-	// CombinedOutput waits on inherited stdio pipes afterwards, so a backgrounded
-	// grandchild holding the pipe can't keep the handler blocked indefinitely.
-	cmd := exec.CommandContext(ctx.Context(), "/bin/sh", "-c", cmdString)
+	// Without a containment that holds every process of the job, a revoke could
+	// leave some running, so the command does not start.
+	containment, err := newShellContainment()
+	if err != nil {
+		return nil, refuseUncontained(ctx, job, err)
+	}
+
+	// The live permission source is also checked while the command runs. A
+	// revoke, like a per-job deadline or cancellation (aceteam#6000), kills the
+	// whole containment.
+	runCtx, cancel := context.WithCancel(ctx.Context())
+	defer cancel()
+	revoked := make(chan struct{})
+	if h.Enabled != nil {
+		go func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if !h.Enabled() {
+					close(revoked)
+					cancel()
+					return
+				}
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
+	cmd := exec.CommandContext(runCtx, "/bin/sh", "-c", cmdString)
+	cmd.Cancel = containment.kill
+	// WaitDelay bounds how long Wait drains output pipes a background child
+	// still holds. exec stops watching the context once the shell itself exits,
+	// so AfterFunc covers a revoke during that drain.
 	cmd.WaitDelay = 10 * time.Second
+	defer context.AfterFunc(runCtx, func() { _ = containment.kill() })()
 	cmd.Env = scrubEnv(os.Environ(), parseJobEnv(job))
 	if h.WorkspaceDir != "" {
 		cmd.Dir = h.WorkspaceDir
 	}
-	return cmd.CombinedOutput()
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	err = containment.start(cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
+	// The job ends here, and so does everything it started: a background child
+	// left behind would outlive the watch above and any later revoke.
+	closeErr := containment.close()
+	if closeErr != nil {
+		ctx.Log("error", "     - [Job %s] Shell job containment did not close cleanly: %v", job.ID, closeErr)
+	}
+	select {
+	case <-revoked:
+		msg := msgPermissionRevoked
+		if closeErr != nil {
+			msg = msgRevokedNotDrained
+		}
+		return nil, &ShellRefusal{Reason: ReasonPermissionRevoked, Message: msg}
+	default:
+	}
+	var uncontained *containmentError
+	if errors.As(err, &uncontained) {
+		return nil, refuseUncontained(ctx, job, err)
+	}
+	return output.Bytes(), err
+}
+
+// refuseUncontained logs why containment failed and returns the refusal, whose
+// message leaves out the local detail.
+func refuseUncontained(ctx JobContext, job *nexus.Job, cause error) error {
+	ctx.Log("warn", "     - [Job %s] Refusing shell command, no process containment: %v", job.ID, cause)
+	return &ShellRefusal{Reason: ReasonContainmentUnavailable, Message: msgContainmentUnavailable}
 }

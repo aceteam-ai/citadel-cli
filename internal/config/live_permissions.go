@@ -29,7 +29,7 @@ func CapabilityEnabled(p *Permissions, category string) bool {
 	case "shell":
 		return p.Shell
 	default:
-		return true
+		return false
 	}
 }
 
