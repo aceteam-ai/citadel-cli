@@ -17,6 +17,25 @@ import (
 // page, so this stays backward compatible.
 const EnrollPayloadVersion = "1"
 
+// BrowserVerificationURL returns the URL handed to the OS browser opener for
+// the device flow: the verification URI with any query and fragment removed,
+// so no user code is carried. The opener's command line is readable by other
+// local users (/proc/<pid>/cmdline on Linux), and one of them could approve
+// the code in their own org first. The code is shown on screen instead.
+func BrowserVerificationURL(verificationURI string) string {
+	if u, err := url.Parse(verificationURI); err == nil {
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String()
+	}
+	if i := strings.IndexAny(verificationURI, "?#"); i >= 0 {
+		return verificationURI[:i]
+	}
+	return verificationURI
+}
+
 // BuildEnrollPayload returns the string encoded into the enrollment QR code.
 //
 // The payload is the device-authorization "verification_uri_complete" URL

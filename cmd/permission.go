@@ -75,6 +75,7 @@ func init() {
 	permissionCmd.AddCommand(newPermissionHarnessCommand(nodePermissionsDir))
 	permissionCmd.AddCommand(newPermissionStreamsCommand(nodePermissionsDir))
 	permissionCmd.AddCommand(newPermissionComputerUseCommand(nodePermissionsDir))
+	permissionCmd.AddCommand(newPermissionWorkspaceUncappedDiskCommand(nodePermissionsDir))
 }
 
 func runPermissionStatus(cmd *cobra.Command, args []string) error {
@@ -83,6 +84,7 @@ func runPermissionStatus(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(cmd.OutOrStdout(), "Harness: %s (local setting; execution not wired)\n", enabledLabel(perms.Harness))
 	fmt.Fprintf(cmd.OutOrStdout(), "Streams: %s\n", enabledLabel(perms.Streams))
 	fmt.Fprintf(cmd.OutOrStdout(), "Computer use: %s (local setting)\n", enabledLabel(perms.ComputerUse))
+	fmt.Fprintf(cmd.OutOrStdout(), "Workspaces with no disk limit: %s (local setting)\n", enabledLabel(perms.WorkspaceUncappedDisk))
 	fmt.Fprintf(cmd.OutOrStdout(), "Files: %s\n", enabledLabel(perms.Files))
 	fmt.Fprintf(cmd.OutOrStdout(), "Co-browse-only setup posture: %s\n", enabledLabel(config.SetupPostureActive(nodePermissionsDir())))
 	fmt.Fprintf(cmd.OutOrStdout(), "Passcode: %s\n", enabledLabel(perms.HasPasscode()))

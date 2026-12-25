@@ -107,6 +107,13 @@ type Service struct {
 	// internal/jobs' two manifest structs) so a manifest rewrite does not
 	// silently drop it -- the #528/#850 field-drop failure mode.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// MemoryLimit (aceteam-ai/citadel-cli#2171) caps the engine container's RAM
+	// with no swap, for the llama-server engines (for example "20g").
+	// services.ParseMemoryLimit owns the accepted form; a refused value fails
+	// the start. Injected as CITADEL_<SVC>_MEM_LIMIT at `docker compose up` via
+	// services.MemoryLimitComposeEnv. Modeled here (and in internal/jobs' two
+	// manifest structs) for the #528/#850 field-drop reason.
+	MemoryLimit string `yaml:"memory_limit,omitempty"`
 	// GPU is the optional per-service GPU arbitration block (vram_mb,
 	// priority, preemptible); see status.GPURequirement. Read by
 	// internal/jobs' admission before a start. Modeled here (and in

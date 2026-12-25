@@ -97,6 +97,10 @@ type LLMInferenceHandler struct {
 	loadWait              func(context.Context, time.Duration) bool
 	loadProgressEvery     time.Duration
 
+	// livenessEvery overrides the liveness progress cadence
+	// (inference_liveness.go) in tests. Zero means inferenceLivenessEvery.
+	livenessEvery time.Duration
+
 	// requestRecorder records a node-routed request against the resolved
 	// backend name (citadel #691) -- the worker's half of the last_request_at
 	// fix; the gateway's is internal/gateway.Server.requestRecorder. Defaults to
@@ -444,6 +448,11 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 	// exact no-op conditions (a failure/model_warming/model_unavailable
 	// result, or the guardrail simply being off, leave Output untouched).
 	var result *JobResult
+	// Liveness progress while the engine request is in flight
+	// (citadel-cli#1571). stopLiveness runs before Execute returns, so no tick
+	// follows the terminal event the Runner publishes.
+	stream, stopLiveness := h.startInferenceLiveness(ctx, stream, payload.Stream)
+	defer stopLiveness()
 	switch payload.Backend {
 	case "vllm":
 		result, err = h.executeVLLM(ctx, stream, payload, job.ID)
@@ -469,6 +478,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 	default:
 		return h.failure(fmt.Errorf("unsupported backend: %s", payload.Backend)), nil
 	}
+	stopLiveness()
 	attachSampling(payload, result)
 	ensureUsage(result)
 	h.applyTrustEngine(payload, job.ID, result)

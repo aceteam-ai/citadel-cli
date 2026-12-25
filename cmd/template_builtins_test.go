@@ -327,6 +327,7 @@ func TestPapercraftAssetServerConfinesFilesToHTMLRoot(t *testing.T) {
 }
 
 func TestPapercraftChromiumCannotLoadBlockedURLSubresources(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestPapercraftChromiumCannotLoadBlockedURLSubresources")
 	if !platform.ChromiumAvailable() {
 		t.Skip("Chromium is not installed")
 	}

@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"strconv"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 // MaxSegmentBytes is the per-segment limit before a private Drive export.
@@ -77,13 +79,17 @@ func NewSegmentEncoder(ctx context.Context, output *os.File, maxDuration time.Du
 	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 || info.Mode().Perm()&0077 != 0 {
 		return nil, fmt.Errorf("WebM output must be an empty owner-only regular file")
 	}
+	ffmpeg, err := platform.FindFFmpeg()
+	if err != nil {
+		return nil, fmt.Errorf("start WebM encoder: %w", err)
+	}
 	encoderCtx, cancel := context.WithTimeout(ctx, maxDuration+5*time.Second)
 	e := &SegmentEncoder{
 		output: output, cancel: cancel,
 		limit:     &limitedSegmentOutput{file: output, limit: maxBytes, cancel: cancel},
 		maxFrames: int(maxDuration.Seconds() * segmentFPS),
 	}
-	e.cmd = exec.CommandContext(encoderCtx, "ffmpeg", "-hide_banner", "-loglevel", "error",
+	e.cmd = exec.CommandContext(encoderCtx, ffmpeg, "-hide_banner", "-loglevel", "error",
 		"-f", "mjpeg", "-framerate", strconv.Itoa(segmentFPS), "-i", "pipe:0",
 		"-an", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
 		"-b:v", "1M", "-fs", strconv.FormatInt(maxBytes, 10), "-f", "webm", "pipe:1")

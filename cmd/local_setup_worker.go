@@ -17,6 +17,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"os/exec"
 	"time"
@@ -43,6 +44,9 @@ const (
 	workerMacStartSkipCopy = "Not started, because the sign-in entry above was not written."
 	workerMacStartFailCopy = "Citadel didn't start. Close it and open it again, then try again."
 
+	workerMachineServiceCopy = "An administrator installed Citadel as a service on this PC and it is already running, so nothing was started. Ask an administrator to manage it."
+	workerServiceUnknownCopy = "Citadel couldn't check whether an administrator's Citadel service runs on this PC, so nothing was started. Try again."
+
 	workerOtherOSCopy = "On Linux, keep Citadel running with a service. See Details for the command."
 
 	workerHandOffOKCopy     = "This page no longer holds the connection."
@@ -68,6 +72,8 @@ type setupWorkerDeps struct {
 	// registered reports that this PC still has its AceTeam registration (a
 	// Disconnect since the connect removes it).
 	registered func() bool
+	// noMachineSvc refuses a PC where an administrator's service runs.
+	noMachineSvc func() error
 	// postureHolds re-reads the permissions file: the public-only guard must
 	// still be on.
 	postureHolds    func() bool
@@ -75,6 +81,11 @@ type setupWorkerDeps struct {
 	enableAutostart func() error
 	start           func(ctx context.Context) error
 	keepUpdated     func() localviewer.SetupStep
+	// stop and state are Pause and Resume's seams (local_setup_worker_control.go):
+	// stop ends the worker without touching autostart, and state reads it (nil
+	// when not known).
+	stop  func() error
+	state func() *localviewer.SetupWorker
 }
 
 // startSetupWorker keeps this PC available. It refuses before any step unless
@@ -92,6 +103,15 @@ func startSetupWorker(d setupWorkerDeps) (localviewer.SetupActionResult, error) 
 	}
 	if !d.offered() || !d.registered() || !d.postureHolds() {
 		return localviewer.SetupActionResult{}, errors.New(pick(workerRefusedCopy, workerMacRefusedCopy))
+	}
+	if d.noMachineSvc != nil {
+		if err := d.noMachineSvc(); err != nil {
+			log.Printf("[setup] worker: %v", err)
+			if errors.Is(err, errMachineServiceRuns) {
+				return localviewer.SetupActionResult{}, errors.New(workerMachineServiceCopy)
+			}
+			return localviewer.SetupActionResult{}, errors.New(workerServiceUnknownCopy)
+		}
 	}
 	res := localviewer.SetupActionResult{OK: true}
 	add := func(name, status, msg string) {
@@ -157,6 +177,7 @@ func productionSetupWorkerDeps(goos, exe string, offered func() bool) setupWorke
 		goos:            goos,
 		offered:         offered,
 		registered:      hasNodeRegistration,
+		noMachineSvc:    checkNoMachineService,
 		postureHolds:    func() bool { return setupPostureHolds(nodeConfigDirFn()) },
 		releaseNetwork:  network.Disconnect,
 		enableAutostart: func() error { return enableUserAutostart(exe, autostartExeOwnership, service.EnableUserAutostart) },
@@ -167,6 +188,14 @@ func productionSetupWorkerDeps(goos, exe string, offered func() bool) setupWorke
 			}
 			return err
 		},
+		stop: func() error {
+			dir, err := userWorkerNodeDir()
+			if err != nil {
+				return err
+			}
+			return stopUserWorker(dir, userWorkerStopTimeout, io.Discard)
+		},
+		state: func() *localviewer.SetupWorker { return productionSetupWorkerState(goos, exe) },
 	}
 }
 
@@ -183,5 +212,7 @@ func darwinSetupWorkerDeps(exe string, offered func() bool) setupWorkerDeps {
 		releaseNetwork:  network.Disconnect,
 		enableAutostart: func() error { return service.EnableUserAutostart(exe) },
 		start:           service.StartUserWorker,
+		stop:            service.StopUserWorker,
+		state:           func() *localviewer.SetupWorker { return productionSetupWorkerState("darwin", exe) },
 	}
 }

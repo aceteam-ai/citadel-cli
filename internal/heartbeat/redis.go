@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
+	"github.com/aceteam-ai/citadel-cli/internal/machineclone"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/pulse"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
@@ -42,10 +43,14 @@ type StatusMessage struct {
 	// StableNodeID is the durable machine-convergent identity fingerprint
 	// ("sha256:<hex>"); the backend maps it to the current node id to rebind
 	// capabilities across a churn (#1235). Inert until the backend consumes it.
-	StableNodeID string             `json:"stableNodeId,omitempty"`
-	DeviceCode   string             `json:"deviceCode,omitempty"`
-	Status       *status.NodeStatus `json:"status"`
-	Permissions  *PermissionState   `json:"permissions,omitempty"`
+	StableNodeID string `json:"stableNodeId,omitempty"`
+	// Machine is the clone-detection block (citadel-cli#2432): this machine's
+	// fingerprint, a per-process instance id and whether it still matches the
+	// machine that enrolled. Omitted when the caller supplies none.
+	Machine     *machineclone.Report `json:"machine,omitempty"`
+	DeviceCode  string               `json:"deviceCode,omitempty"`
+	Status      *status.NodeStatus   `json:"status"`
+	Permissions *PermissionState     `json:"permissions,omitempty"`
 	// Stats is the compact Fabric Pulse block (GPU + inference internals,
 	// citadel-cli#587). Optional and versioned: legacy backends ignore it,
 	// legacy nodes omit it. Read from the pulse collector's cache via
@@ -129,6 +134,7 @@ type RedisPublisher struct {
 	nodeID          string
 	headscaleNodeID string // Headscale numeric node ID (e.g., "758")
 	stableNodeID    string // durable machine-convergent identity fingerprint (#1235)
+	machine         *machineclone.Report
 	agentVersion    string // citadel-cli binary version, reported as agent_version
 	interval        time.Duration
 	collector       *status.Collector
@@ -265,6 +271,8 @@ type RedisPublisherConfig struct {
 	HeadscaleNodeID string
 	// StableNodeID is the durable machine-convergent identity fingerprint (#1235).
 	StableNodeID string
+	// Machine is the clone-detection block sent on every heartbeat (#2432).
+	Machine *machineclone.Report
 
 	// DeviceCode is the device authorization code for config lookup (optional)
 	DeviceCode string
@@ -330,6 +338,7 @@ func NewRedisPublisher(cfg RedisPublisherConfig, collector *status.Collector) (*
 		nodeID:          cfg.NodeID,
 		headscaleNodeID: cfg.HeadscaleNodeID,
 		stableNodeID:    cfg.StableNodeID,
+		machine:         cfg.Machine,
 		agentVersion:    cfg.AgentVersion,
 		deviceCode:      cfg.DeviceCode,
 		interval:        cfg.Interval,
@@ -436,6 +445,7 @@ func (p *RedisPublisher) publishStatus(ctx context.Context) error {
 		NodeID:          p.nodeID,
 		HeadscaleNodeID: p.headscaleNodeID,
 		StableNodeID:    p.stableNodeID,
+		Machine:         p.machine,
 		DeviceCode:      deviceCode,
 		Status:          nodeStatus,
 		Permissions:     p.currentPermissions(),

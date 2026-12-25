@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"path/filepath"
 	"testing"
@@ -87,5 +88,43 @@ func TestLocalModelsPullCommandIsRegistered(t *testing.T) {
 	command, _, err := rootCmd.Find([]string{"local", "models", "pull", "example/model-GGUF", "Q4_K_M"})
 	if err != nil || command != localModelsPullCmd {
 		t.Fatalf("local models pull resolved to %v, %v", command, err)
+	}
+}
+
+// Local tools find a running engine through its record. It exists only between
+// ready and exit, and only for an engine whose served model name is known.
+func TestRunLocalEnginePublishesRecordWhileReady(t *testing.T) {
+	oldStateDir := localStateDir
+	localDir := filepath.Join(t.TempDir(), "local")
+	localStateDir = func() string { return localDir }
+	t.Cleanup(func() { localStateDir = oldStateDir })
+	stateDir := filepath.Join(localDir, "models")
+
+	for _, served := range []string{"qwen-test", ""} {
+		command := &cobra.Command{}
+		command.SetContext(context.Background())
+		command.SetOut(io.Discard)
+		err := runLocalEngine(command, served, func(_ context.Context, keyPath string, port int, ready func() error) error {
+			if _, ok, err := localmodels.ReadEngineRecord(stateDir); err != nil || ok {
+				t.Errorf("served %q: record before ready: %v, %v", served, ok, err)
+			}
+			if err := ready(); err != nil {
+				return err
+			}
+			got, ok, err := localmodels.ReadEngineRecord(stateDir)
+			if err != nil || ok != (served != "") {
+				t.Errorf("served %q: record after ready: %v, %v", served, ok, err)
+			}
+			if want := (localmodels.EngineRecord{Port: port, KeyFile: keyPath, Model: served}); ok && got != want {
+				t.Errorf("record = %+v, want %+v", got, want)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("served %q: %v", served, err)
+		}
+		if _, ok, err := localmodels.ReadEngineRecord(stateDir); err != nil || ok {
+			t.Errorf("served %q: record after exit: %v, %v", served, ok, err)
+		}
 	}
 }

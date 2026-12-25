@@ -186,6 +186,10 @@ func (rt *localCobrowseRuntime) auditPrecheck() error {
 	return rt.auditErr
 }
 
+// errLocalCobrowseNoOwner refuses a real browser without a local state dir:
+// the owner lock, the audit log and the egress guard all start from it.
+var errLocalCobrowseNoOwner = errors.New("local co-browse needs its local state directory to start the egress guard, so it is refused")
+
 func newLocalCobrowseRuntime(opts localCobrowseOptions) *localCobrowseRuntime {
 	rt := &localCobrowseRuntime{stop: make(chan struct{}), closed: make(chan struct{}), ownerDir: opts.ownerDir}
 	// Capture only the environment now; resolve the local state path lazily,
@@ -269,6 +273,11 @@ func newLocalCobrowseRuntime(opts localCobrowseOptions) *localCobrowseRuntime {
 		ViewerNote:   viewerNote,
 		AcquireOwner: func() error {
 			if opts.ownerDir == nil {
+				if manager != nil {
+					// The egress guard starts with the owner below. A real
+					// browser with no owner would run with no guard at all.
+					return errLocalCobrowseNoOwner
+				}
 				return nil
 			}
 			dir := opts.ownerDir()
@@ -318,6 +327,7 @@ func newLocalCobrowseRuntime(opts localCobrowseOptions) *localCobrowseRuntime {
 		},
 	})
 	if manager != nil {
+		manager.EnableLocalMode()
 		// A popup or new tab passes the same address filter as navigation;
 		// the egress guard still covers its connections.
 		manager.EnableTargetTracking(rt.svc.TargetPolicy(), rt.svc.RecordTargetEvent)

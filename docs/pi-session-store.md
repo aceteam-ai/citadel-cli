@@ -103,6 +103,12 @@ hold anything other than `.jsonl` files in the source read.
   is the parent), `--continue` and `--resume` (name nothing). Options take their
   value as the next argument; there is no `--option=value` form for them (a
   `--session=x` is parsed as an unknown extension flag).
+- `--agent-dir <dir>` is removed from the line before anything else is parsed,
+  so an option before it can take a later word as its value. A line that holds
+  `--agent-dir` in any spelling, or that starts with a bare word (a subcommand
+  such as `install`, or a message), binds no session.
+- A reader line that does not decode as JSON is counted as skipped and marks the
+  page degraded, since it could have been a message.
 - A `--session <id>` that exists only under another working directory is offered
   as a fork at a prompt. If accepted, the live session is a new one and the id on
   the command line is its parent. A session can also be changed inside the TUI
