@@ -324,6 +324,50 @@ func TestControlHostRefusesStaleOrMismatchedLock(t *testing.T) {
 	}
 }
 
+func TestControlHostClosesConnectionAfterResponse(t *testing.T) {
+	dir := t.TempDir()
+	closed := make(chan struct{}, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"state":"unloaded","model":"fixture-model","restarts":0}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	server.Start()
+	defer server.Close()
+	lock, err := worklock.AcquireFile(filepath.Join(dir, HostLockFileName), "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	portNumber, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteHostState(dir, HostState{Version: 1, PID: os.Getpid(), Port: portNumber,
+		Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileAtomic(dir, HostControlKeyFileName, []byte(testControlKey+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ControlHost(context.Background(), dir, HostControlStatus); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("control client left an idle connection open")
+	}
+}
+
 func TestRotateHostControlKeyChangesEachLaunch(t *testing.T) {
 	dir := t.TempDir()
 	first, path, err := RotateHostControlKey(dir)
