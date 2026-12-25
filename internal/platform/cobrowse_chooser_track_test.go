@@ -73,7 +73,16 @@ func startTrackCDP(t *testing.T, browserID string, pages ...[2]string) *trackCDP
 				return
 			}
 			// The console capture has its own connection and its own events.
-			if i == 0 && strings.Contains(string(raw), `"Runtime.enable"`) {
+			if i == 1 && strings.Contains(string(raw), `"Page.getFrameTree"`) {
+				f.mu.Lock()
+				address := ""
+				for _, p := range f.pages {
+					if p[0] == id {
+						address = p[1]
+					}
+				}
+				f.mu.Unlock()
+				write(map[string]any{"id": 2, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": id, "url": address}}}})
 				id += consolePush
 			}
 		}

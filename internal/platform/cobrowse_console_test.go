@@ -2,7 +2,9 @@ package platform
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -121,13 +123,68 @@ func TestConsoleFetchesMissingPreviews(t *testing.T) {
 	}
 	push <- object(base)
 	push <- consoleCall("after", base.Add(time.Millisecond))
-	push <- map[string]any{"id": 3, "result": map[string]any{"result": map[string]any{
+	push <- map[string]any{"id": consoleLogEnable + 1, "result": map[string]any{"result": map[string]any{
 		"type": "object", "description": "Object", "preview": map[string]any{"properties": []any{map[string]any{"name": "code", "value": "7"}}},
 	}}}
 	waitConsole(t, s, "bad {code: 7}", "after")
 	push <- object(base.Add(2 * time.Millisecond)) // never answered
 	push <- consoleCall("last", base.Add(3*time.Millisecond))
 	waitConsole(t, s, "bad {code: 7}", "after", "bad Object", "last")
+}
+
+// Recording follows the main document, whatever the page list said when the
+// page was chosen.
+func TestConsoleRecordsOnlyAdmittedDocuments(t *testing.T) {
+	f := startTrackCDP(t, "B1", [2]string{"a", "http://ok.test/"})
+	t.Cleanup(func() { dropTargetSet(f.port) })
+	targetSetFor(f.port).configure("con", func(ctx context.Context, raw string) error {
+		if strings.Contains(raw, "bad.test") {
+			return errors.New("refused")
+		}
+		return schemePolicy(ctx, raw)
+	}, nil)
+	s := &cobrowseSession{id: "con", state: SessionRunning, tracking: true, proc: &cobrowseProc{debugPort: f.port, browserID: "B1", exited: make(chan struct{})}}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); s.watchConsole(f.port, stop) }()
+	t.Cleanup(func() { close(stop); <-done })
+	push := f.pushChan("a" + consolePush)
+	at := time.Now()
+	say := func(text string) {
+		at = at.Add(time.Millisecond)
+		push <- consoleCall(text, at)
+	}
+	visit := func(frame map[string]any) {
+		push <- map[string]any{"method": "Page.frameNavigated", "params": map[string]any{"frame": frame}}
+	}
+	say("first")
+	for _, address := range []string{"http://bad.test/", "chrome://signin/", "data:text/html,x", "http://ok.test/" + strings.Repeat("x", maxConsoleMessageBytes)} {
+		visit(map[string]any{"id": "a", "url": address})
+		say("refused")
+		// Neither a subframe nor its long address speaks for the page.
+		visit(map[string]any{"id": "sub", "parentId": "a", "url": "http://ok.test/"})
+		say("refused")
+	}
+	visit(map[string]any{"id": "a", "url": "chrome-error://chromewebdata/", "unreachableUrl": "http://bad.test/"})
+	say("refused")
+	visit(map[string]any{"id": "a", "url": "http://ok.test/two"})
+	visit(map[string]any{"id": "sub", "parentId": "a", "url": "http://ok.test/" + strings.Repeat("x", maxConsoleMessageBytes)})
+	say("last")
+	waitConsole(t, s, "first", "last")
+}
+
+// A page that closes while its address is judged must not leave a refusal
+// behind for the other pages of that site.
+func TestAbandonedVerdictIsNotRemembered(t *testing.T) {
+	set := newTargetSet()
+	ctx, cancel := context.WithCancel(t.Context())
+	set.configure("con", func(ctx context.Context, _ string) error { cancel(); return ctx.Err() }, nil)
+	if err := set.admits(ctx, "http://ok.test/"); err == nil {
+		t.Fatal("an abandoned verdict admitted the page")
+	}
+	set.configure("con", func(context.Context, string) error { return nil }, nil)
+	if err := set.admits(t.Context(), "http://ok.test/"); err != nil {
+		t.Fatalf("later verdict = %v", err)
+	}
 }
 
 // Captured text never reaches the status, the registry record or the log, from

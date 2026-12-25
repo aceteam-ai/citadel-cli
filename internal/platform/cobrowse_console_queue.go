@@ -69,8 +69,9 @@ func (q *consoleQueue) add(e consoleEvent, at float64) {
 	})
 }
 
-// reply takes the answer to a preview request; anything else is ignored.
-func (q *consoleQueue) reply(raw []byte) {
+// reply takes the answer to a preview request and returns the message's id, 0
+// when it is not an answer.
+func (q *consoleQueue) reply(raw []byte) int {
 	var msg struct {
 		ID     int `json:"id"`
 		Result struct {
@@ -78,7 +79,7 @@ func (q *consoleQueue) reply(raw []byte) {
 		} `json:"result"`
 	}
 	if json.Unmarshal(raw, &msg) != nil || msg.ID == 0 {
-		return
+		return 0
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -93,6 +94,7 @@ func (q *consoleQueue) reply(raw []byte) {
 		}
 	}
 	q.drainLocked()
+	return msg.ID
 }
 
 // flush records everything still waiting.

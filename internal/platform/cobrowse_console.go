@@ -45,7 +45,10 @@ func (m *CobrowseSessionManager) ConsoleRead(id string, since uint64, limit int)
 // consoleCursor is the browser time of the newest event seen per source. A new
 // connection makes the browser replay the page's earlier events, and the cursor
 // drops the ones already recorded.
-type consoleCursor struct{ runtime, log float64 }
+type consoleCursor struct {
+	runtime, log float64
+	oversized    bool // a too-large message was already noted
+}
 
 type consoleFollower struct {
 	cancel context.CancelFunc
@@ -157,7 +160,38 @@ func (s *cobrowseSession) ownsBrowserAt(port int) bool {
 	return want != "" && verifyCDPBrowserID(port, want) == nil
 }
 
+// consoleAdmits reports whether a document at rawURL may be captured: never a
+// browser sign-in page, and in a tracking session only what the policy admits.
+// A verdict that does not come in time is a refusal.
+func (s *cobrowseSession) consoleAdmits(parent context.Context, port int, rawURL string) bool {
+	if _, signin := browserSigninURL(rawURL); signin {
+		return false
+	}
+	s.mu.Lock()
+	tracking := s.tracking
+	s.mu.Unlock()
+	if !tracking {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(parent, targetSyncTimeout)
+	defer cancel()
+	return targetSetFor(port).admits(ctx, rawURL) == nil
+}
+
+// The ids of followConsole's setup calls. The order matters: the document is
+// known, and later navigations reported, before the browser replays anything.
+const (
+	consolePageEnable = iota + 1
+	consoleFrameTree
+	consoleRuntimeEnable
+	consoleLogEnable
+)
+
 // followConsole records one page's console until the connection or ctx ends.
+//
+// Recording is decided per document. The browser names a new main document
+// before it sends anything that document printed, so nothing more is read until
+// the policy has answered for its address; the events wait in the connection.
 func (s *cobrowseSession) followConsole(ctx context.Context, port int, wsURL string, cursor *consoleCursor) {
 	if !s.ownsBrowserAt(port) {
 		return
@@ -170,15 +204,16 @@ func (s *cobrowseSession) followConsole(ctx context.Context, port int, wsURL str
 	}
 	defer ws.Close()
 	defer context.AfterFunc(ctx, func() { _ = ws.Close() })()
-	for i, method := range []string{"Runtime.enable", "Log.enable"} {
+	for i, method := range []string{"Page.enable", "Page.getFrameTree", "Runtime.enable", "Log.enable"} {
 		_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if err := ws.WriteJSON(map[string]any{"id": i + 1, "method": method, "params": map[string]any{}}); err != nil {
 			return
 		}
 	}
-	q := &consoleQueue{ring: &s.console, ws: ws, lastID: 2}
+	q := &consoleQueue{ring: &s.console, ws: ws, lastID: consoleLogEnable}
 	defer q.flush()
 	seen := *cursor // what earlier connections already delivered
+	admitted, replaying := false, true
 	for {
 		_, r, err := ws.NextReader()
 		if err != nil {
@@ -190,14 +225,26 @@ func (s *cobrowseSession) followConsole(ctx context.Context, port int, wsURL str
 		}
 		if len(raw) > maxConsoleMessageBytes {
 			// NextReader discards the rest of the message.
-			if bytes.Contains(raw[:256], []byte(`"Runtime.consoleAPICalled"`)) && !s.humanDriving() {
+			head := raw[:256]
+			if bytes.Contains(head, []byte(`"Page.frameNavigated"`)) && !bytes.Contains(head, []byte(`"parentId":`)) {
+				admitted = false // an address too long to judge
+				continue
+			}
+			if admitted && bytes.Contains(head, []byte(`"Runtime.consoleAPICalled"`)) && !(replaying && seen.oversized) && !s.humanDriving() {
+				cursor.oversized = true
 				q.add(consoleEvent{ConsoleEntry: ConsoleEntry{Level: "warning", Text: "a console message was too large to capture", Time: consoleTime(0)}}, float64(time.Now().UnixMilli()))
 			}
 			continue
 		}
+		if address, ok := mainDocument(raw); ok {
+			admitted = s.consoleAdmits(ctx, port, address)
+			continue
+		}
 		e, at, ok := parseConsoleEvent(raw)
 		if !ok {
-			q.reply(raw)
+			if q.reply(raw) == consoleRuntimeEnable {
+				replaying = false
+			}
 			continue
 		}
 		last, replayed := &cursor.runtime, at <= seen.runtime
@@ -207,7 +254,7 @@ func (s *cobrowseSession) followConsole(ctx context.Context, port int, wsURL str
 		*last = max(*last, at)
 		// What a page prints while a human drives stays out, like every other
 		// agent read during a handoff.
-		if !replayed && !s.humanDriving() {
+		if admitted && !replayed && !s.humanDriving() {
 			q.add(e, at)
 		}
 	}

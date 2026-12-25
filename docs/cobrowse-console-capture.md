@@ -24,6 +24,13 @@ in `seq` means older entries were pushed out. `level` is `debug`, `log`, `info`,
 `warning` or `error`. `line` starts at 1 and is 0 when unknown. `text` is cut at
 4096 bytes and then ends in `…`.
 
+`url` follows the network capture's rule: secret-named query values are replaced
+and the fragment is dropped. `text` is not redacted and may hold a full address.
+
+A page is captured only while its address is one the session may use. What a
+refused page or a browser sign-in page prints is never recorded, even when the
+page got there from an allowed one.
+
 All open pages of a session share one buffer, in the order the node received
 the entries. Output printed while a human drives is not captured, and the read
 is refused during that time. The buffer is in memory only. It is dropped when the

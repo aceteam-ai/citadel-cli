@@ -105,6 +105,47 @@ type consoleStack struct {
 	} `json:"callFrames"`
 }
 
+// mainDocument returns the address of the page's main document from the answer
+// to the setup's Page.getFrameTree or from a main-frame navigation. A failed
+// load counts as the address that failed, as in the browser's page list.
+func mainDocument(raw []byte) (address string, ok bool) {
+	type frame struct {
+		ID             string `json:"id"`
+		ParentID       string `json:"parentId"`
+		URL            string `json:"url"`
+		UnreachableURL string `json:"unreachableUrl"`
+	}
+	var msg struct {
+		ID     int    `json:"id"`
+		Method string `json:"method"`
+		Params struct {
+			Frame frame `json:"frame"`
+		} `json:"params"`
+		Result struct {
+			FrameTree struct {
+				Frame frame `json:"frame"`
+			} `json:"frameTree"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &msg) != nil {
+		return "", false
+	}
+	var f frame
+	switch {
+	case msg.Method == "Page.frameNavigated":
+		f = msg.Params.Frame
+	case msg.Method == "" && msg.ID == consoleFrameTree:
+		f = msg.Result.FrameTree.Frame
+	}
+	if f.ID == "" || f.ParentID != "" {
+		return "", false
+	}
+	if f.UnreachableURL != "" {
+		return f.UnreachableURL, true
+	}
+	return f.URL, true
+}
+
 // parseConsoleEvent turns one CDP event into an entry and its browser time in
 // milliseconds. ok is false for a message that is not a console line.
 func parseConsoleEvent(raw []byte) (e consoleEvent, at float64, ok bool) {

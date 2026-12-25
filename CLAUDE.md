@@ -412,8 +412,10 @@ yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_f
 
 `CobrowseSessionManager.ConsoleRead` owns `action=console_read` (status `console_capture`,
 `platform.ConsoleCaptureV1`, citadel-cli#2659). `cobrowseSession.watchConsole` starts and stops with the
-chooser watcher and keeps one connection per page the policy admits; `consoleTargets` decides which pages,
-never a refused page or a browser sign-in page. `consoleRing` is the only store: memory only, bounded, closed
+chooser watcher and keeps one connection per page; `consoleTargets` decides which pages to follow. A followed
+page can navigate anywhere, so `followConsole` decides recording per document: `mainDocument` names it before
+any of its events arrive and `consoleAdmits` answers before more is read, so a refused page or a browser sign-in
+page is never recorded, replayed events included. `targetSet.judge` is the one policy verdict, shared with `sync`. `consoleRing` is the only store: memory only, bounded, closed
 at session end. Its text is page content, so never log it or add it to the registry record. A new connection
 makes the browser replay a page's earlier events: `consoleCursor` drops the ones already recorded and
 `consoleRing.dropUntilNow` those printed while a human drove or before a re-adoption. Replayed events also come
