@@ -176,6 +176,8 @@ func (s *cobrowseSession) followConsole(ctx context.Context, port int, wsURL str
 			return
 		}
 	}
+	q := &consoleQueue{ring: &s.console, ws: ws, lastID: 2}
+	defer q.flush()
 	seen := *cursor // what earlier connections already delivered
 	for {
 		_, r, err := ws.NextReader()
@@ -189,12 +191,13 @@ func (s *cobrowseSession) followConsole(ctx context.Context, port int, wsURL str
 		if len(raw) > maxConsoleMessageBytes {
 			// NextReader discards the rest of the message.
 			if bytes.Contains(raw[:256], []byte(`"Runtime.consoleAPICalled"`)) && !s.humanDriving() {
-				s.console.add(ConsoleEntry{Level: "warning", Text: "a console message was too large to capture", Time: consoleTime(0)}, float64(time.Now().UnixMilli()))
+				q.add(consoleEvent{ConsoleEntry: ConsoleEntry{Level: "warning", Text: "a console message was too large to capture", Time: consoleTime(0)}}, float64(time.Now().UnixMilli()))
 			}
 			continue
 		}
 		e, at, ok := parseConsoleEvent(raw)
 		if !ok {
+			q.reply(raw)
 			continue
 		}
 		last, replayed := &cursor.runtime, at <= seen.runtime
@@ -205,7 +208,7 @@ func (s *cobrowseSession) followConsole(ctx context.Context, port int, wsURL str
 		// What a page prints while a human drives stays out, like every other
 		// agent read during a handoff.
 		if !replayed && !s.humanDriving() {
-			s.console.add(e.ConsoleEntry, at)
+			q.add(e, at)
 		}
 	}
 }

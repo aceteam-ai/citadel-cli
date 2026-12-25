@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -58,6 +59,41 @@ func runConsoleRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	}
 	if e := find("error", "404"); e.URL != srv.URL+"/missing.png" {
 		t.Errorf("log entry for %s", e.URL)
+	}
+	// A capture that attaches after the page printed gets the same text, though
+	// the browser replays old events without object previews.
+	m.mu.Lock()
+	live := m.sessions[st.ID]
+	m.mu.Unlock()
+	live.mu.Lock()
+	late := &cobrowseSession{id: live.id, proc: live.proc}
+	live.mu.Unlock()
+	port := late.proc.debugPort
+	targets, err := late.consoleTargets(t.Context(), port)
+	if err != nil || len(targets) == 0 {
+		t.Fatalf("targets = %+v, %v", targets, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		late.followConsole(ctx, port, targets[0].WebSocketDebuggerURL, &consoleCursor{})
+	}()
+	replayed := func() bool {
+		for _, e := range late.console.read(0, 0).Entries {
+			if e.Text == "bad thing {code: 7}" {
+				return true
+			}
+		}
+		return false
+	}
+	for deadline := time.Now().Add(20 * time.Second); !replayed() && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !replayed() {
+		t.Errorf("late capture = %+v", late.console.read(0, 0).Entries)
 	}
 	next := page.NextSeq
 	if _, err := m.Navigate(st.ID, srv.URL+"/two"); err != nil {

@@ -416,7 +416,8 @@ chooser watcher and keeps one connection per page the policy admits; `consoleTar
 never a refused page or a browser sign-in page. `consoleRing` is the only store: memory only, bounded, closed
 at session end. Its text is page content, so never log it or add it to the registry record. A new connection
 makes the browser replay a page's earlier events: `consoleCursor` drops the ones already recorded and
-`consoleRing.dropUntilNow` those printed while a human drove or before a re-adoption. `since_seq` is
+`consoleRing.dropUntilNow` those printed while a human drove or before a re-adoption. Replayed events also come
+without object previews: `consoleQueue` asks the page for them and keeps the entries in order. `since_seq` is
 inclusive, so a caller passes back `next_seq`. Tests: `internal/platform/cobrowse_console*_test.go`.
 
 `CobrowseSessionManager.Snapshot` owns the visible-page read (`action=snapshot`, status `snapshot`,

@@ -103,6 +103,33 @@ func TestConsoleCaptureLifecycle(t *testing.T) {
 	waitConsole(t, s)
 }
 
+// An object that comes without its preview gets it from the page, entries keep
+// their order meanwhile, and a missing answer does not hide them.
+func TestConsoleFetchesMissingPreviews(t *testing.T) {
+	f := startTrackCDP(t, "B1", [2]string{"a", "http://app.test/"})
+	s := &cobrowseSession{id: "con", state: SessionRunning, proc: &cobrowseProc{debugPort: f.port, browserID: "B1", exited: make(chan struct{})}}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); s.watchConsole(f.port, stop) }()
+	t.Cleanup(func() { close(stop); <-done })
+	push := f.pushChan("a" + consolePush)
+	base := time.Now()
+	object := func(at time.Time) map[string]any {
+		ev := consoleCall("bad", at)
+		params := ev["params"].(map[string]any)
+		params["args"] = append(params["args"].([]any), map[string]any{"type": "object", "description": "Object", "objectId": "o1"})
+		return ev
+	}
+	push <- object(base)
+	push <- consoleCall("after", base.Add(time.Millisecond))
+	push <- map[string]any{"id": 3, "result": map[string]any{"result": map[string]any{
+		"type": "object", "description": "Object", "preview": map[string]any{"properties": []any{map[string]any{"name": "code", "value": "7"}}},
+	}}}
+	waitConsole(t, s, "bad {code: 7}", "after")
+	push <- object(base.Add(2 * time.Millisecond)) // never answered
+	push <- consoleCall("last", base.Add(3*time.Millisecond))
+	waitConsole(t, s, "bad {code: 7}", "after", "bad Object", "last")
+}
+
 // Captured text never reaches the status, the registry record or the log, from
 // the first event to the end of the session.
 func TestConsoleStaysOutOfStatusRecordAndLog(t *testing.T) {
