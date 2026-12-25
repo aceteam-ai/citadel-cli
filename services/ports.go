@@ -569,7 +569,7 @@ const (
 	// host (internal/localmodels.Host). It sits in the 8200 block but is
 	// citadel's own listener, not a module publish. The host falls back to a
 	// free port when this one is taken, so read the live port from its state file.
-	ModelHostPort = 8221
+	ModelHostPort = 8222
 )
 
 // ReservedCitadelPorts is the set of host ports owned by citadel's own
