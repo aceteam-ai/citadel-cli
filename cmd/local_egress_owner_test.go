@@ -29,3 +29,13 @@ func TestLocalCobrowseFakeBrowserNeedsNoOwnerDir(t *testing.T) {
 		t.Fatalf("fake browser without an owner dir: %v", err)
 	}
 }
+
+// Local mode must mark its own manager: the pipe decision keys on that mark.
+func TestLocalCobrowseMarksItsManagerLocal(t *testing.T) {
+	manager := platform.NewCobrowseSessionManager(t.TempDir(), 1)
+	rt := newLocalCobrowseRuntime(localCobrowseOptions{browser: manager, policy: allowAllURLs})
+	defer rt.close()
+	if !manager.LocalMode() {
+		t.Fatal("local mode's manager is not marked local")
+	}
+}

@@ -270,6 +270,55 @@ func reconcileTargets(active string, stack, prev, ids []string, openerOf func(id
 	return active, stack
 }
 
+// judge returns the policy's verdict on an address, remembered per origin. The
+// caller holds syncSem, which guards the two origin maps.
+func (t *targetSet) judge(ctx context.Context, policy TargetPolicy, rawURL string, now time.Time) error {
+	if rawURL == "" || rawURL == "about:blank" {
+		return nil
+	}
+	origin := originOf(rawURL)
+	if at, ok := t.okOrigins[origin]; ok && origin != "" && now.Sub(at) <= originVerdictTTL {
+		return nil
+	}
+	if bad, ok := t.badOrigins[origin]; ok && origin != "" && now.Sub(bad.at) <= originVerdictTTL {
+		// A cached refusal keeps its original decision time, so polling never
+		// renews it; it expires and is re-judged.
+		return bad.err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	err := policy(pctx, rawURL)
+	cancel()
+	if err != nil {
+		// A caller that gave up says nothing about the address.
+		if origin != "" && ctx.Err() == nil {
+			t.badOrigins[origin] = originRefusal{now, err}
+		}
+		return err
+	}
+	delete(t.badOrigins, origin)
+	if origin != "" {
+		t.okOrigins[origin] = now
+	}
+	return nil
+}
+
+// admits judges one address outside a sync, by the same rule.
+func (t *targetSet) admits(ctx context.Context, rawURL string) error {
+	select {
+	case t.syncSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-t.syncSem }()
+	t.mu.Lock()
+	policy := t.policy
+	t.mu.Unlock()
+	if policy == nil {
+		policy = schemePolicy
+	}
+	return t.judge(ctx, policy, rawURL, targetNow())
+}
+
 // sync reads the browser's pages, closes any the policy refuses or the bound
 // excludes, updates the active page and returns the snapshot.
 func (t *targetSet) sync(ctx context.Context, port int) (CobrowseTargets, error) {
@@ -294,8 +343,6 @@ func (t *targetSet) sync(ctx context.Context, port int) (CobrowseTargets, error)
 	for id, u := range t.known {
 		known[id] = u
 	}
-	okOrigins := t.okOrigins
-	badOrigins := t.badOrigins
 	prevRefused, prevRefusedURL := t.refusedID, t.refusedURL
 	t.mu.Unlock()
 	if policy == nil {
@@ -336,32 +383,10 @@ func (t *targetSet) sync(ctx context.Context, port int) (CobrowseTargets, error)
 		}
 		// A page with no address yet (a fresh popup) is judged when it gets one.
 		// Pages on an origin already judged recently are not re-resolved.
-		origin := originOf(tg.URL)
-		if tg.URL != "" && tg.URL != "about:blank" {
-			if at, ok := okOrigins[origin]; !ok || origin == "" || now.Sub(at) > originVerdictTTL {
-				var perr error
-				if bad, ok := badOrigins[origin]; ok && origin != "" && now.Sub(bad.at) <= originVerdictTTL {
-					// A cached refusal keeps its original decision time, so
-					// polling never renews it; it expires and is re-judged.
-					perr = bad.err
-				} else {
-					pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-					perr = policy(pctx, tg.URL)
-					cancel()
-					if perr != nil && origin != "" {
-						badOrigins[origin] = originRefusal{now, perr}
-					}
-				}
-				if perr != nil {
-					closing = append(closing, tg)
-					events = append(events, event{"target_closed", tg.URL, perr})
-					continue
-				}
-				delete(badOrigins, origin)
-				if origin != "" {
-					okOrigins[origin] = now
-				}
-			}
+		if perr := t.judge(ctx, policy, tg.URL, now); perr != nil {
+			closing = append(closing, tg)
+			events = append(events, event{"target_closed", tg.URL, perr})
+			continue
 		}
 		known[tg.ID] = tg.URL
 		kept = append(kept, tg)

@@ -202,7 +202,13 @@ func openBackgroundLog(path string) (*os.File, error) {
 
 // runWorkLauncher starts the supervisor hidden and detached and returns its
 // exit code. A supervisor that is already running is success.
+//
+// A model the user kept (`local models start --keep`) starts first, and on a PC
+// with no AceTeam registration it is all there is to start.
 func runWorkLauncher() int {
+	if startKeptModelHost(context.Background(), os.Stderr) {
+		return 0
+	}
 	nodeDir, err := userWorkerNodeDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)

@@ -410,6 +410,18 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`CobrowseSessionManager.ConsoleRead` owns `action=console_read` (status `console_capture`,
+`platform.ConsoleCaptureV1`, citadel-cli#2659). `cobrowseSession.watchConsole` starts and stops with the
+chooser watcher and keeps one connection per page; `consoleTargets` decides which pages to follow. A followed
+page can navigate anywhere, so `followConsole` decides recording per document: `mainDocument` names it before
+any of its events arrive and `consoleAdmits` answers before more is read, so a refused page or a browser sign-in
+page is never recorded, replayed events included. `targetSet.judge` is the one policy verdict, shared with `sync`. `consoleRing` is the only store: memory only, bounded, closed
+at session end. Its text is page content, so never log it or add it to the registry record. A new connection
+makes the browser replay a page's earlier events: `consoleCursor` drops the ones already recorded and
+`consoleRing.dropUntilNow` those printed while a human drove or before a re-adoption. Replayed events also come
+without object previews: `consoleQueue` asks the page for them and keeps the entries in order. `since_seq` is
+inclusive, so a caller passes back `next_seq`. Tests: `internal/platform/cobrowse_console*_test.go`.
+
 `CobrowseSessionManager.Snapshot` owns the visible-page read (`action=snapshot`, status `snapshot`,
 `platform.SnapshotV1`, `docs/cobrowse-snapshot.md`). `perceivableTextScript` decides which text a person
 could see and fails closed: `unsure` names the effects that withhold text, and `layerOf` and `grounds` trust a
@@ -680,9 +692,9 @@ turns it off locally. `TestEgress*` in `internal/platform` and the
 separate document-level host policy that sits above this address floor.
 
 `platform.targetSet` owns a session's open pages (S15, aceteam#13503): popups
-and new tabs. It is local mode only: a manager opts in with
-`EnableTargetTracking`; the node-wide manager does not, and its status, actions
-and stream are unchanged. `reconcileTargets` is the pure rule: a page becomes
+and new tabs. A manager opts in with `EnableTargetTracking`;
+both local mode and the node-wide manager (`newNodeCobrowseSessionManager`) do,
+so tracking never identifies local mode. `reconcileTargets` is the pure rule: a page becomes
 active only when the browser reports (`Target.getTargets` openerId; `/json` has
 no opener) that the active page opened it, a page opened by a background tab
 stays listed until the user picks it, and a closing page returns to the most
@@ -915,13 +927,15 @@ table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whe
 under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
 Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
 
-`platform.profilePipeRequired` decides whether a saved-profile session is driven over a private pipe
+`platform.pipeRequiredFor` decides whether a session is driven over a private pipe: one with a
+saved profile, or any session of a manager marked with `EnableLocalMode` (#1584). Page tracking is not that
+signal, because the node-wide manager tracks pages too. The pipe is used
 instead of a loopback TCP port (citadel-cli#2597, Linux only so far). `cdppipe.Broker` owns the pipe and
 serves the usual `/json` and `/devtools` endpoints in memory, so co-browse code still takes an int
 "debug port": a value for which `cdppipe.IsHandle` is true is a broker, is above every TCP port, and is
 reachable only through `cdppipe.DialContext`. New code that dials CDP must use `cdppipe.Dialer` or
-`cdppipe.Transport`, or it fails on a saved profile. There is no TCP fallback: such a session never runs in
-the container and never detaches, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
+`cdppipe.Transport`, or it fails on a pipe session. There is no TCP fallback: such a session never runs in
+the container and never detaches, `prepareSelfRestart` stops it, its registry record holds no port and is never adopted, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
 `pipeBrowserBinary` starts the browser executable itself because launcher scripts leak the pipe to helpers.
 The browser exits when the pipe closes. `platform.ProfileIsolation` stays `none` until the browser also
 runs as its own user: a process of the node's user can still read the working dir. Root is out of scope.
@@ -986,6 +1000,17 @@ before any patch exists, `restoreLocks` puts base lock files back before every c
 which excludes a run from `resolved` but not from the record. Tests: `score_*_test.go` (a real
 Go toolchain on synthetic repos, a stand-in `uv` for Python) and `adapter_test.go` (parsers
 pinned to captured output). See `docs/lane-score.md`.
+
+`localmodels.Host` (`internal/localmodels/host.go`, #2153) owns one local model's life for the current OS user, and
+`Host.ServeHTTP` owns admission to its loopback listener: browser headers, then Host, then a key on every route. It
+deliberately does not reuse the gateway's `v1AuthMiddleware`, which admits any loopback caller. The API key is shared
+with agent apps, so `Host.serveControl` needs the separate per-start control token. `localmodels.FindHost` trusts the
+state file only while the PID in it holds the host lock, so a key never goes to a process that took over a dead host's
+port. `cmd.readyModelHost` finds it again before every message, so an open chat never reuses a dead host's address. The host is found only through `cmd.findModelHost`; do not add it to `status.DiscoverLocalEngines`, which feeds
+the mesh gateway, GPU queues and heartbeat: running a model locally must not serve it. `cmd.keepModel` and
+`cmd.startKeptModelHost` own the opt-in return at sign-in, through the worker's one Run entry; `citadel worker stop`
+also stops the host because the Windows installer relies on it to free the binary. Tests: `internal/localmodels` and
+`TestLocalModelsHost*` in `cmd`, which run a real second process over a fake engine (also on windows-latest).
 
 `localaudit.Log` owns the local co-browse audit chain under
 `<local state dir>/cobrowse-audit`, an owner-only dir with one JSONL file per UTC
