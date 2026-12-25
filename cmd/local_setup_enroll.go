@@ -575,13 +575,12 @@ func productionSetupNodeDirCheck(dir string) error {
 	return checkSetupNodeDir(dir, setupUserHomes(), network.CheckMachineConfigDirTrusted)
 }
 
-// setupNetworkCheckSuffix qualifies the doctor's "makes no calls" line on the
-// setup page, which also has the Connect to AceTeam button.
+// setupNetworkCheckSuffix describes the setup page's separate account action.
 const setupNetworkCheckSuffix = " The setup page connects to AceTeam only when you click Connect to AceTeam."
 
 // setupPageChecks adapts the doctor results for the setup page: the Network
-// check's "Citadel makes no calls of its own" holds for local mode, and the
-// page says plainly that its Connect to AceTeam button is the exception.
+// check describes local mode, and the page also names its separate Connect
+// to AceTeam action.
 // `local doctor` itself is unchanged.
 func setupPageChecks(checks []localviewer.SetupCheck) []localviewer.SetupCheck {
 	out := make([]localviewer.SetupCheck, len(checks))

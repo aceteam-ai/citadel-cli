@@ -10,7 +10,7 @@ import (
 )
 
 func releaseAssetHost(address *url.URL) bool {
-	if address.Scheme != "https" || address.User != nil || address.Port() != "" {
+	if address == nil || address.Scheme != "https" || address.User != nil || address.Port() != "" || address.Fragment != "" {
 		return false
 	}
 	switch address.Hostname() {
@@ -37,6 +37,9 @@ func pinnedEngineHTTPClient(allowed func(*url.URL) bool) *http.Client {
 // called by an explicit install operation. It bounds the stream and verifies
 // the complete pinned digest before the caller can extract it.
 func DownloadWindowsEngineArchive(ctx context.Context, variant string, index int, output io.Writer) error {
+	if err := requireExplicitNetworkRequest(ctx); err != nil {
+		return err
+	}
 	assets, ok := WindowsEngineAssets()[variant]
 	if !ok || index < 0 || index >= len(assets) {
 		return fmt.Errorf("unknown Windows engine asset")

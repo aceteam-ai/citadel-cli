@@ -297,7 +297,7 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 		}
 	}
 
-	ok("Network", "Citadel makes no calls of its own (no account, no update check, no telemetry). The co-browse browser connects only to public addresses, through Citadel's local guard, with background updates off")
+	ok("Network", "Local mode needs no account or telemetry. Citadel fetches model metadata and downloads models or pinned engines only when you ask. Background update checks are off in local mode. The co-browse browser connects only to public addresses through Citadel's local guard, with browser background updates off")
 
 	return checks, failed
 }

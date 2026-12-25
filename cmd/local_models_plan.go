@@ -51,7 +51,7 @@ var localModelsPlanCmd = &cobra.Command{
 		if localModelsPlanGPUFreeMiB > 0 || localModelsPlanDriver != "" {
 			source = "operator supplied, advisory"
 		}
-		plan, err := localModelsPlanFn(cmd.Context(), ref, args[1], hardware, localModelsPlanContext, localModelsPlanImages)
+		plan, err := localModelsPlanFn(localmodels.WithExplicitNetworkRequest(cmd.Context()), ref, args[1], hardware, localModelsPlanContext, localModelsPlanImages)
 		if err != nil {
 			return err
 		}
