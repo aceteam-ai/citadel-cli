@@ -124,6 +124,7 @@ func TestSetupUpdatePreferenceWiring(t *testing.T) {
 	deps.capability = func() update.SelfUpdateCapability {
 		return update.SelfUpdateCapability{State: update.SelfUpdateAvailable}
 	}
+	deps.workerCapability = deps.capability
 	f := newSetupFixture(t, deps)
 	f.worker.releaseNetwork = func() error { return nil }
 	f.worker.enableAutostart = func() error { return nil }
@@ -137,7 +138,7 @@ func TestSetupUpdatePreferenceWiring(t *testing.T) {
 			t.Fatalf("view %+v %v", st, err)
 		}
 	}
-	read(false)
+	read(true)
 	if _, err := os.Stat(update.GetStateFilePath()); !os.IsNotExist(err) {
 		t.Fatalf("view wrote state: %v", err)
 	}
@@ -155,10 +156,16 @@ func TestSetupUpdatePreferenceWiring(t *testing.T) {
 		t.Fatalf("start: %d %s", code, body)
 	}
 	read(true)
+	if workerState, err := update.LoadState(); err != nil || !workerState.AutoUpdate {
+		t.Fatalf("worker update preference = %+v, %v", workerState, err)
+	}
 	if code, body := f.enrollCall("POST", "/api/setup/update/disable", nil); code != http.StatusOK {
 		t.Fatalf("off: %d %s", code, body)
 	}
 	read(false)
+	if workerState, err := update.LoadState(); err != nil || !workerState.AutoUpdate {
+		t.Fatalf("local off changed worker preference: %+v, %v", workerState, err)
+	}
 	if code, body := f.enrollCall("POST", "/api/setup/worker/start", nil); code != http.StatusOK {
 		t.Fatalf("retry: %d %s", code, body)
 	}
