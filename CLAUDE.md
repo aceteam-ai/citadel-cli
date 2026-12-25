@@ -6611,7 +6611,8 @@ Citadel CLI has full Windows 10/11 support using Windows-specific platform imple
 **WindowsDockerManager** (`internal/platform/docker.go`):
 - Manages Docker Desktop for Windows with WSL2 backend
 - Checks for WSL2 availability before installation
-- Waits up to 60 seconds for Docker Desktop to start and be ready
+- Waits up to 5 minutes by default for Docker Desktop's Linux engine to be ready
+- Discovers elevated Docker executables only in machine-wide Program Files install directories and appends the CLI directory to PATH
 - No group management needed (Docker Desktop uses Windows ACLs)
 - Installs via: `winget install Docker.DockerDesktop`
 - Starts via: `C:\Program Files\Docker\Docker\Docker Desktop.exe`

@@ -14,12 +14,14 @@ func fakeEnv(m map[string]string) func(string) string {
 
 func TestResolveDockerReadyTimeout(t *testing.T) {
 	cases := map[string]time.Duration{
-		"":     defaultDockerReadyTimeout,
-		"abc":  defaultDockerReadyTimeout,
-		"0":    defaultDockerReadyTimeout,
-		"-5":   defaultDockerReadyTimeout,
-		" 90 ": 90 * time.Second,
-		"600":  10 * time.Minute,
+		"":                    defaultDockerReadyTimeout,
+		"abc":                 defaultDockerReadyTimeout,
+		"0":                   defaultDockerReadyTimeout,
+		"-5":                  defaultDockerReadyTimeout,
+		" 90 ":                90 * time.Second,
+		"600":                 10 * time.Minute,
+		"86401":               defaultDockerReadyTimeout,
+		"9223372036854775807": defaultDockerReadyTimeout,
 	}
 	for raw, want := range cases {
 		if got := resolveDockerReadyTimeout(raw); got != want {
@@ -31,16 +33,14 @@ func TestResolveDockerReadyTimeout(t *testing.T) {
 	}
 }
 
-func TestWindowsDockerInstallDirsIncludesPerUserAndDedupes(t *testing.T) {
+func TestWindowsDockerInstallDirsTrustsMachineWideAndDedupes(t *testing.T) {
 	dirs := windowsDockerInstallDirs(fakeEnv(map[string]string{
-		"ProgramFiles": `C:\Program Files`,
+		"ProgramFiles": `C:\Program Files\`,
 		"ProgramW6432": `C:\PROGRAM FILES`,
 		"LOCALAPPDATA": `C:\Users\u\AppData\Local`,
 	}))
 	want := []string{
 		`C:\Program Files\Docker\Docker`,
-		`C:\Users\u\AppData\Local\Programs\DockerDesktop`,
-		`C:\Users\u\AppData\Local\Programs\Docker\Docker`,
 	}
 	if strings.Join(dirs, "|") != strings.Join(want, "|") {
 		t.Fatalf("dirs = %q, want %q", dirs, want)
@@ -57,7 +57,7 @@ func TestFindWindowsDockerCLIDirPrefersFirstExisting(t *testing.T) {
 		`C:\Program Files\Docker\Docker\resources\bin\docker.exe`:                  true,
 	}
 	exists := func(p string) bool { return present[p] }
-	if got := findWindowsDockerCLIDir(env, exists); got != `C:\Users\u\AppData\Local\Programs\DockerDesktop\resources\bin` {
+	if got := findWindowsDockerCLIDir(env, exists); got != `C:\Program Files\Docker\Docker\resources\bin` {
 		t.Fatalf("got %q", got)
 	}
 	if got := findWindowsDockerCLIDir(env, func(string) bool { return false }); got != "" {
@@ -69,16 +69,16 @@ func TestFindWindowsDockerCLIDirPrefersFirstExisting(t *testing.T) {
 	}
 }
 
-func TestPrependPathDir(t *testing.T) {
+func TestAppendPathDir(t *testing.T) {
 	bin := `C:\Program Files\Docker\Docker\resources\bin`
-	if got := prependPathDir(`C:\Windows;C:\Tools`, bin, ";"); got != bin+`;C:\Windows;C:\Tools` {
+	if got := appendPathDir(`C:\Windows;C:\Tools`, bin, ";"); got != `C:\Windows;C:\Tools;`+bin {
 		t.Fatalf("got %q", got)
 	}
 	already := `C:\Windows;c:\program files\docker\docker\resources\bin\`
-	if got := prependPathDir(already, bin, ";"); got != already {
+	if got := appendPathDir(already, bin, ";"); got != already {
 		t.Fatalf("duplicate added: %q", got)
 	}
-	if got := prependPathDir("", bin, ";"); got != bin {
+	if got := appendPathDir("", bin, ";"); got != bin {
 		t.Fatalf("empty PATH: %q", got)
 	}
 }

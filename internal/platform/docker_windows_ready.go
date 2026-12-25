@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ const (
 	defaultDockerReadyTimeout = 5 * time.Minute
 	dockerReadyPollInterval   = 3 * time.Second
 	dockerReadyProbeTimeout   = 20 * time.Second
+	maxDockerReadyTimeout     = 24 * time.Hour
 )
 
 // errDockerWrongBackend marks a running engine that is not serving Linux
@@ -44,16 +46,16 @@ func resolveDockerReadyTimeout(raw string) time.Duration {
 		return defaultDockerReadyTimeout
 	}
 	n, err := strconv.Atoi(raw)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > int(maxDockerReadyTimeout/time.Second) {
 		return defaultDockerReadyTimeout
 	}
 	return time.Duration(n) * time.Second
 }
 
 // windowsDockerInstallDirs lists candidate Docker Desktop install roots in
-// preference order: the machine-wide install under Program Files and the
-// per-user install under the user's local application data. getenv is
-// injected so tests never read the real environment.
+// preference order: machine-wide installs under Program Files only. Elevated
+// provisioning must not execute candidates from user-writable directories.
+// getenv is injected so tests never read the real environment.
 func windowsDockerInstallDirs(getenv func(string) string) []string {
 	var dirs []string
 	seen := map[string]bool{}
@@ -61,6 +63,7 @@ func windowsDockerInstallDirs(getenv func(string) string) []string {
 		if strings.TrimSpace(base) == "" {
 			return
 		}
+		base = strings.TrimRight(base, `\/`)
 		d := strings.Join(append([]string{base}, parts...), `\`)
 		key := strings.ToLower(d)
 		if seen[key] {
@@ -71,15 +74,13 @@ func windowsDockerInstallDirs(getenv func(string) string) []string {
 	}
 	add(getenv("ProgramFiles"), "Docker", "Docker")
 	add(getenv("ProgramW6432"), "Docker", "Docker")
-	add(getenv("LOCALAPPDATA"), "Programs", "DockerDesktop")
-	add(getenv("LOCALAPPDATA"), "Programs", "Docker", "Docker")
 	add(`C:\Program Files`, "Docker", "Docker")
 	return dirs
 }
 
-// prependPathDir returns pathList with dir placed first, unless dir is
+// appendPathDir returns pathList with dir placed last, unless dir is
 // already present (compared case-insensitively, as Windows does).
-func prependPathDir(pathList, dir, sep string) string {
+func appendPathDir(pathList, dir, sep string) string {
 	if dir == "" {
 		return pathList
 	}
@@ -91,7 +92,7 @@ func prependPathDir(pathList, dir, sep string) string {
 	if pathList == "" {
 		return dir
 	}
-	return dir + sep + pathList
+	return pathList + sep + dir
 }
 
 // findWindowsDockerCLIDir returns the first candidate install's CLI
@@ -134,7 +135,7 @@ func ensureWindowsDockerOnPath() bool {
 	if dir == "" {
 		return false
 	}
-	_ = os.Setenv("PATH", prependPathDir(os.Getenv("PATH"), dir, string(filepath.ListSeparator)))
+	_ = os.Setenv("PATH", appendPathDir(os.Getenv("PATH"), dir, string(filepath.ListSeparator)))
 	_, err := exec.LookPath("docker")
 	return err == nil
 }
@@ -160,8 +161,14 @@ func classifyDockerInfo(output string, runErr error) error {
 func probeDockerLinuxEngine(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, dockerReadyProbeTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.OSType}}").CombinedOutput()
-	return classifyDockerInfo(string(out), err)
+	cmd := exec.CommandContext(ctx, "docker", "info", "--format", "{{.OSType}}")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return classifyDockerInfo(stderr.String(), err)
+	}
+	return classifyDockerInfo(string(out), nil)
 }
 
 // waitForDockerReady polls probe until it succeeds, returns a wrong-backend
