@@ -1001,6 +1001,17 @@ which excludes a run from `resolved` but not from the record. Tests: `score_*_te
 Go toolchain on synthetic repos, a stand-in `uv` for Python) and `adapter_test.go` (parsers
 pinned to captured output). See `docs/lane-score.md`.
 
+`localmodels.Host` (`internal/localmodels/host.go`, #2153) owns one local model's life for the current OS user, and
+`Host.ServeHTTP` owns admission to its loopback listener: browser headers, then Host, then a key on every route. It
+deliberately does not reuse the gateway's `v1AuthMiddleware`, which admits any loopback caller. The API key is shared
+with agent apps, so `Host.serveControl` needs the separate per-start control token. `localmodels.FindHost` trusts the
+state file only while the PID in it holds the host lock, so a key never goes to a process that took over a dead host's
+port. `cmd.readyModelHost` finds it again before every message, so an open chat never reuses a dead host's address. The host is found only through `cmd.findModelHost`; do not add it to `status.DiscoverLocalEngines`, which feeds
+the mesh gateway, GPU queues and heartbeat: running a model locally must not serve it. `cmd.keepModel` and
+`cmd.startKeptModelHost` own the opt-in return at sign-in, through the worker's one Run entry; `citadel worker stop`
+also stops the host because the Windows installer relies on it to free the binary. Tests: `internal/localmodels` and
+`TestLocalModelsHost*` in `cmd`, which run a real second process over a fake engine (also on windows-latest).
+
 `localaudit.Log` owns the local co-browse audit chain under
 `<local state dir>/cobrowse-audit`, an owner-only dir with one JSONL file per UTC
 month. `cmd.localStateDir` owns where local mode keeps its owner lock, audit
