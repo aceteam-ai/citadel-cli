@@ -19,6 +19,9 @@ type TargetProbe struct {
 	Kind     string
 	Selector string
 	X, Y     *float64
+	// Frame names the iframe the target is in, as the actions do; empty is the
+	// top document. It cannot be combined with a point.
+	Frame string `json:"-"`
 }
 
 // TargetRect is the target's box in CSS pixels, with the viewport size.
@@ -51,9 +54,12 @@ type TargetInfo struct {
 	// Resolved is false when the target could not be identified (nothing at
 	// the point, a canvas, a nested frame). Callers must treat that as a
 	// commit: an unknown target is never assumed harmless.
-	Resolved  bool   `json:"resolved"`
-	Reason    string `json:"reason,omitempty"`
-	PageURL   string `json:"page_url,omitempty"`
+	Resolved bool   `json:"resolved"`
+	Reason   string `json:"reason,omitempty"`
+	PageURL  string `json:"page_url,omitempty"`
+	// TopURL is set for a target in an iframe: PageURL is then the frame's own
+	// document and TopURL the page that embeds it.
+	TopURL    string `json:"top_url,omitempty"`
 	Tag       string `json:"tag,omitempty"`
 	Role      string `json:"role,omitempty"`
 	InputType string `json:"input_type,omitempty"`
@@ -64,12 +70,21 @@ type TargetInfo struct {
 	Href        string `json:"href,omitempty"`
 	Actionable  bool   `json:"actionable,omitempty"`
 	Entry       bool   `json:"entry,omitempty"`
-	Composer    bool   `json:"composer,omitempty"`
-	Search      bool   `json:"search,omitempty"`
-	AutoSubmit  bool   `json:"auto_submit,omitempty"`
-	InForm      bool   `json:"in_form,omitempty"`
-	FormMethod  string `json:"form_method,omitempty"`
-	FormAction  string `json:"form_action,omitempty"`
+	// Editable is set for a type target: the element is an input, textarea or
+	// contenteditable host the edit contract would accept.
+	Editable bool `json:"editable,omitempty"`
+	// Hidden is set for a type selector whose target cannot be seen: an empty
+	// box, wholly outside the viewport, visibility hidden, or opacity below 0.1.
+	Hidden bool `json:"hidden,omitempty"`
+	// Sensitive is set for a password or one-time-code field reached through a
+	// type selector, which local mode never types into.
+	Sensitive  bool   `json:"sensitive,omitempty"`
+	Composer   bool   `json:"composer,omitempty"`
+	Search     bool   `json:"search,omitempty"`
+	AutoSubmit bool   `json:"auto_submit,omitempty"`
+	InForm     bool   `json:"in_form,omitempty"`
+	FormMethod string `json:"form_method,omitempty"`
+	FormAction string `json:"form_action,omitempty"`
 	// FormEnctype and FormTarget are the effective submission encoding and
 	// target, after any submitter override (formenctype, formtarget).
 	FormEnctype string `json:"form_enctype,omitempty"`
@@ -404,6 +419,34 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 		return e.tagName === "TEXTAREA" || !!e.isContentEditable || role === "textbox" || role === "searchbox" || role === "combobox" ||
 			(e.tagName === "INPUT" && !/^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/.test(t));
 	}
+	// editField mirrors platform editTarget for a type selector: a field that
+	// accepts text, is enabled, and is its own contenteditable host.
+	function editField(e){
+		if (!e || e.nodeType !== 1) return false;
+		if (e.tagName === "TEXTAREA") return !(e.disabled || e.readOnly);
+		if (e.tagName === "INPUT") {
+			var ty = String(e.type || "text").toLowerCase();
+			return ["text","search","url","tel","email","password","number"].indexOf(ty) >= 0 && !(e.disabled || e.readOnly);
+		}
+		if (e.isContentEditable) {
+			if (document.designMode === "on") return false;
+			if (e.parentElement && e.parentElement.isContentEditable) return false;
+			return true;
+		}
+		return false;
+	}
+	// hiddenTarget is the Q4 visibility check. A page can shadow element
+	// methods, so the box is read through the prototype.
+	function hiddenTarget(e, cs){
+		if (!cs) return true;
+		if (cs.visibility === "hidden" || cs.visibility === "collapse") return true;
+		var op = parseFloat(cs.opacity);
+		if (!isNaN(op) && op < 0.1) return true;
+		var r = Element.prototype.getBoundingClientRect.call(e);
+		if (r.width <= 0 || r.height <= 0) return true;
+		return r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth;
+	}
+	function attrOf(e, n){ try { return Element.prototype.getAttribute.call(e, n); } catch (x) { return ""; } }
 	// A control's label comes from its own attributes. For a text-entry element,
 	// or anything that holds one, the visible text and value are what someone
 	// typed, so they are never used (they would leak into cards and the audit).
@@ -435,7 +478,7 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	}
 	var out = {resolved: false, page_url: location.href};
 	var el = null, clickX = null, clickY = null;
-	if (kind === "key" || kind === "type") {
+	if (kind === "key" || (kind === "type" && !selector)) {
 		el = deepActive();
 		if (!el || el === document.body || el === document.documentElement) {
 			out.resolved = true; out.tag = "body"; out.target_identity = identity(document.body); return out;
@@ -510,7 +553,7 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	// Judge that control, not potentially misleading text on the label. File
 	// labels keep their chooser path; interactive descendants stay themselves.
 	var lab = composedClosest(el, "label"), labelActionName = "";
-	if (lab) {
+	if (lab && kind !== "type") {
 		var control = labelControl(lab);
 		if (control && !fileInput(control) && !nativeInteractiveDescendant(el, lab)) {
 			if (control.tagName.toLowerCase().indexOf("-") > 0) { out.reason = "the label activates a custom control that cannot be classified"; return out; }
@@ -594,6 +637,15 @@ const targetProbeScript = `(function(kind, selector, px, py, hostsID){
 	} else if (tag === "select") { out.auto_submit = t.hasAttribute("onchange"); }
 	var r = t.getBoundingClientRect();
 	out.rect = {x: r.x, y: r.y, w: r.width, h: r.height, vw: window.innerWidth, vh: window.innerHeight};
+	if (kind === "type") {
+		out.editable = editField(el);
+		var ety = attrOf(el, "type"), eac = attrOf(el, "autocomplete");
+		out.sensitive = sensitiveField(ety, eac, attrOf(el, "name"), attrOf(el, "id"));
+		if (selector) {
+			var tcs = null; try { tcs = getComputedStyle(el); } catch (x) {}
+			out.hidden = hiddenTarget(el, tcs);
+		}
+	}
 	if (fi.bad) { out.reason = fi.bad; return out; }
 	if (fi.oversized) { out.oversized = true; } else { out.content_hash = fi.digest; }
 	out.form_files = fi.files;
@@ -701,9 +753,20 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 	if frame == "" {
 		return TargetInfo{}, ErrTargetChanged
 	}
-	ft, _ := tree["frameTree"].(map[string]any)
-	root, _ := ft["frame"].(map[string]any)
-	loader, _ := root["loaderId"].(string)
+	topURL := ""
+	if p.Frame != "" {
+		if p.X != nil || p.Y != nil {
+			return TargetInfo{}, fmt.Errorf("a target in an iframe needs a selector, not a point")
+		}
+		if err := validateActionFrame(p.Frame); err != nil {
+			return TargetInfo{}, err
+		}
+		topURL, _ = frameURLFromTree(tree, frame)
+		if frame, err = resolveExtractFrame(c, tree, p.Frame); err != nil {
+			return TargetInfo{}, err
+		}
+	}
+	loader := extractFrameLoader(tree, frame)
 	key := formWorldKey{target: target, frame: frame, loader: loader}
 	contextID := cache.get(key)
 	if contextID == 0 {
@@ -768,6 +831,7 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 	if err := json.Unmarshal(raw, &hosts); err != nil {
 		return TargetInfo{}, err
 	}
+	info.TopURL = topURL
 	if info.Resolved && hosts.N > 0 {
 		closed, err := closedShadowOnPath(c, contextID, hostsID, hosts.N, fence)
 		if err != nil {
@@ -797,7 +861,11 @@ func inspectTargetCachedOn(c cdpCaller, p TargetProbe, fence func() error, cache
 		info.Disclosure, _ = val["disclosure"].(bool)
 		info.NativeEntry, _ = val["native_entry"].(bool)
 		info.NativeToggle, _ = val["native_toggle"].(bool)
-		if p.Kind == "click" {
+		if p.Frame != "" {
+			// The checks below read the top document, so a target in a frame
+			// never qualifies as a safe link.
+			info.LinkScript, info.ShadowUnsafe = true, true
+		} else if p.Kind == "click" {
 			// Page listeners are invisible from the isolated snapshot world. A
 			// failed or incomplete CDP inspection never licenses a safe click.
 			info.LinkScript = !pageListenersAllowed(c)

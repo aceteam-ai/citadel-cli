@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/aceteam-ai/citadel-cli/internal/redact"
 )
 
 // Approval is the viewer-only presentation of one held request (D6): the
@@ -79,7 +81,7 @@ func BuildApproval(f RequestFacts, body []byte) Approval {
 	s := Summarize(f)
 	a := Approval{Method: s.Method, Origin: s.Origin, ResourceType: s.ResourceType, TopLevel: f.TopLevel && f.TopLevelKnown, BodyFormat: BodyNone, BodyBytes: len(body)}
 	if u, err := url.Parse(f.URL); err == nil && s.Origin != "" {
-		a.Path, a.PathTruncated = clip(u.EscapedPath(), MaxApprovalPathBytes)
+		a.Path, a.PathTruncated = clip(maskPath(u.EscapedPath()), MaxApprovalPathBytes)
 		if a.Path == "" {
 			a.Path = "/"
 		}
@@ -135,18 +137,33 @@ func pairFields(raw string, limit int) ([]ApprovalField, bool) {
 		if len(out) == limit {
 			return out, true
 		}
-		name, value, _ := strings.Cut(pair, "=")
-		name = unescapeForm(name)
-		out = append(out, field(name, unescapeForm(value)))
+		name, value, named := strings.Cut(pair, "=")
+		n, nerr := url.QueryUnescape(name)
+		v, verr := url.QueryUnescape(value)
+		switch {
+		case !named || nerr != nil:
+			// Nothing names this value, so it is hidden whole.
+			out = append(out, ApprovalField{Masked: true})
+		case verr != nil:
+			f := field(n, "")
+			out = append(out, ApprovalField{Name: f.Name, Masked: true})
+		default:
+			out = append(out, field(n, v))
+		}
 	}
 	return out, false
 }
 
-func unescapeForm(s string) string {
-	if v, err := url.QueryUnescape(s); err == nil {
-		return v
+// maskPath hides each path segment that carries a credential shape or a
+// credential-named path parameter.
+func maskPath(p string) string {
+	segments := strings.Split(p, "/")
+	for i, seg := range segments {
+		if credentialValue(seg) {
+			segments[i] = "[masked]"
+		}
 	}
-	return s
+	return strings.Join(segments, "/")
 }
 
 func jsonFields(body []byte) ([]ApprovalField, bool, bool) {
@@ -274,12 +291,11 @@ func multipartFields(boundary string, body []byte) ([]ApprovalField, bool, bool)
 		}
 		name := part.FormName()
 		if part.FileName() != "" {
-			n, _ := clip(cleanText(name), MaxApprovalNameBytes)
-			out = append(out, ApprovalField{Name: n, File: true})
+			out = append(out, ApprovalField{Name: field(name, "").Name, File: true})
 			_ = part.Close()
 			continue
 		}
-		value, err := io.ReadAll(io.LimitReader(part, MaxApprovalValueBytes+1))
+		value, err := io.ReadAll(part) // whole, so masking sees all of it; the body is bounded
 		_ = part.Close()
 		if err != nil {
 			return nil, false, false
@@ -290,7 +306,11 @@ func multipartFields(boundary string, body []byte) ([]ApprovalField, bool, bool)
 
 // field bounds one name and value and masks the value of a credential.
 func field(name, value string) ApprovalField {
-	n, _ := clip(cleanText(name), MaxApprovalNameBytes)
+	name = cleanText(name) // before judging it: hidden characters must not split a word
+	if credentialValue(name) {
+		return ApprovalField{Masked: true}
+	}
+	n, _ := clip(name, MaxApprovalNameBytes)
 	if credentialName(name) || credentialValue(value) {
 		return ApprovalField{Name: n, Masked: true}
 	}
@@ -311,16 +331,18 @@ var credentialWords = map[string]struct{}{
 
 // credentialFragments mask a name that contains them anywhere, which covers
 // names written without separators ("accesstoken", "userpassword").
-var credentialFragments = []string{"password", "passwd", "passcode", "secret", "token", "apikey", "csrf", "xsrf", "credential", "cardnumber", "sessionid"}
+var credentialFragments = []string{"password", "passwd", "passcode", "secret", "token", "apikey", "csrf", "xsrf", "credential", "cardnumber", "ccnumber", "creditcard", "securitycode", "passphrase", "sessionid", "jwt", "saml", "oauth"}
 
 func credentialName(name string) bool {
-	lower := strings.ToLower(name)
+	name = cleanText(name)
+	words := nameWords(name)
+	lower := strings.Join(words, "")
 	for _, frag := range credentialFragments {
 		if strings.Contains(lower, frag) {
 			return true
 		}
 	}
-	for _, w := range nameWords(name) {
+	for _, w := range words {
 		if _, ok := credentialWords[w]; ok {
 			return true
 		}
@@ -329,7 +351,8 @@ func credentialName(name string) bool {
 }
 
 // nameWords splits a field name on punctuation and lower-to-upper case
-// changes ("cardNumber" is "card" and "number").
+// changes ("cardNumber" is "card" and "number"). Digits separate words, so
+// "otp1" and "cvv2" are still "otp" and "cvv".
 func nameWords(name string) []string {
 	var words []string
 	var cur []rune
@@ -342,7 +365,7 @@ func nameWords(name string) []string {
 	}
 	for _, r := range name {
 		switch {
-		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
+		case !unicode.IsLetter(r):
 			flush()
 		case unicode.IsUpper(r) && unicode.IsLower(prev):
 			flush()
@@ -358,12 +381,32 @@ func nameWords(name string) []string {
 
 var jwtValue = regexp.MustCompile(`^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$`)
 
-// credentialValue masks values that carry their own credential shape,
-// whatever the field is called.
+// namedPart finds the names inside a value that itself holds name=value or
+// name: value pairs (a nested URL, form or JSON text).
+var namedPart = regexp.MustCompile(`([\pL\pN_.\[\]-]+)["'\\]*\s*[=:]`)
+
+// credentialValue masks values that carry their own credential shape, or that
+// hold a credential-named pair, whatever the field is called. A value still
+// encoded after several passes is hidden.
 func credentialValue(v string) bool {
-	v = strings.TrimSpace(v)
-	lower := strings.ToLower(v)
-	return jwtValue.MatchString(v) || strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "basic ")
+	for i := 0; i < 4; i++ {
+		v = strings.TrimSpace(cleanText(v))
+		lower := strings.ToLower(v)
+		if jwtValue.MatchString(v) || strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "basic ") || redact.Text(v) != v {
+			return true
+		}
+		for _, m := range namedPart.FindAllStringSubmatch(v, -1) {
+			if credentialName(m[1]) {
+				return true
+			}
+		}
+		next, err := url.PathUnescape(v)
+		if err != nil || next == v {
+			return false
+		}
+		v = next
+	}
+	return true
 }
 
 // cleanText drops invalid UTF-8 and control and format characters, so page

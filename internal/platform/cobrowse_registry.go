@@ -101,8 +101,10 @@ type sessionRecord struct {
 	Persistent   bool   `json:"persistent,omitempty"`
 	DownloadDeny bool   `json:"download_deny,omitempty"`
 	Browser      string `json:"browser,omitempty"`
-	Display      string `json:"display,omitempty"`
-	DebugPort    int    `json:"debug_port"`
+	// BrowserVersion is the launched browser's product string (cleanBrowserVersion).
+	BrowserVersion string `json:"browser_version,omitempty"`
+	Display        string `json:"display,omitempty"`
+	DebugPort      int    `json:"debug_port"`
 	// BrowserID is the per-launch random id in the browser's CDP websocket URL
 	// (/devtools/browser/<id>). Adoption requires the recorded port to report it.
 	BrowserID    string `json:"browser_id,omitempty"`
@@ -133,6 +135,7 @@ type sessionRecord struct {
 	ViewportConfigured bool   `json:"viewport_configured,omitempty"`
 	ViewportWidth      int    `json:"viewport_width,omitempty"`
 	ViewportHeight     int    `json:"viewport_height,omitempty"`
+	Device             string `json:"device,omitempty"`
 	// Egress records a proxied session. Its guard lives in the launching
 	// process, so such a record is never adopted.
 	Egress string `json:"egress,omitempty"`
@@ -387,6 +390,7 @@ func (s *cobrowseSession) persistRecord() {
 		Persistent:         s.persistent,
 		DownloadDeny:       s.downloadDeny,
 		Browser:            proc.browser,
+		BrowserVersion:     proc.browserVersion,
 		Display:            proc.display,
 		DebugPort:          proc.debugPort,
 		BrowserPID:         proc.browserPID,
@@ -397,9 +401,10 @@ func (s *cobrowseSession) persistRecord() {
 		ScopeUser:          proc.scopeUser,
 		Handoff:            s.explicitHandoff,
 		Tracking:           s.tracking,
-		ViewportConfigured: s.viewportConfigured,
-		ViewportWidth:      s.viewportWidth,
-		ViewportHeight:     s.viewportHeight,
+		ViewportConfigured: s.emulation != (emulation{}),
+		ViewportWidth:      s.emulation.width,
+		ViewportHeight:     s.emulation.height,
+		Device:             s.emulation.device,
 		Egress:             s.egress,
 		State:              RecordLive,
 		Generation:         s.generation,
@@ -581,13 +586,15 @@ func adoptedProcWithObservations(rec sessionRecord, observations <-chan time.Tim
 		}
 	}()
 	return &cobrowseProc{
-		debugPort:  rec.DebugPort,
-		browserID:  rec.BrowserID,
-		display:    rec.Display,
-		browser:    rec.Browser,
-		browserPID: rec.BrowserPID,
-		xvfbPID:    rec.XvfbPID,
-		exited:     exited,
+		debugPort: rec.DebugPort,
+		browserID: rec.BrowserID,
+		display:   rec.Display,
+		browser:   rec.Browser,
+		// Re-checked: the record file is local state, not proof of a clean value.
+		browserVersion: cleanBrowserVersion(rec.BrowserVersion),
+		browserPID:     rec.BrowserPID,
+		xvfbPID:        rec.XvfbPID,
+		exited:         exited,
 
 		browserScope: rec.BrowserScope,
 		xvfbScope:    rec.XvfbScope,
@@ -738,7 +745,7 @@ func (m *CobrowseSessionManager) recoverSessions() {
 		}
 		sweepProtected.Store(dir, struct{}{})
 		if rec.ViewportConfigured {
-			if err := s.restoreViewport(rec.ViewportWidth, rec.ViewportHeight); err != nil {
+			if err := s.restoreEmulation(emulation{width: rec.ViewportWidth, height: rec.ViewportHeight, device: rec.Device}); err != nil {
 				log.Printf("[cobrowse] could not restore viewport for session %s: %v", rec.ID, err)
 			}
 		}

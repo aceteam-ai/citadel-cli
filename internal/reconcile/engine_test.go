@@ -61,6 +61,12 @@ func TestReconcileDiff(t *testing.T) {
 			want:    []string{},
 		},
 		{
+			name:    "module in error is stopped when desired stopped",
+			desired: ds(ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusStopped}),
+			actual:  []InstalledModule{{Name: "foo", Source: "owner/foo@v1", Health: HealthError, ManagedBy: ManagedByDesiredState}},
+			want:    []string{"stop:foo"},
+		},
+		{
 			name:    "nameless tombstone matches a custom service name by source",
 			desired: ds(ModuleAssignment{Source: "owner/foo@v1", DesiredStatus: StatusAbsent}),
 			actual:  []InstalledModule{{Name: "custom-service", Source: "owner/foo@v1", Health: HealthRunning, ManagedBy: ManagedByDesiredState}},

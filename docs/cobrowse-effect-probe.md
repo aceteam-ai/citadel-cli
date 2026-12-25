@@ -14,24 +14,36 @@ without a body pass whatever their site, so data placed in a subresource URL
 not a same-site rule. Status reports an opaque effect id, method, resource
 type and origin, without a URL path, headers or body.
 
-Only the attached viewer releases a held request: an `effect_decision` input
-on the viewer stream (`HumanDecideEffect`, reached only from the stream
-adapter). It needs an attached viewer, not control, and refuses with
-`no_viewer` otherwise. No job type, MCP tool or session action can decide an
-effect, so knowing an effect id grants nothing. Denial, expiry, handoff and
-session stop fail the request.
+A held request is released in one of two ways. The attached viewer sends an
+`effect_decision` input on the viewer stream (`HumanDecideEffect`, reached only
+from the stream adapter); it needs an attached viewer, not control, and refuses
+with `no_viewer` otherwise. The server sends an `effect_decision` session
+action (`ServerDecideEffect`), accepted only from the bound node stream, and
+success means Chrome acknowledged the decision. The node checks the stream but
+cannot check that a person approved, so the server must authenticate the
+approval and keep `effect_decision` and `arm_effect_guard` away from agent
+tools. The same action from any other source is refused, so knowing an effect id
+grants nothing. Denial, expiry, handoff and session stop fail the request.
+
+The attached viewer's `held_effect` frame includes the site, method and up to
+16 bounded form field names when a small URL-encoded or multipart body can be
+parsed. It carries no path, query, field values, filename or raw body. Unknown
+or oversized bodies show no names. Status and audit retain the origin-only
+summary; names disappear when the held request is decided or removed.
 
 The attached viewer, and only it, also receives a `held_effects` text frame
 that shows what each held request would send, so the human approves the
 request itself (D6). `effectguard.BuildApproval` owns that presentation:
 origin, the path and its query parameters, and the body fields of a form,
 JSON or multipart body, with credential values masked (by field name, and by
-value shape for bearer and JWT-like tokens), file parts named without their
+value shape, including tokens in a path segment and credential-named pairs
+nested inside a value; a value with no name is hidden), file parts named without their
 file name or contents, and every part bounded. Other or malformed bodies, and
 bodies over 64 KiB, show only their size. The presentation lives in the held
 table entry and is dropped when the request is decided, expires or the
-watcher stops. `CobrowseSessionManager.HeldEffectApprovals` answers only while
-a viewer is attached, its only reader is the stream adapter
+watcher stops. `withViewerHeldTable` is the one gate for this frame and
+`held_effect`: an attached viewer, no handoff, a running browser of the same
+generation, and an armed guard with no gap. Its only reader is the stream adapter
 (`TestOnlyTheViewerStreamReadsEffectApprovals`), and it never reaches status,
 audit lines, logs or job results.
 
@@ -50,6 +62,14 @@ not held, but requests the classifier refuses (ping, reports, non-web
 schemes) stay refused. A timer the agent planted before the handoff can still
 send an ordinary request in that window.
 
+A guarded session also keeps its last finished requests in memory for the
+`network_read` action, and reports `network_capture: network_capture_v1`. The
+log reads the Network events the guard already enables and takes no part in
+its decisions. Unlike held-effect status, an entry has the URL path and the
+query, with credentials replaced on the node before storage; it never has
+headers or bodies. A credential placed in a path segment is not recognized. A
+session without the guard has no such log.
+
 | Browser behavior | Current evidence | Guard eligibility |
 | --- | --- | --- |
 | Existing page target attaches through the browser CDP connection | Linux Chrome real-browser S1 CI passed | S2 real-browser CI pending |
@@ -65,7 +85,7 @@ send an ordinary request in that window.
 | WebSocket and WebTransport | Blocked by URL pattern; creation ends the session | Refused (session ends) |
 | WebRTC relayed through TURN over TLS on port 443 | Rides a proxy CONNECT tunnel that Fetch never sees | Known gap, documented; not held |
 | Prerender and non-web schemes | Unproven | Ineligible |
-| Watcher detach while a request is paused | Unproven | Ineligible |
+| Watcher detach while a request is paused | The `EffectProbeDetachWhilePaused` real-browser probe (Linux and Windows) pauses a click POST, closes only the DevTools connection that paused it, and logs one outcome: `released` (the server got it once), `failed` (the page saw a network error, nothing sent) or `stuck`. It fails on a duplicate delivery or on a page result that contradicts the server. No outcome has been recorded here yet | Ineligible; the guard keeps closing the proxy before it detaches |
 | First iframe and popup document pause to fixture arrival | The opted-in Linux and Windows probe logs each interval; this is a local fixture timing, not a production latency distribution | No eligibility claim from timing alone |
 | Per-request pause latency on ordinary pages | A representative ordinary-form fixture reports 3 scripted inputs and 1 held effect; a per-action model would require 3 decisions. The live platform baseline, production latency and prompt-rate distribution remain unmeasured | Ineligible pending broader measurements |
 

@@ -29,6 +29,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsemask"
 	"net/http"
 	"os"
@@ -41,7 +42,6 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cdpdiscovery"
-	"github.com/gorilla/websocket"
 )
 
 // DefaultCobrowseDebugPort is the CDP remote-debugging port the managed
@@ -90,7 +90,9 @@ const defaultXvfbResolution = "1440x900x24"
 // CloakBrowser launcher swaps in by constructing different options or by calling
 // a different builder, without any plugin abstraction to maintain here.
 type cobrowseLaunchOptions struct {
-	debugPort  int
+	debugPort int
+	// pipe drives the browser over descriptors 3 and 4 instead of debugPort.
+	pipe       bool
 	profileDir string
 	startURL   string
 	// stealth enables the anti-bot-detection launch flags (see buildChromeArgs).
@@ -205,14 +207,20 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 	args := []string{
 		fmt.Sprintf("--remote-debugging-port=%d", opts.debugPort),
 		"--remote-debugging-address=127.0.0.1",
-		"--user-data-dir=" + opts.profileDir,
+	}
+	if opts.pipe {
+		// Never both: with a port flag as well, the browser would listen too.
+		args = []string{"--remote-debugging-pipe"}
+	}
+	args = append(args,
+		"--user-data-dir="+opts.profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
 		// Session-local: browser identity is never the site's SSO identity.
 		// Chromium's command-line refusal overrides restored sign-in prefs.
 		"--allow-browser-signin=false",
 		"--disable-sync",
-	}
+	)
 	if opts.headless {
 		args = append(args, "--headless=new")
 	} else {
@@ -257,7 +265,11 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 			// QUIC is UDP and never goes through an HTTP proxy. Chrome does
 			// not use it for proxied requests, and this keeps any QUIC-based
 			// API (HTTP/3, WebTransport) from opening its own UDP path.
-			"--disable-quic")
+			"--disable-quic",
+			// Nothing the browser resolves itself (DNS prefetch, a preconnect,
+			// any path that skips the proxy) gets an answer: the guard resolves
+			// every proxied name, and the proxy address is a loopback literal.
+			"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
 	}
 	if opts.quiet {
 		args = append(args, "--disable-background-networking", "--disable-component-update")
@@ -406,14 +418,18 @@ func refuseHeadedOnThisOS(what string) error {
 // cobrowse_discovery.go, because Chrome and Edge are rarely on PATH there.
 func findChromium() (string, error) { return findChromiumForOS() }
 
-// findChromiumOnPath is the historical PATH-only lookup.
+// findChromiumOnPath is the PATH-only lookup in linuxBrowserNames order
+// (user-installed Chrome stable before Chromium). It ignores
+// EnvCobrowseBrowser, so the meeting bot and render builtins are unaffected by
+// a co-browse override; the co-browse runner calls findXvfbCobrowseBrowser.
 func findChromiumOnPath() (string, error) {
-	for _, name := range []string{"google-chrome", "chromium", "chromium-browser", "chrome"} {
-		if isCommandAvailable(name) {
-			return name, nil
-		}
+	p := systemLinuxBrowserProbe()
+	p.getenv = nil
+	info, err := discoverLinuxBrowser(p)
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("no Chromium/Chrome binary found (install google-chrome or chromium)")
+	return info.Path, nil
 }
 
 // FindChromium returns the first available Chromium/Chrome binary. Offline
@@ -876,7 +892,7 @@ type cdpTarget = cdpdiscovery.Target
 
 // cdpHTTPClient bounds the CDP HTTP probe so a hung DevTools endpoint cannot
 // block the manager mutex (and thus every subsequent co-browse job) forever.
-var cdpHTTPClient = &http.Client{Timeout: 5 * time.Second}
+var cdpHTTPClient = &http.Client{Timeout: 5 * time.Second, Transport: cdppipe.Transport()}
 
 // pickTarget returns the first "page" target's WebSocket URL from /json.
 func pickTarget(debugPort int) (cdpTarget, error) {
@@ -914,7 +930,7 @@ func cdpDialAndSend(wsURL, method string, params map[string]any) (map[string]any
 func cdpDialAndSendContext(parent context.Context, wsURL, method string, params map[string]any) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	conn, _, err := cdppipe.Dialer().DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CDP dial: %w", err)
 	}

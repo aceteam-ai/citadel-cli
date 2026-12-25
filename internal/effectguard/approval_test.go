@@ -177,7 +177,10 @@ func TestHeldTableApprovalsAreViewerOnlyAndDropped(t *testing.T) {
 	if strings.Contains(string(pub), "apply") || strings.Contains(string(pub), "Ada") || strings.Contains(string(pub), "ref") {
 		t.Fatalf("status rendering carries approval details: %s", pub)
 	}
-	approvals := table.Approvals(now)
+	if got := table.Approvals(now, 2); len(got) != 0 {
+		t.Fatalf("another browser generation read the approval: %+v", got)
+	}
+	approvals := table.Approvals(now, 1)
 	if len(approvals) != 1 || approvals[0].EffectID != h.EffectID || approvals[0].Path != "/apply" || !approvals[0].ExpiresAt.Equal(h.ExpiresAt) {
 		t.Fatalf("approvals = %+v", approvals)
 	}
@@ -187,13 +190,13 @@ func TestHeldTableApprovalsAreViewerOnlyAndDropped(t *testing.T) {
 	if _, err := table.Decide(h.EffectID, 1, now); err != nil {
 		t.Fatal(err)
 	}
-	if got := table.Approvals(now); len(got) != 0 {
+	if got := table.Approvals(now, 1); len(got) != 0 {
 		t.Fatalf("decided approval kept: %+v", got)
 	}
 	if _, err := table.Hold(PausedRequest{SessionID: "s", RequestID: "r2"}, facts, nil, 1, now, false); err != nil {
 		t.Fatal(err)
 	}
-	if got := table.Approvals(now.Add(31 * time.Second)); len(got) != 0 {
+	if got := table.Approvals(now.Add(31*time.Second), 1); len(got) != 0 {
 		t.Fatalf("expired approval shown: %+v", got)
 	}
 	table.Expire(now.Add(31 * time.Second))
@@ -201,7 +204,41 @@ func TestHeldTableApprovalsAreViewerOnlyAndDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	table.Drain()
-	if got := table.Approvals(now); len(got) != 0 {
+	if got := table.Approvals(now, 1); len(got) != 0 {
 		t.Fatalf("drained approval kept: %+v", got)
+	}
+}
+
+// Credentials hidden behind another name, a nested encoding, a numbered field,
+// an invisible character or the path are masked too.
+func TestApprovalMasksDisguisedCredentials(t *testing.T) {
+	jwt := "eyJhbGciOiJIUzI1NiJ9." + strings.Repeat("QUJD", 60) + ".c2lnbmF0dXJl"
+	for _, body := range []string{
+		"otp1=" + sentinel, "cvv2=" + sentinel, "cc-number=" + sentinel, "creditcard=" + sentinel,
+		"pass%E2%80%8Bword=" + sentinel, sentinel, "a=1&" + sentinel, "note=%zz" + sentinel,
+		"next=https%3A%2F%2Fexample.com%2F%3Ftoken%3D" + sentinel,
+		"next=https%253A%252F%252Fexample.com%252F%253Ftoken%253D" + sentinel,
+		"variables=%7B%22password%22%3A%22" + sentinel + "%22%7D", "a=1;password=" + sentinel,
+	} {
+		a := BuildApproval(postFacts("https://example.com/x?"+body, "application/x-www-form-urlencoded"), []byte(body))
+		if b, _ := json.Marshal(a); strings.Contains(string(b), sentinel) || len(a.Fields) == 0 {
+			t.Errorf("%q: %s", body, b)
+		}
+	}
+	a := BuildApproval(postFacts("https://example.com/reset/"+jwt+"/a;jsessionid="+sentinel, "application/json"), []byte(`{"`+jwt+`":1}`))
+	if b, _ := json.Marshal(a); a.Path != "/reset/[masked]/[masked]" || strings.Contains(string(b), "QUJD") {
+		t.Errorf("path or name: %s", b)
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("blob", jwt)
+	_ = mw.Close()
+	a = BuildApproval(postFacts("https://example.com/x", mw.FormDataContentType()), buf.Bytes())
+	if len(a.Fields) != 1 || !a.Fields[0].Masked {
+		t.Errorf("long multipart token shown: %+v", a.Fields)
+	}
+	plain := field("comment", "meet at 10:30, 50% off")
+	if plain.Masked || plain.Value != "meet at 10:30, 50% off" {
+		t.Errorf("ordinary text masked: %+v", plain)
 	}
 }

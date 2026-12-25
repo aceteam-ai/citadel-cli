@@ -104,6 +104,13 @@ type EffectApprovalSession interface {
 	HeldEffectApprovals(id string) ([]effectguard.Approval, bool)
 }
 
+// HeldEffectSession reports the live, redacted browser holds to an attached
+// viewer. A missing or inactive guard returns an empty offer.
+type HeldEffectSession interface {
+	Session
+	HeldEffects(id string) HeldEffectMessage
+}
+
 // TargetSnapshot is the pages of a session at one moment.
 type TargetSnapshot struct {
 	Active string
@@ -186,8 +193,7 @@ func (c *Config) applyDefaults() {
 // input back, over a binary+text WebSocket. It mirrors the deskstream server's
 // mesh exposure: it listens on localhost and on any tsnet VPN listeners attached
 // via AddListener, with no application-layer auth (the tsnet mesh is the trust
-// boundary). Exactly ONE viewer may stream a given session at a time, so input is
-// never ambiguous between two viewers.
+// boundary). The newest viewer owns the stream and input for a session.
 type Server struct {
 	cfg     Config
 	session Session
@@ -200,8 +206,8 @@ type Server struct {
 	httpServer     *http.Server
 	boundAddr      string
 	extraListeners []net.Listener
-	// active maps a session id to the live viewer's claim so a second viewer of
-	// the same session is refused, and so Stop can proactively drop live viewers.
+	// active maps a session id to the newest viewer's claim. Stop can proactively
+	// drop live viewers, and old viewers cannot apply input after a takeover.
 	active           map[string]*viewerClaim
 	stageSlots       chan struct{}
 	stageReadTimeout time.Duration
@@ -380,27 +386,70 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // viewerClaim is the identity token for one live viewer of a session, held in
 // the active map so release can drop only its OWN claim.
-type viewerClaim struct{ cancel context.CancelFunc }
-
-// claim registers a viewer for a session id, refusing a second viewer of the
-// same session. Returns nil, false if the session is already being streamed.
-func (s *Server) claim(id string, cancel context.CancelFunc) (*viewerClaim, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.active[id]; exists {
-		return nil, false
-	}
-	vc := &viewerClaim{cancel: cancel}
-	s.active[id] = vc
-	return vc, true
+type viewerClaim struct {
+	cancel     context.CancelFunc
+	superseded atomic.Bool // a newer viewer took the stream
+	ended      atomic.Bool // the connection is tearing down
+	// gate is read-held while an action of this viewer runs and write-locked to
+	// drain them. It is per viewer, so a slow action never blocks another
+	// session, and the viewer's own reader can still answer "busy".
+	gate sync.RWMutex
 }
 
-// release drops a session's claim, but only if it still points at THIS viewer's
-// claim -- so a viewer tearing down cannot evict a different live claim.
+// drain returns once no action of this viewer is running. The caller has
+// already set superseded or ended, so no new one can start.
+func (vc *viewerClaim) drain() {
+	vc.gate.Lock()
+	defer vc.gate.Unlock()
+}
+
+// claim replaces the prior viewer. The old stream is cancelled, but the session
+// stays attached so explicit driver handoff survives takeover. It returns after
+// the old viewer's running actions finish, so none can land under the new one.
+func (s *Server) claim(id string, cancel context.CancelFunc) *viewerClaim {
+	vc := &viewerClaim{cancel: cancel}
+	// Held until the old viewer drains, so a third viewer taking over meanwhile
+	// waits for the first one too.
+	vc.gate.Lock()
+	defer vc.gate.Unlock()
+	s.mu.Lock()
+	old := s.active[id]
+	if old != nil {
+		old.superseded.Store(true)
+		old.cancel()
+	} else {
+		s.session.MarkAttached(id)
+	}
+	s.active[id] = vc
+	s.mu.Unlock()
+	if old != nil {
+		old.drain()
+	}
+	return vc
+}
+
+// release detaches only the current viewer, after its running actions finish.
+// An older stream's cleanup must not undo the new viewer's attached state.
 func (s *Server) release(id string, vc *viewerClaim) {
+	vc.ended.Store(true)
+	vc.cancel()
+	vc.drain()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.active[id]; ok && cur == vc {
+	if s.active[id] == vc {
 		delete(s.active, id)
+		s.session.MarkDetached(id)
 	}
+}
+
+// withViewer runs one action of this viewer, or returns false once the viewer
+// was replaced or ended. A takeover waits for running actions (viewerClaim.drain).
+func (s *Server) withViewer(vc *viewerClaim, action func()) bool {
+	vc.gate.RLock()
+	defer vc.gate.RUnlock()
+	if vc.superseded.Load() || vc.ended.Load() {
+		return false
+	}
+	action()
+	return true
 }

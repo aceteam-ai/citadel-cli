@@ -89,8 +89,8 @@ fn sibling_cli() -> Result<std::path::PathBuf, String> {
 
 fn webview_unavailable(notify: impl FnOnce(&str)) {
     // Keep this path free of CLI startup. Browser setup has its own visible
-    // lifecycle through the Start menu entry.
-    notify("The Citadel desktop window could not open. The WebView2 runtime is required. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again. You can still open setup in your browser from the Citadel Start menu entry.");
+    // lifecycle through its own Start menu entry.
+    notify("The Citadel desktop window could not open. The WebView2 runtime is required. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again. You can still open setup in your browser from the \"Citadel browser setup\" Start menu entry.");
 }
 
 fn start_after_window(window_opened: bool, start: impl FnOnce(), notify: impl FnOnce(&str),
@@ -147,7 +147,7 @@ fn supervise_setup(app: tauri::AppHandle, allowed: Arc<Mutex<Option<Url>>>,
             if closing.load(Ordering::SeqCst) { break; }
             rapid_exits = if started.elapsed() >= Duration::from_secs(30) { 1 } else { rapid_exits + 1 };
             if rapid_exits >= 3 {
-                native_message("Local setup stopped repeatedly. Open Citadel from the Start menu to use browser setup, then try the desktop app again.");
+                native_message("Local setup stopped repeatedly. Open \"Citadel browser setup\" from the Start menu, then try the desktop app again.");
                 app.exit(1);
                 break;
             }
@@ -156,13 +156,34 @@ fn supervise_setup(app: tauri::AppHandle, allowed: Arc<Mutex<Option<Url>>>,
     });
 }
 
+// The installer runs a second copy with this argument. The single-instance
+// plugin hands it to the running app, which exits and so closes setup's stdin.
+const QUIT_ARG: &str = "--quit";
+const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn quit_requested(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == QUIT_ARG)
+}
+
 pub fn run() {
+    let quitting = quit_requested(&std::env::args().collect::<Vec<_>>());
+    if quitting {
+        // Delivery blocks on the running app. Never let a hung one block setup.
+        std::thread::spawn(|| {
+            std::thread::sleep(QUIT_TIMEOUT);
+            std::process::exit(1);
+        });
+    }
     let stdin = Arc::new(Mutex::new(None));
     let closing = Arc::new(AtomicBool::new(false));
     let stdin_for_exit = stdin.clone();
     let closing_for_exit = closing.clone();
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if quit_requested(&args) {
+                app.exit(0);
+                return;
+            }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -202,13 +223,18 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("Citadel desktop failed to start")
-        .run(move |_app, event| {
-            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
-                closing_for_exit.store(true, Ordering::SeqCst);
-                if let Ok(mut slot) = stdin_for_exit.lock() { slot.take(); }
-            }
-        });
+        .expect("Citadel desktop failed to start");
+    if quitting {
+        // Building the app delivers the request and exits when another copy
+        // runs. Getting here means none does, so open no window.
+        std::process::exit(0);
+    }
+    app.run(move |_app, event| {
+        if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+            closing_for_exit.store(true, Ordering::SeqCst);
+            if let Ok(mut slot) = stdin_for_exit.lock() { slot.take(); }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -245,7 +271,7 @@ mod tests {
         assert_eq!(exits, [1]);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("WebView2 runtime is required"));
-        assert!(messages[0].contains("Citadel Start menu entry"));
+        assert!(messages[0].contains("\"Citadel browser setup\" Start menu entry"));
     }
 
     #[test]
@@ -268,6 +294,16 @@ mod tests {
         let dev = Url::parse("http://127.0.0.1:1420/windows.html").unwrap();
         assert_eq!(navigation(&dev, None, true), Navigation::Allow);
         assert_eq!(navigation(&dev, None, false), Navigation::External);
+    }
+
+    #[test]
+    fn quit_is_an_exact_argument_after_the_program_name() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert!(quit_requested(&args(&["citadel-desktop.exe", "--quit"])));
+        for other in [&["citadel-desktop.exe"][..], &["--quit"], &["citadel-desktop.exe", "--quit-now"],
+            &["citadel-desktop.exe", "citadel://quit"], &[]] {
+            assert!(!quit_requested(&args(other)), "{other:?}");
+        }
     }
 
     #[test]

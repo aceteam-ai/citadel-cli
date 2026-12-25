@@ -1,0 +1,109 @@
+# Install, launch, replace and uninstall the per-user setup that carries the
+# desktop app. Runs on a throwaway windows-latest runner: it writes to the
+# current user's %LOCALAPPDATA%, Start menu and HKCU Run key.
+param(
+  [Parameter(Mandatory = $true)][string]$App,
+  [Parameter(Mandatory = $true)][string]$Cli,
+  [string]$MakeNsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This test changes the current user profile; run it only in CI' }
+
+$dir = Join-Path $env:LOCALAPPDATA 'Citadel'
+$cliPath = Join-Path $dir 'citadel.exe'
+$appPath = Join-Path $dir 'citadel-desktop.exe'
+$webData = Join-Path $env:LOCALAPPDATA 'ai.aceteam.citadel\EBWebView'
+$menu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+$appLink = Join-Path $menu 'Citadel.lnk'
+$browserLink = Join-Path $menu 'Citadel browser setup.lnk'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel'
+$setup = Join-Path $env:RUNNER_TEMP 'citadel-app-setup.exe'
+
+function Assert($condition, $message) { if (!$condition) { throw $message } }
+
+function Invoke-Setup($path) {
+  $process = Start-Process -FilePath $path -ArgumentList '/S' -PassThru
+  Assert ($process.WaitForExit(120000)) "$path did not finish"
+  return $process.ExitCode
+}
+
+function Get-Installed($path) {
+  @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $path })
+}
+
+function Wait-Until($message, [scriptblock]$check) {
+  for ($i = 0; $i -lt 60; $i++) {
+    if (& $check) { return }
+    Start-Sleep -Seconds 1
+  }
+  Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'citadel|webview' } |
+    Format-Table ProcessId, Name, CommandLine -AutoSize | Out-String | Write-Host
+  throw $message
+}
+
+function Start-App {
+  # Hosted jobs run as an administrator; model a per-user install owner.
+  foreach ($file in $cliPath, $appPath) {
+    & icacls.exe $file /setowner (whoami).Trim() | Out-Null
+    Assert ($LASTEXITCODE -eq 0) 'could not set CI installer owner'
+  }
+  $process = Start-Process -FilePath $appPath -PassThru
+  Wait-Until 'the app did not start its setup child' {
+    Assert (!$process.HasExited) "the app exited with $($process.ExitCode)"
+    @(Get-Installed $cliPath | Where-Object {
+      $_.ParentProcessId -eq $process.Id -and $_.CommandLine -match '--app-hosted' }).Count -eq 1
+  }
+  Wait-Until 'the app opened no WebView2 window' { Test-Path $webData }
+  return $process
+}
+
+& $MakeNsis '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$(Resolve-Path $Cli)" "-DDESKTOP_EXE=$(Resolve-Path $App)" '-DVERSION=0.0.0' 'windows/installer.nsi'
+Assert ($LASTEXITCODE -eq 0) 'setup build failed'
+
+# Fresh install.
+Assert ((Invoke-Setup $setup) -eq 0) 'setup install failed'
+Assert ((Get-FileHash $appPath).Hash -eq (Get-FileHash $App).Hash) 'installed app differs from the CI build'
+$shell = New-Object -ComObject WScript.Shell
+$link = $shell.CreateShortcut($appLink)
+Assert ($link.TargetPath -eq $appPath -and $link.Arguments -eq '') 'Start menu entry does not open the app'
+$link = $shell.CreateShortcut($browserLink)
+Assert ($link.TargetPath -eq $cliPath -and $link.Arguments -eq 'local setup') 'browser setup entry mismatch'
+Assert ((Get-Installed $appPath).Count -eq 0) 'a silent install opened the app'
+
+# A quit request with no running app opens nothing and returns.
+$quit = Start-Process -FilePath $appPath -ArgumentList '--quit' -PassThru
+Assert ($quit.WaitForExit(30000) -and $quit.ExitCode -eq 0) 'quit request without a running app failed'
+Assert (!(Test-Path $webData)) 'quit request opened a window'
+
+# Installing over a running app closes it and its setup child.
+$running = Start-App
+Assert ((Invoke-Setup $setup) -eq 0) 'setup over the running app failed'
+Assert ($running.HasExited -and $running.ExitCode -eq 0) 'setup did not close the app cleanly'
+Assert ((Get-Installed $cliPath).Count -eq 0) 'setup left the setup child running'
+
+# Uninstalling with the app running removes it and keeps user data.
+$running = Start-App
+$data = Join-Path $dir 'user-data-marker'
+Set-Content $data 'keep'
+New-ItemProperty $runKey -Name 'CitadelDesktop' -Value "`"$appPath`" --hidden" -PropertyType String -Force | Out-Null
+# The uninstaller runs from a temporary copy, so wait for its last step.
+Invoke-Setup (Join-Path $dir 'Uninstall.exe') | Out-Null
+Wait-Until 'uninstall did not finish' { !(Test-Path $uninstallKey) }
+Assert ($running.HasExited -and $running.ExitCode -eq 0) 'uninstall did not close the app cleanly'
+foreach ($path in $appPath, $cliPath, $appLink, $browserLink, $webData) {
+  Assert (!(Test-Path $path)) "uninstall left $path"
+}
+Assert (!(Get-ItemProperty $runKey 'CitadelDesktop' -ErrorAction SilentlyContinue)) 'uninstall left the app Run value'
+Assert (Test-Path $data) 'uninstall removed user data'
+Remove-Item $data
+
+# A Run value that starts another copy of the app is not ours to remove.
+Assert ((Invoke-Setup $setup) -eq 0) 'second install failed'
+$other = '"C:\OtherCitadel\citadel-desktop.exe" --hidden'
+New-ItemProperty $runKey -Name 'CitadelDesktop' -Value $other -PropertyType String -Force | Out-Null
+Invoke-Setup (Join-Path $dir 'Uninstall.exe') | Out-Null
+Wait-Until 'second uninstall did not finish' { !(Test-Path $uninstallKey) }
+Assert ((Get-ItemPropertyValue $runKey 'CitadelDesktop') -eq $other) 'uninstall removed another app Run value'
+Remove-ItemProperty $runKey 'CitadelDesktop'
+Write-Host 'Desktop app setup: installed, launched, closed on request and removed.'

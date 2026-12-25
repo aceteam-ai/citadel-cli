@@ -2,6 +2,7 @@ package cobrowsestream
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
@@ -79,6 +80,20 @@ func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string
 // wrapper. The manager answers only while a viewer is attached.
 func (s managerSession) HeldEffectApprovals(id string) ([]effectguard.Approval, bool) {
 	return s.m.HeldEffectApprovals(id)
+}
+
+// HeldEffects exposes the attached-viewer projection, never paused request
+// bytes. The manager returns no preview after detachment or guard loss.
+func (s managerSession) HeldEffects(id string) HeldEffectMessage {
+	msg := HeldEffectMessage{Type: HeldEffectType, Effects: []effectguard.ViewerHeldRequest{}}
+	effects, ok := s.m.ViewerHeldEffects(id)
+	if !ok {
+		return msg
+	}
+	msg.Active = true
+	msg.Effects = append(msg.Effects, effects...)
+	sort.Slice(msg.Effects, func(i, j int) bool { return msg.Effects[i].EffectID < msg.Effects[j].EffectID })
+	return msg
 }
 
 func (s managerSession) MarkAttached(id string) bool { return s.m.MarkAttached(id) }
