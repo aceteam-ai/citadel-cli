@@ -273,6 +273,12 @@ retained co-browse-only posture. Damaged/unreadable device configuration fails
 readiness. Apply refuses node-directory overrides and POSIX elevation/foreign
 ownership before creating locks or writing configuration.
 Unknown namespace policy and missing fonts warn, not claim sandbox proof.
+`ffmpegReadiness` (citadel-cli#1813) reports ffmpeg for the host and the pinned
+browser-runtime image and never affects the exit code. `platform.FindFFmpeg` is
+the one lookup shared by doctor and `cobrowsestream.NewSegmentEncoder`; use it
+for new co-browse recording code so doctor's answer stays true. The image is
+judged only by `browserruntime.ImageLabelFFmpeg`, which the Dockerfile build
+proves by requiring the VP9 encoder.
 See `docs/browser-appliance.md`; tests use temporary config and fake probes.
 
 `platform.browserRunner` owns the per-OS half of a co-browse session:
