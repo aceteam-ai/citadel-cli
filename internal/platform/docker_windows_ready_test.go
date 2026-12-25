@@ -47,6 +47,28 @@ func TestWindowsDockerInstallDirsTrustsMachineWideAndDedupes(t *testing.T) {
 	}
 }
 
+func TestWindowsDockerInstallDirsRequiresRootedLocalDrive(t *testing.T) {
+	for _, base := range []string{`\`, `/`, `\\server\share`, `Docker`, `C:relative`, `C:`} {
+		t.Run(base, func(t *testing.T) {
+			dirs := windowsDockerInstallDirs(fakeEnv(map[string]string{
+				"ProgramFiles": base,
+				"ProgramW6432": base,
+			}))
+			want := []string{`C:\Program Files\Docker\Docker`}
+			if strings.Join(dirs, "|") != strings.Join(want, "|") {
+				t.Fatalf("dirs = %q, want %q", dirs, want)
+			}
+		})
+	}
+	dirs := windowsDockerInstallDirs(fakeEnv(map[string]string{
+		"ProgramFiles": "  D:/Apps/  ",
+	}))
+	want := []string{`D:\Apps\Docker\Docker`, `C:\Program Files\Docker\Docker`}
+	if strings.Join(dirs, "|") != strings.Join(want, "|") {
+		t.Fatalf("dirs = %q, want %q", dirs, want)
+	}
+}
+
 func TestFindWindowsDockerCLIDirPrefersFirstExisting(t *testing.T) {
 	env := fakeEnv(map[string]string{
 		"ProgramFiles": `D:\Apps`,
@@ -92,7 +114,7 @@ func TestClassifyDockerInfo(t *testing.T) {
 		t.Fatalf("windows engine: %v", err)
 	}
 	err = classifyDockerInfo("warning\nerror during connect: pipe not found\n", errors.New("exit status 1"))
-	if err == nil || errors.Is(err, errDockerWrongBackend) || !strings.Contains(err.Error(), "pipe not found") {
+	if err == nil || errors.Is(err, errDockerWrongBackend) || !strings.Contains(err.Error(), "pipe not found") || strings.Contains(err.Error(), "warning") {
 		t.Fatalf("not ready: %v", err)
 	}
 }

@@ -60,10 +60,16 @@ func windowsDockerInstallDirs(getenv func(string) string) []string {
 	var dirs []string
 	seen := map[string]bool{}
 	add := func(base string, parts ...string) {
-		if strings.TrimSpace(base) == "" {
+		base = strings.TrimSpace(base)
+		if len(base) < 3 || base[1] != ':' || base[2] != '\\' && base[2] != '/' {
+			return
+		}
+		drive := base[0]
+		if (drive < 'A' || drive > 'Z') && (drive < 'a' || drive > 'z') {
 			return
 		}
 		base = strings.TrimRight(base, `\/`)
+		base = strings.ReplaceAll(base, "/", `\`)
 		d := strings.Join(append([]string{base}, parts...), `\`)
 		key := strings.ToLower(d)
 		if seen[key] {
@@ -149,7 +155,10 @@ func classifyDockerInfo(output string, runErr error) error {
 		if out == "" {
 			return runErr
 		}
-		return fmt.Errorf("%w: %s", runErr, lastLine(out))
+		if i := strings.LastIndexByte(out, '\n'); i >= 0 {
+			out = strings.TrimSpace(out[i+1:])
+		}
+		return fmt.Errorf("%w: %s", runErr, out)
 	}
 	if !strings.EqualFold(out, "linux") {
 		return fmt.Errorf("%w (reported OSType %q); switch Docker Desktop to Linux containers", errDockerWrongBackend, out)
@@ -162,11 +171,16 @@ func probeDockerLinuxEngine(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, dockerReadyProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", "info", "--format", "{{.OSType}}")
+	cmd.WaitDelay = 100 * time.Millisecond
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return classifyDockerInfo(stderr.String(), err)
+		diagnostic := stderr.String()
+		if diagnostic == "" {
+			diagnostic = string(out)
+		}
+		return classifyDockerInfo(diagnostic, err)
 	}
 	return classifyDockerInfo(string(out), nil)
 }
