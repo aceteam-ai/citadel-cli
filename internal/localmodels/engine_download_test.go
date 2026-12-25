@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -50,6 +51,7 @@ func TestReleaseAssetHostRefusesOtherOrigins(t *testing.T) {
 		{address: "https://github.com.evil.test/asset"},
 		{address: "https://github.com:444/asset"},
 		{address: "https://user@github.com/asset"},
+		{address: "https://github.com/asset#fragment"},
 	} {
 		parsed, err := url.Parse(tc.address)
 		if err != nil {
@@ -58,5 +60,21 @@ func TestReleaseAssetHostRefusesOtherOrigins(t *testing.T) {
 		if got := releaseAssetHost(parsed); got != tc.allowed {
 			t.Errorf("releaseAssetHost(%q) = %v, want %v", tc.address, got, tc.allowed)
 		}
+	}
+}
+
+func TestEngineArchiveRejectsForeignRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://example.invalid/archive.zip", http.StatusFound)
+	}))
+	defer server.Close()
+	allowed := func(u *url.URL) bool { return u.Host == server.Listener.Addr().String() }
+	client := pinnedEngineHTTPClient(allowed)
+	var output bytes.Buffer
+	err := downloadEngineArchive(context.Background(), client,
+		EngineAsset{Name: "fixture.zip", Size: 1, SHA256: fmt.Sprintf("%064x", 0)},
+		server.URL, allowed, &output)
+	if err == nil || !strings.Contains(err.Error(), "redirect refused") {
+		t.Fatalf("foreign redirect = %v", err)
 	}
 }
