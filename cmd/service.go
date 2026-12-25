@@ -272,6 +272,11 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
 		}
 	}
+	if manifestSvc.MemoryLimit != "" {
+		if err := requireComposeConsumesMemoryLimit(serviceName, composeFilePath); err != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, err)
+		}
+	}
 	if _, hasStore := storeCfg.Roots[serviceName]; hasStore {
 		if err := requireComposeConsumesModelStore(serviceName, composeFilePath); err != nil {
 			return fmt.Errorf("cannot start %s: %w", serviceName, err)
@@ -439,8 +444,28 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 	if limitsErr != nil {
 		return fmt.Errorf("cannot inspect %s resource limits: %w", serviceName, limitsErr)
 	}
+	// citadel-cli#2171: the template's memory cap only becomes a limit when
+	// the manifest sets memory_limit, so the controller is required only then.
+	if manifestSvc.MemoryLimit != "" {
+		requiredControllers = compose.WithMemoryController(requiredControllers)
+	}
 	if limitsErr := rt.PreflightLimitControllers(requiredControllers...); limitsErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, limitsErr)
+	}
+	if err := rt.PreflightNetworkNone(composeFilePath); err != nil {
+		return fmt.Errorf("cannot start %s: %w", serviceName, err)
+	}
+
+	// A public workspace needs a live node guard and its helper around the
+	// compose up. begin rewrites the installed file, so it runs before any copy.
+	if isWorkspaceName(serviceName) {
+		finishEgress, egressErr := nodeWorkspaceEgress.begin(composeFilePath, rt, func() error {
+			return stopServiceByCompose(composeFilePath, false)
+		})
+		if egressErr != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, egressErr)
+		}
+		defer func() { retErr = finishEgress(retErr) }()
 	}
 
 	// Podman consumes NVIDIA devices through CDI rather than Docker's --gpus /

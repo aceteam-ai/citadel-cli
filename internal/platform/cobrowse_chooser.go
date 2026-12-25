@@ -303,6 +303,8 @@ func (s *cobrowseSession) startChooserWatch(port int) {
 	stop := make(chan struct{})
 	s.watchStop = stop
 	s.mu.Unlock()
+	// The console capture (cobrowse_console.go) lives exactly as long.
+	go s.watchConsole(port, stop)
 	go func() {
 		if tracking {
 			s.watchChooserTracked(port, stop)
@@ -327,6 +329,7 @@ func (s *cobrowseSession) stopChooserWatch() {
 		if stop != nil {
 			close(stop)
 		}
+		s.console.close()
 	})
 }
 

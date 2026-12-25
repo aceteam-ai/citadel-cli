@@ -208,6 +208,7 @@ func TestReservedCitadelPortsPairwiseDistinct(t *testing.T) {
 		LiveKitUDPMuxPort:  "livekit-udp-mux",
 		WyzeBridgeRTSPPort: "wyze-bridge-rtsp",
 		EgressRelayPort:    "egress-relay",
+		ModelHostPort:      "local-model-host",
 	}
 	if len(ReservedCitadelPorts) != len(wantEntries) {
 		t.Errorf("ReservedCitadelPorts has %d entries, want %d — a port constant collision collapses two listeners onto one port (see #504)",
@@ -651,5 +652,18 @@ func TestVoiceCloneHostPortRegistered(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("HostPortEnv() did not emit %q", want)
+	}
+}
+
+// TestModelHostPortReserved: the local model host's preferred port is citadel's
+// own listener, so no module or dynamic allocation may take it.
+func TestModelHostPortReserved(t *testing.T) {
+	if _, ok := ClaimedHostPorts()[ModelHostPort]; !ok {
+		t.Error("ModelHostPort is not claimed")
+	}
+	for svc, port := range ServiceHostPorts {
+		if port == ModelHostPort {
+			t.Errorf("ModelHostPort collides with managed service %q", svc)
+		}
 	}
 }

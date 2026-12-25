@@ -48,6 +48,10 @@ func detectStaticCaps() {
 // process. A variable so tests can stand in for a live server.
 var h264Serving = deskstream.Serving
 
+// h264GatewayServing reports whether a gateway-only H.264 stream server is
+// running in this process (citadel work). A variable for tests.
+var h264GatewayServing = deskstream.GatewayServing
+
 // populateCapabilityFlags fills the four capability flags on caps. The desktop
 // flag is derived from vncPort (already computed by Collect, so we avoid a
 // second VNC probe). console/gpu come from the cached static detection; files
@@ -79,6 +83,7 @@ func populateCapabilityFlags(caps *NodeCapabilities, vncPort int, perms *config.
 	gpu := cachedGPU
 	h264Capable := cachedH264
 	h264 := h264Capable && h264Serving()
+	h264Gateway := h264Capable && h264GatewayServing() && perms.Desktop
 	desktop := (vncPort > 0 || probeVNCPort(platform.DefaultVNCPort)) && perms.Desktop
 	files := detectFiles() && perms.Files
 
@@ -88,6 +93,7 @@ func populateCapabilityFlags(caps *NodeCapabilities, vncPort int, perms *config.
 	caps.GPU = &gpu
 	caps.H264 = &h264
 	caps.H264Capable = &h264Capable
+	caps.H264Gateway = &h264Gateway
 }
 
 // detectConsole reports whether the node can offer a remote shell: a shell

@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -331,6 +333,41 @@ func runnerPlatform() (string, string) {
 	return "Linux", arch
 }
 
+// ciTemperatures samples the thermal guard's sensors: the CPU package from
+// sysfs and, only when the guard watches it, the hottest NVIDIA GPU.
+func ciTemperatures(g cirunner.ThermalGuard) cirunner.ThermalReading {
+	var r cirunner.ThermalReading
+	if g.CPUMax > 0 {
+		if v, ok := cirunner.ReadCPUPackageTemp("/sys"); ok {
+			r.CPUCelsius = &v
+		}
+	}
+	if g.GPUMax > 0 {
+		if det, err := platform.GetGPUDetector(); err == nil {
+			if gpus, err := det.GetGPUInfo(); err == nil {
+				r.GPUCelsius = hottestGPUCelsius(gpus)
+			}
+		}
+	}
+	return r
+}
+
+func hottestGPUCelsius(gpus []platform.GPUInfo) *float64 {
+	var out *float64
+	for _, g := range gpus {
+		s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(g.Temperature), "°C"))
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 || n > 150 {
+			continue
+		}
+		v := float64(n)
+		if out == nil || v > *out {
+			out = &v
+		}
+	}
+	return out
+}
+
 // startCIRunnerController builds and starts the worker's controller. It is
 // cheap on a node without the module: one lockfile read per pass and no
 // heartbeat block.
@@ -345,6 +382,7 @@ func startCIRunnerController(ctx context.Context, client *redisapi.Client, nodeI
 		Supervisor:       cirunner.SocketClient{Path: ciHandoffSocket},
 		Provisioning:     ciProvisionStateFn,
 		SessionsDeclared: ciSessionsDeclared,
+		Temperatures:     ciTemperatures,
 		OS:               osName,
 		Arch:             arch,
 		Log:              log,

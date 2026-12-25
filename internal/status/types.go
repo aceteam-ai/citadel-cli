@@ -131,6 +131,10 @@ type NodeStatus struct {
 	// nvrHealthFrom (internal/status cannot import internal/nvr);
 	// TestNVRHealthShapeParity pins the two shapes.
 	NVR *NVRHealth `json:"nvr,omitempty"`
+	// Radiology carries the radiology module's cached authenticated Orthanc
+	// health and its bridge state, absent in this slice (citadel-cli#1304).
+	// Fixed tokens only. Additive/omitempty: nil without the module.
+	Radiology *RadiologyHealth `json:"radiology,omitempty"`
 	// Integrations carries the per-integration health of every bridge this node
 	// hosts (citadel-cli#1598). Each entry is integration-health/1 metadata only
 	// (no message text, contacts, numbers, or pairing secrets), plus this node's
@@ -159,7 +163,8 @@ type CIStatus struct {
 	State        string         `json:"state"`
 	Provisioning CIProvisioning `json:"provisioning"`
 	Slots        []CISlot       `json:"slots,omitempty"`
-	// PauseReasons is reserved for the guards slice (S2); S1 never sets it.
+	// PauseReasons names the guards holding the role, with the reading
+	// behind each. Only the thermal guard sets it so far.
 	PauseReasons      []CIPauseReason `json:"pause_reasons,omitempty"`
 	LastJobFinishedAt *time.Time      `json:"last_job_finished_at,omitempty"`
 	// RecentJobs are the last finished jobs (bounded). A job stays listed
@@ -176,7 +181,7 @@ type CIProvisioning struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
-// CIPauseReason is reserved for the S2 guards.
+// CIPauseReason is one guard holding the CI role.
 type CIPauseReason struct {
 	Guard   string     `json:"guard"`
 	Reading string     `json:"reading,omitempty"`
@@ -675,6 +680,14 @@ type NodeCapabilities struct {
 	// encoder and an X display), whether or not a stream server is running.
 	// Informational: clients choose H.264 from H264, never from this.
 	H264Capable *bool `json:"h264_capable,omitempty"`
+
+	// H264Gateway reports whether the node serves the H.264 desktop stream
+	// through the HTTPS gateway route /desktop/h264 (citadel-cli#501), the
+	// transport citadel work uses: the node can encode, a gateway-only stream
+	// server is running, and the desktop permission is on. The route takes the
+	// same desktop permission and node passcode as /vnc. Independent of H264,
+	// which describes the raw mesh port only.
+	H264Gateway *bool `json:"h264_gateway,omitempty"`
 
 	// SandboxedModules advertises whether this node can run the generic
 	// sandboxed-module runtime (citadel-cli#1288): a container runtime that can

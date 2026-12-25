@@ -28,6 +28,12 @@ services:
     # local-storage namespace and remains a normal local tag under Docker.
     image: localhost/citadel-bonsai:local
     container_name: citadel-bonsai
+    # Manifest memory_limit (citadel-cli#2171) caps the container's RAM with
+    # no swap: both keys read the same value, so the engine can only fail
+    # itself. Citadel injects the variable at every compose up (empty when
+    # unset), and 0 means no limit. services/memory_limit.go owns the rule.
+    mem_limit: ${CITADEL_BONSAI_MEM_LIMIT:-0}
+    memswap_limit: ${CITADEL_BONSAI_MEM_LIMIT:-0}
     # Host port is owned by citadel (services/ports.go), supplied via
     # CITADEL_BONSAI_HOST_PORT. Loopback-only publish (127.0.0.1),
     # deliberately (aceteam-ai/aceteam#9523): this is an OpenAI-compatible

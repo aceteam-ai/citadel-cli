@@ -93,61 +93,10 @@ const formSchemaExpression = `(function(){
 
 // FormSchema reads the pinned page, refusing a human handoff or page change.
 func (m *CobrowseSessionManager) FormSchema(id string) (FormSchemaResult, error) {
-	s, err := m.sessionForAction(id)
+	value, err := m.readMainFrame(id, "citadel-form-schema", formSchemaExpression)
 	if err != nil {
 		return FormSchemaResult{}, err
 	}
-	budget, cancel := newActionBudget()
-	defer cancel()
-	p, err := s.pinActionCtx(budget.op)
-	if err != nil {
-		return FormSchemaResult{}, err
-	}
-	conn, err := openCDPConn(budget.act, p)
-	if err != nil {
-		return FormSchemaResult{}, err
-	}
-	defer conn.Close()
-	if err := s.fence(budget.op, p); err != nil {
-		return FormSchemaResult{}, err
-	}
-	tree, err := conn.Call("Page.getFrameTree", nil)
-	if err != nil {
-		return FormSchemaResult{}, err
-	}
-	frameID := rootFrameID(tree)
-	if frameID == "" {
-		return FormSchemaResult{}, ErrTargetChanged
-	}
-	if err := s.fence(budget.op, p); err != nil {
-		return FormSchemaResult{}, err
-	}
-	world, err := conn.Call("Page.createIsolatedWorld", map[string]any{"frameId": frameID, "worldName": "citadel-form-schema"})
-	if err != nil {
-		return FormSchemaResult{}, err
-	}
-	contextID, ok := world["executionContextId"].(float64)
-	if !ok || contextID <= 0 || contextID != float64(int(contextID)) {
-		return FormSchemaResult{}, ErrTargetChanged
-	}
-	if err := s.fence(budget.op, p); err != nil {
-		return FormSchemaResult{}, err
-	}
-	res, err := conn.Call("Runtime.evaluate", map[string]any{"expression": formSchemaExpression, "contextId": int(contextID), "returnByValue": true, "awaitPromise": false})
-	if err != nil {
-		return FormSchemaResult{}, err
-	}
-	if err := s.fence(budget.op, p); err != nil {
-		return FormSchemaResult{}, err
-	}
-	if res["exceptionDetails"] != nil {
-		return FormSchemaResult{}, fmt.Errorf("form schema could not be read")
-	}
-	remote, ok := res["result"].(map[string]any)
-	if !ok {
-		return FormSchemaResult{}, fmt.Errorf("form schema could not be read")
-	}
-	value := remote["value"]
 	return decodeFormSchema(value)
 }
 

@@ -1392,6 +1392,10 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 		return fmt.Errorf("config verification failed after write: %w", err)
 	}
 
+	// Record which machine this credential belongs to, so a later copy of the
+	// disk on another machine is detectable (citadel-cli#2432).
+	recordEnrollmentMachine(globalConfigDir, time.Now())
+
 	// Fix ownership of the node config dir after a successful write (citadel-cli
 	// #878, follow-up to #845/#877): when this runs as root (e.g. `sudo citadel
 	// init` re-auth in the NetChoiceVerified branch, where Connect() is NOT
@@ -1756,11 +1760,15 @@ func runAsUser(username string, cmdString string) *exec.Cmd {
 	// commands run during Linux provisioning need that runtime directory too.
 	if platform.IsLinux() {
 		if owner, err := user.Lookup(username); err == nil {
-			return exec.Command("sudo", "-H", "-u", username, "env",
+			cmd := exec.Command("sudo", "-H", "-u", username, "env",
 				"-u", "SUDO_USER", "-u", "SUDO_UID", "-u", "SUDO_GID",
 				"XDG_RUNTIME_DIR=/run/user/"+owner.Uid,
 				"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+owner.Uid+"/bus",
 				"sh", "-c", cmdString)
+			// Run from the owner's home, not the caller's working directory,
+			// which the owner may be unable to enter (Podman then refuses).
+			cmd.Dir = owner.HomeDir
+			return cmd
 		}
 	}
 	// On macOS, use sudo to run as the original user.

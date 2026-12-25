@@ -119,6 +119,15 @@ type Usage struct {
 	InputTokens  *uint64 `json:"input_tokens"`
 	OutputTokens *uint64 `json:"output_tokens"`
 	CachedTokens *uint64 `json:"cached_tokens"`
+	// Session context occupancy and cumulative session cost, when a transport
+	// reports them (ACP usage_update). They are not per-turn counts.
+	ContextTokens *uint64 `json:"context_tokens,omitempty"`
+	ContextWindow *uint64 `json:"context_window,omitempty"`
+	Cost          *Cost   `json:"cost,omitempty"`
+}
+type Cost struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency"`
 }
 type Quota struct {
 	Window      string     `json:"window"`
@@ -133,6 +142,8 @@ type Completed struct {
 	ToolErrors  uint64 `json:"tool_errors"`
 	Denials     uint64 `json:"denials"`
 	CountsScope string `json:"counts_scope,omitempty"`
+	// Reason keeps a native failure stop reason; only a failed outcome has one.
+	Reason string `json:"reason,omitempty"`
 }
 type Failure struct {
 	Code      string `json:"code"`

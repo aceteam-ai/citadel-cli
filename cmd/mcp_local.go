@@ -34,6 +34,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -42,6 +43,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/gateway"
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
 	"github.com/aceteam-ai/citadel-cli/internal/mesh"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
@@ -85,11 +87,22 @@ type localMCPDeps struct {
 	// served" means.
 	chatLister gateway.ChatModelLister
 
+	// modelHost returns this user's running local model host, or nil. It is
+	// separate from chatLister so that nothing that shares chatLister (module
+	// and reservation tools) mistakes the host for a managed engine.
+	modelHost modelHostFinder
+
 	// chatClient dials the resolved engine's OpenAI-compatible endpoint.
 	// Production wires a plain loopback dialer (no mesh, no central Redis);
 	// tests inject a dialer that redirects to an httptest server, mirroring
 	// internal/mesh's own test pattern.
 	chatClient *mesh.Client
+
+	// nativeEngine returns the model engine `citadel local models run`
+	// published for this OS user, or nil when none is running. It needs the
+	// engine's key, so it is listed and dialed separately from chatLister.
+	// Production wires connectLocalNativeEngine; nil disables it.
+	nativeEngine func(ctx context.Context) (*localmodels.NativeEngine, error)
 
 	// workspaceDir is the sandbox root for the file tools. Production wires
 	// resolveWorkspaceDir() (cmd/work.go) -- the SAME sandbox the FILE_READ/
@@ -130,7 +143,9 @@ func realLocalMCPDeps() localMCPDeps {
 	return localMCPDeps{
 		moduleControl:        runModuleControlCaptured,
 		chatLister:           newLocalChatLister(),
+		modelHost:            findModelHost,
 		chatClient:           mesh.NewClient((&net.Dialer{}).DialContext),
+		nativeEngine:         connectLocalNativeEngine,
 		workspaceDir:         resolveWorkspaceDir(),
 		reservations:         realLocalReservationOps(),
 		egressRelayConfigDir: network.GetNodeConfigDir,
@@ -331,7 +346,8 @@ func newLocalInferenceTools(deps localMCPDeps) []localMCPTool {
 	listModels := localMCPTool{
 		Name: "local_list_models",
 		Description: "List models currently served by LOCAL inference engines on this node " +
-			"(vLLM, llama.cpp, bonsai, Ollama), with the engine name and host port for each. " +
+			"(vLLM, llama.cpp, bonsai, Ollama, and a model started by `citadel local models run`), " +
+			"with the engine name and host port for each. " +
 			"LOCAL authority: reads this node's own engine discovery, no central platform " +
 			"round-trip, no mesh probe of other nodes.",
 		InputSchema: map[string]any{
@@ -339,7 +355,7 @@ func newLocalInferenceTools(deps localMCPDeps) []localMCPTool {
 			"properties": map[string]any{},
 		},
 		Call: func(ctx context.Context, args json.RawMessage) (string, error) {
-			return localListModelsCall(deps)
+			return localListModelsCall(ctx, deps)
 		},
 	}
 
@@ -383,8 +399,34 @@ func newLocalInferenceTools(deps localMCPDeps) []localMCPTool {
 	return []localMCPTool{listModels, chat}
 }
 
-func localListModelsCall(deps localMCPDeps) (string, error) {
-	if deps.chatLister == nil {
+// connectLocalNativeEngine finds the engine `citadel local models run`
+// published in this OS user's local state directory.
+func connectLocalNativeEngine(ctx context.Context) (*localmodels.NativeEngine, error) {
+	return localmodels.ConnectNativeEngine(ctx, filepath.Join(localStateDir(), "models"))
+}
+
+// localChatUpstreams merges the discovered engines with the native engine.
+// A native engine whose record cannot be read is skipped, not fatal, so a
+// damaged record never hides the other local engines.
+func localChatUpstreams(ctx context.Context, deps localMCPDeps) ([]gateway.ChatUpstream, *localmodels.NativeEngine) {
+	var engines []gateway.ChatUpstream
+	if deps.chatLister != nil {
+		engines = append(engines, deps.chatLister()...)
+	}
+	if deps.nativeEngine == nil {
+		return engines, nil
+	}
+	native, err := deps.nativeEngine(ctx)
+	if err != nil || native == nil {
+		return engines, nil
+	}
+	engines = append(engines, gateway.ChatUpstream{
+		Engine: localmodels.NativeEngineName, Port: native.Port, Models: []string{native.Model}})
+	return engines, native
+}
+
+func localListModelsCall(ctx context.Context, deps localMCPDeps) (string, error) {
+	if deps.chatLister == nil && deps.nativeEngine == nil && deps.modelHost == nil {
 		return "", fmt.Errorf("local engine discovery is not available")
 	}
 	type modelInfo struct {
@@ -392,7 +434,8 @@ func localListModelsCall(deps localMCPDeps) (string, error) {
 		Port   int      `json:"port"`
 		Models []string `json:"models"`
 	}
-	engines := deps.chatLister()
+	engines, _ := localChatUpstreams(ctx, deps)
+	engines, _ = withModelHost(deps, engines)
 	out := make([]modelInfo, 0, len(engines))
 	for _, e := range engines {
 		out = append(out, modelInfo{Engine: e.Engine, Port: e.Port, Models: e.Models})
@@ -404,8 +447,23 @@ func localListModelsCall(deps localMCPDeps) (string, error) {
 	return string(data), nil
 }
 
+// modelHostToolWait is how long local_chat waits for a model to load before it
+// answers. A large model takes longer than a tool call should block.
+var modelHostToolWait = time.Minute
+
+func waitModelHostForTool(ctx context.Context, find modelHostFinder, model string) (*localmodels.HostConnection, error) {
+	wait, cancel := context.WithTimeout(ctx, modelHostToolWait)
+	defer cancel()
+	progress := ""
+	host, err := readyModelHost(wait, find, model, func(st localmodels.HostStatus) { progress = loadingText(st) })
+	if err != nil && wait.Err() != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("the model is still loading (%s); call local_chat again in a minute", progress)
+	}
+	return host, err
+}
+
 func localChatCall(ctx context.Context, deps localMCPDeps, args json.RawMessage) (string, error) {
-	if deps.chatLister == nil || deps.chatClient == nil {
+	if (deps.chatLister == nil || deps.chatClient == nil) && deps.nativeEngine == nil && deps.modelHost == nil {
 		return "", fmt.Errorf("local inference routing is not available")
 	}
 
@@ -423,7 +481,8 @@ func localChatCall(ctx context.Context, deps localMCPDeps, args json.RawMessage)
 		return "", fmt.Errorf("either 'prompt' or 'messages' is required")
 	}
 
-	engines := deps.chatLister()
+	engines, native := localChatUpstreams(ctx, deps)
+	engines, host := withModelHost(deps, engines)
 	port, engine, ok := gateway.ResolveChatModel(in.Model, engines)
 	if !ok {
 		if strings.TrimSpace(in.Model) == "" {
@@ -450,7 +509,21 @@ func localChatCall(ctx context.Context, deps localMCPDeps, args json.RawMessage)
 		return "", fmt.Errorf("build chat request: %w", err)
 	}
 
-	resp, err := deps.chatClient.ChatCompletion(ctx, "127.0.0.1", port, body)
+	var resp *http.Response
+	switch {
+	case host != nil && engine == localmodels.HostEngineName && port == host.Port:
+		if host, err = waitModelHostForTool(ctx, deps.modelHost, host.Model); err != nil {
+			return "", err
+		}
+		resp, err = host.ChatCompletion(ctx, body)
+	case native != nil && engine == localmodels.NativeEngineName && port == native.Port:
+		// The native engine requires its key, which never reaches chatClient.
+		resp, err = native.ChatCompletion(ctx, body)
+	case deps.chatClient != nil:
+		resp, err = deps.chatClient.ChatCompletion(ctx, "127.0.0.1", port, body)
+	default:
+		return "", fmt.Errorf("local inference routing is not available")
+	}
 	if err != nil {
 		return "", fmt.Errorf("local engine %s (port %d) unreachable: %w", engine, port, err)
 	}

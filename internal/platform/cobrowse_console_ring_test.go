@@ -59,11 +59,15 @@ func TestConsoleRingPages(t *testing.T) {
 
 func TestConsoleTextIsBounded(t *testing.T) {
 	var r consoleRing
-	r.add(ConsoleEntry{Text: strings.Repeat("é", MaxConsoleTextBytes), URL: strings.Repeat("u", 3*maxConsoleURLBytes)}, 1)
+	r.add(ConsoleEntry{Text: strings.Repeat("é", MaxConsoleTextBytes), URL: "http://x/" + strings.Repeat("u", 3*maxConsoleURLBytes)}, 1)
 	r.add(ConsoleEntry{Text: strings.Repeat("a", MaxConsoleTextBytes)}, 2)
 	got := r.read(0, 0).Entries
 	if n := len(got[0].Text); n > MaxConsoleTextBytes || n < MaxConsoleTextBytes-4 || !utf8.ValidString(got[0].Text) || !strings.HasSuffix(got[0].Text, "…") {
 		t.Fatalf("long text is %d bytes, valid %v", n, utf8.ValidString(got[0].Text))
+	}
+	r.add(ConsoleEntry{URL: "http://x/a?token=console-secret&q=1"}, 3)
+	if u := r.read(3, 0).Entries[0].URL; strings.Contains(u, "console-secret") || !strings.HasSuffix(u, "&q=1") {
+		t.Fatalf("url = %q", u)
 	}
 	if len(got[0].URL) > maxConsoleURLBytes {
 		t.Fatalf("url is %d bytes", len(got[0].URL))

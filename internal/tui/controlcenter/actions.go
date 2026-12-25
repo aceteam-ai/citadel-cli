@@ -1393,8 +1393,9 @@ func (cc *ControlCenter) showDeviceAuthModal(config *DeviceAuthConfig) {
 		if event.Key() == tcell.KeyRune {
 			switch event.Rune() {
 			case 'b', 'B':
-				// Open browser with the verification URL
-				if err := platform.OpenURL(completeURL); err != nil {
+				// Open the bare verification page; the user code stays on
+				// screen, never on the opener's command line.
+				if err := platform.OpenURL(ui.BrowserVerificationURL(config.VerificationURI)); err != nil {
 					cc.AddActivity("warning", fmt.Sprintf("Failed to open browser: %v", err))
 				} else {
 					cc.AddActivity("info", "Opened browser")
@@ -2107,16 +2108,35 @@ func (cc *ControlCenter) saveBuiltinPermissions(perms *config.Permissions, name 
 		return err
 	}
 
-	applyState := "restart pending"
-	if name == "Shell" {
-		applyState = "applied live"
-	}
 	state := "enabled"
 	if !enabled {
 		state = "disabled"
 	}
-	cc.AddActivity("info", fmt.Sprintf("%s %s (%s)", name, state, applyState))
 	cc.updateActionsPanel()
+
+	if apply := cc.permissions.Apply; apply != nil {
+		run := cc.applyAsync
+		if run == nil {
+			run = func(fn func()) { go fn() }
+		}
+		// Starting a listener can block (token cache fetch, display probe),
+		// so it never runs on the UI goroutine.
+		run(func() {
+			applyState, err := apply(name, enabled)
+			if err != nil {
+				cc.AddActivity("warning", fmt.Sprintf("%s %s (saved, not applied: %v; restart Control Center to apply)", name, state, err))
+				return
+			}
+			cc.AddActivity("info", fmt.Sprintf("%s %s (%s)", name, state, applyState))
+		})
+		return nil
+	}
+
+	applyState := "restart pending"
+	if name == "Shell" {
+		applyState = "applied live"
+	}
+	cc.AddActivity("info", fmt.Sprintf("%s %s (%s)", name, state, applyState))
 	return nil
 }
 

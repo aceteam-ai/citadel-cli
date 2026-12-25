@@ -37,10 +37,11 @@ func TestLaunchRecordsBrowserIDBeforeTheWatcherAttaches(t *testing.T) {
 		t.Fatalf("browser id at launch = %q", id)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for c.conns.Load() == 0 && time.Now().Before(deadline) {
+	for c.conns.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if c.conns.Load() != 1 {
-		t.Fatalf("watcher connections = %d, want 1", c.conns.Load())
+	// One for the file choosers, one for the console capture.
+	if c.conns.Load() != 2 {
+		t.Fatalf("watcher connections = %d, want 2", c.conns.Load())
 	}
 }
