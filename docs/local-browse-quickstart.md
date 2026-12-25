@@ -13,8 +13,9 @@ the same computer, with you in charge:
   or deleting always asks you again, every time. Every action is recorded on this computer, and
   `citadel.exe local audit` shows it.
 - **It stays on your computer.** There is no AceTeam account. Docker and admin
-  rights are not needed. Citadel makes no calls of its own: no update check
-  and no telemetry. (The setup page can optionally connect this PC to AceTeam;
+  rights are not needed. With update checks on, the setup page checks for a
+  signed release once a day while it is open. You can turn checks off in the
+  Updates card. Citadel sends no telemetry. (The setup page can optionally connect this PC to AceTeam;
   it does so only when you click that button.) The co-browse browser's connections go through a guard
   inside Citadel that only connects to public internet addresses, and the
   browser's own background updates and syncing are turned off.

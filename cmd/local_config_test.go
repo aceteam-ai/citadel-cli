@@ -409,7 +409,7 @@ func TestLocalDoctor(t *testing.T) {
 	if err := runLocalDoctor(base, &out); err != nil {
 		t.Fatalf("healthy doctor failed: %v\n%s", err, out.String())
 	}
-	for _, want := range []string{"Microsoft Edge at C:\\Program Files (x86)", "(Edg/131.0.2903.70) started hidden", "127.0.0.1", "no calls of its own", "public addresses", "local config copilot"} {
+	for _, want := range []string{"Microsoft Edge at C:\\Program Files (x86)", "(Edg/131.0.2903.70) started hidden", "127.0.0.1", "signed release", "public addresses", "local config copilot"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("doctor output missing %q:\n%s", want, out.String())
 		}

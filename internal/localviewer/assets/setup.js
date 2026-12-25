@@ -414,7 +414,7 @@
       if (st.auto_update) {
         setText("setup-updates-state", !st.auto_update.available ? "This copy can't update itself." :
           typeof st.auto_update.enabled !== "boolean" ? "Couldn't read the update setting." :
-          st.auto_update.enabled ? "Update automatically: On. A running worker installs signed updates when idle." : "Update automatically: Off.");
+          st.auto_update.enabled ? (st.auto_update.update_available ? "Signed update available: " + st.auto_update.update_available + ". Install it with citadel update install." : "Signed update checks: On. Citadel checks once a day while setup is open.") : "Signed update checks: Off.");
         $("setup-updates-off").hidden = !(st.auto_update.available && st.auto_update.enabled);
         $("setup-updates-on").hidden = !(st.auto_update.available && st.auto_update.enabled === false);
       }
