@@ -460,6 +460,12 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 		if err := json.NewEncoder(out).Encode(handshake); err != nil {
 			return fmt.Errorf("write setup app handshake: %w", err)
 		}
+		if enroller != nil {
+			reportCtx, stopReport := context.WithCancel(ctx)
+			defer stopReport()
+			// Not waited for: a stalled app must not delay the shutdown below.
+			go reportSetupProgress(reportCtx, out, enroller.State, setupProgressPoll)
+		}
 		stdinDone := make(chan struct{})
 		go func() {
 			_, _ = io.Copy(io.Discard, in)
@@ -485,6 +491,38 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 	fmt.Fprintln(out, "Setup is open in your browser. Close this window to stop.")
 	<-ctx.Done()
 	return nil
+}
+
+// setupProgressPoll is how often an app-hosted setup looks for a new stage.
+const setupProgressPoll = time.Second
+
+// setupProgress is one line on the app-hosted stdout pipe after the handshake.
+type setupProgress struct {
+	EnrollStage  string `json:"enroll_stage"`
+	PostureRetry bool   `json:"posture_retry"`
+}
+
+// reportSetupProgress tells the desktop app, over their private pipe, when the
+// page's enrollment stage changes, so the tray can show it. No code, link or
+// name is sent. It returns when ctx ends or the app stops reading.
+func reportSetupProgress(ctx context.Context, out io.Writer, state func() localviewer.SetupEnrollState, poll time.Duration) {
+	last := setupProgress{EnrollStage: setupEnrollIdle}
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	for {
+		st := state()
+		if now := (setupProgress{EnrollStage: st.Stage, PostureRetry: st.PostureRetry}); now != last && st.Stage != "" {
+			if err := json.NewEncoder(out).Encode(now); err != nil {
+				return
+			}
+			last = now
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 var localSetupCmd = &cobra.Command{
