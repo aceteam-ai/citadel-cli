@@ -44,6 +44,10 @@ func TestCategory(t *testing.T) {
 		{"label date of birth", Descriptor{Label: "Date of birth"}, CategoryIdentity},
 		{"name first_name", Descriptor{Name: "first_name"}, CategoryIdentity},
 		{"name lastName", Descriptor{Name: "lastName"}, CategoryIdentity},
+		{"name OTPCode", Descriptor{Name: "OTPCode"}, CategoryCredential},
+		{"name CVVCode", Descriptor{Name: "CVVCode"}, CategoryPayment},
+		{"name SSNNumber", Descriptor{Name: "SSNNumber"}, CategoryIdentity},
+		{"name DBPassword", Descriptor{Name: "DBPassword"}, CategoryCredential},
 		{"label ssn", Descriptor{Label: "SSN"}, CategoryIdentity},
 		{"name zip", Descriptor{Name: "zip"}, CategoryAddress},
 		{"label street", Descriptor{Label: "Street address"}, CategoryAddress},
@@ -78,6 +82,9 @@ func TestSearchExemption(t *testing.T) {
 		{"search type with address keyword", Descriptor{InputType: "search", Placeholder: "Search by address"}, CategoryNone},
 		{"searchbox role", Descriptor{Role: "searchbox", Label: "Phone lookup"}, CategoryNone},
 		{"search password is still credential", Descriptor{InputType: "password", Search: true}, CategoryCredential},
+		{"search credential autocomplete", Descriptor{InputType: "search", Autocomplete: "current-password"}, CategoryCredential},
+		{"search payment autocomplete", Descriptor{Role: "searchbox", Autocomplete: "cc-number"}, CategoryPayment},
+		{"search passkey autocomplete", Descriptor{Search: true, Autocomplete: "username webauthn"}, CategoryCredential},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -120,6 +127,13 @@ func TestDetectValue(t *testing.T) {
 		{"sin bad luhn", "130 692 545", []string{}},
 		{"sin unissued first digit", "046 454 286", []string{}},
 		{"plain nine digits valid for both", "130692544", []string{DetectSIN, DetectSSN}},
+		{"card followed by cvv", "4111 1111 1111 1111 123", []string{DetectCard}},
+		{"ssn followed by phone", "123-45-6789 (555) 123-4567", []string{DetectPhone, DetectSSN}},
+		{"two phones", "555-123-4567 555-987-6543", []string{DetectPhone}},
+		{"parenthesized ssn", "(123-45-6789)", []string{DetectSSN}},
+		{"parenthesized sin", "(130 692 544)", []string{DetectSIN}},
+		{"unicode card spacing", "4111\u00a01111\u00a01111\u00a01111", []string{DetectCard}},
+		{"unicode phone hyphen", "555\u2011123\u20114567", []string{DetectPhone}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -164,7 +178,11 @@ func TestConsentControl(t *testing.T) {
 		{"Accept all", "onetrust-banner-sdk", true},
 		{"Accept", "CybotCookiebotDialog", true},
 		{"Reject all", "cookie-consent-bar", true},
-		{"OK, got it", "gdpr notice", true},
+		{"OK, got it", "gdpr cookie notice", true},
+		{"OK, got it", "gdpr notice", false},
+		{"Accept", "oauth-consent", false},
+		{"Agree", "terms-consent", false},
+		{"Allow", "cmp-checkout", false},
 		{"Accept", "", false},
 		{"Accept", "checkout-panel", false},
 		{"Agree to the terms of sale", "cookie-banner", false},
@@ -188,7 +206,7 @@ func TestFieldClass(t *testing.T) {
 		CategoryContact:         ClassPersonal,
 		CategoryIdentity:        ClassPersonal,
 		CategoryAddress:         ClassPersonal,
-		FieldCategory("banana"): ClassPersonal,
+		FieldCategory("banana"): ClassCommit,
 	}
 	for cat, want := range cases {
 		if got := FieldClass(cat); got != want {
@@ -202,7 +220,7 @@ func TestUnresolved(t *testing.T) {
 		"click":  ClassCommit,
 		"key":    ClassCommit,
 		"select": ClassCommit,
-		"type":   ClassPersonal,
+		"type":   ClassCommit,
 		"other":  ClassCommit,
 	}
 	for kind, want := range cases {
@@ -305,5 +323,12 @@ func TestRefusalShape(t *testing.T) {
 	b, _ = json.Marshal(NewRefusal(ClassCommit, nil, "f"))
 	if strings.Contains(string(b), "descriptor") {
 		t.Fatalf("nil descriptor serialized: %s", b)
+	}
+}
+
+func TestDescriptorClipRemovesControlsAndFormatCharacters(t *testing.T) {
+	got := clip("\u202eA\x00B\n\u200d C")
+	if got != "AB C" {
+		t.Fatalf("clip = %q", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -26,10 +27,11 @@ var ErrDetect = errors.New("value could not be checked")
 
 var (
 	emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+`)
-	// A digit run with the separators people type in numbers.
-	numberRe = regexp.MustCompile(`\+?\(?\d[\d \t().\-]{5,}\d`)
-	ibanRe   = regexp.MustCompile(`[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]){11,30}`)
-	ssnRe    = regexp.MustCompile(`^\d{3}[- ]?\d{2}[- ]?\d{4}$`)
+	cardRe  = regexp.MustCompile(`\d{4}[ .-]\d{4}[ .-]\d{4}[ .-]\d{4}|\d{4}[ .-]\d{6}[ .-]\d{5}|\d{13,19}`)
+	phoneRe = regexp.MustCompile(`\+\d{1,3}[ .-]?\d{2,4}[ .-]?\d{3,4}[ .-]?\d{3,4}|\(\d{3}\)[ .-]?\d{3}[ .-]?\d{4}|\d{3}[ .-]\d{3}[ .-]\d{4}|\d{10,11}`)
+	ssnRe   = regexp.MustCompile(`\d{3}[- ]?\d{2}[- ]?\d{4}`)
+	sinRe   = regexp.MustCompile(`\d{3}[- ]?\d{3}[- ]?\d{3}`)
+	ibanRe  = regexp.MustCompile(`[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]){11,30}`)
 )
 
 // DetectValue reports which detectors fire on a field value, sorted and
@@ -39,6 +41,16 @@ func DetectValue(v string) ([]string, error) {
 	if len(v) > MaxDetectBytes || !utf8.ValidString(v) {
 		return nil, ErrDetect
 	}
+	v = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		switch r {
+		case '‐', '‑', '‒', '–', '—', '−':
+			return '-'
+		}
+		return r
+	}, v)
 	found := map[string]bool{}
 	if emailRe.MatchString(v) {
 		found[DetectEmail] = true
@@ -48,21 +60,31 @@ func DetectValue(v string) ([]string, error) {
 			found[DetectIBAN] = true
 		}
 	}
-	for _, m := range numberRe.FindAllString(v, -1) {
-		m = strings.TrimSpace(m)
-		d := digitsOnly(m)
-		if len(d) >= 13 && len(d) <= 19 && luhn(d) {
+	for _, loc := range cardRe.FindAllStringIndex(v, -1) {
+		if !numericBoundary(v, loc[0], loc[1]) {
+			continue
+		}
+		d := digitsOnly(v[loc[0]:loc[1]])
+		if luhn(d) {
 			found[DetectCard] = true
 		}
-		if len(d) == 9 {
-			if ssnRe.MatchString(m) && ssnValid(d) {
-				found[DetectSSN] = true
-			}
-			if sinValid(d) && sinShape(m) {
-				found[DetectSIN] = true
-			}
+	}
+	for _, loc := range ssnRe.FindAllStringIndex(v, -1) {
+		if numericBoundary(v, loc[0], loc[1]) && ssnValid(digitsOnly(v[loc[0]:loc[1]])) {
+			found[DetectSSN] = true
 		}
-		if phoneShape(m, d) {
+	}
+	for _, loc := range sinRe.FindAllStringIndex(v, -1) {
+		if numericBoundary(v, loc[0], loc[1]) && sinValid(digitsOnly(v[loc[0]:loc[1]])) {
+			found[DetectSIN] = true
+		}
+	}
+	for _, loc := range phoneRe.FindAllStringIndex(v, -1) {
+		if !numericBoundary(v, loc[0], loc[1]) {
+			continue
+		}
+		m := v[loc[0]:loc[1]]
+		if phoneShape(m, digitsOnly(m)) {
 			found[DetectPhone] = true
 		}
 	}
@@ -73,6 +95,11 @@ func DetectValue(v string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func numericBoundary(s string, start, end int) bool {
+	return (start == 0 || s[start-1] < '0' || s[start-1] > '9') &&
+		(end == len(s) || s[end] < '0' || s[end] > '9')
 }
 
 // ValueClass is the class a typed or key-pressed value adds: personal when any

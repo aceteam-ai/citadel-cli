@@ -858,7 +858,7 @@ The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 
 `internal/cobrowseclass` (citadel-cli#1674, first slice) owns the target-class rules the remote
 co-browse path will enforce: `Category` decides a field's `field_category` from input type,
-autofill token and the versioned keyword list (search controls are none unless a password),
+autofill token and the versioned keyword list (search controls retain credential and payment autofill tokens),
 `DetectValue` the value detectors (an error means personal, via `ValueClass`), `ConsentControl`
 the consent-banner list, `Stricter` how a server and node disagreement resolves, `Unresolved`
 the class of an unidentified target, and `Refusal` the refusal payload. Bump `RuleVersion` when

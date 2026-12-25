@@ -26,7 +26,7 @@ var consentLabelMarkers = map[string]bool{"cookie": true, "cookies": true}
 // consentContainerMarkers are words in an ancestor's id, class, role or label
 // (the probe's container hint) that mark a consent banner.
 var consentContainerMarkers = map[string]bool{
-	"cookie": true, "cookies": true, "consent": true, "gdpr": true, "cmp": true,
+	"cookie": true, "cookies": true,
 	"onetrust": true, "didomi": true, "cookiebot": true, "usercentrics": true,
 	"quantcast": true, "trustarc": true,
 }

@@ -11,11 +11,14 @@
 // matchers, and bump RuleVersion when any rule here changes.
 package cobrowseclass
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // RuleVersion identifies the rules in this package. It travels with every
 // refusal so a later reader knows which rules decided it.
-const RuleVersion = "target-class-1"
+const RuleVersion = "target-class-2"
 
 // Class is how a remote co-browse action is treated.
 type Class string
@@ -88,12 +91,8 @@ func Permitted(c Class, allowed []Class) bool {
 }
 
 // Unresolved is the class of an action whose target could not be identified:
-// commit for click, key and select, personal for type (the text may be
-// personal and nothing says it is not). Any other kind is commit.
+// commit for every action when the target cannot be verified.
 func Unresolved(kind string) Class {
-	if kind == "type" {
-		return ClassPersonal
-	}
 	return ClassCommit
 }
 
@@ -107,8 +106,8 @@ func FieldClass(c FieldCategory) Class {
 	case CategoryPayment, CategoryContact, CategoryIdentity, CategoryAddress:
 		return ClassPersonal
 	}
-	// An unknown category is never harmless.
-	return ClassPersonal
+	// An unknown category may hide a credential or commit control.
+	return ClassCommit
 }
 
 // Refusal is the payload of a refused action: the class it was given, what the
@@ -136,6 +135,12 @@ func NewRefusal(c Class, d *Descriptor, fingerprint string) Refusal {
 const MaxDescriptorRunes = 200
 
 func clip(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 	s = strings.TrimSpace(s)
 	if r := []rune(s); len(r) > MaxDescriptorRunes {
 		return string(r[:MaxDescriptorRunes])

@@ -167,6 +167,10 @@ func Category(d Descriptor) FieldCategory {
 	if ty == "password" {
 		return CategoryCredential
 	}
+	ac := autofillFieldCategory(d.Autocomplete)
+	if ac == CategoryCredential || ac == CategoryPayment {
+		return ac
+	}
 	if d.Search || ty == "search" || strings.EqualFold(strings.TrimSpace(d.Role), "searchbox") {
 		return CategoryNone
 	}
@@ -178,7 +182,7 @@ func Category(d Descriptor) FieldCategory {
 	if c, ok := inputTypeCategory[ty]; ok {
 		cat = stricterCategory(cat, c)
 	}
-	cat = stricterCategory(cat, autofillFieldCategory(d.Autocomplete))
+	cat = stricterCategory(cat, ac)
 	for _, s := range []string{d.Name, d.ID, d.Placeholder, d.Label} {
 		cat = stricterCategory(cat, keywordFieldCategory(s))
 	}
@@ -229,13 +233,13 @@ func autofillFieldCategory(ac string) FieldCategory {
 // letter or digit.
 func words(s string) []string {
 	var b strings.Builder
-	var prev rune
-	for i, r := range s {
-		if i > 0 && unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+	runes := []rune(s)
+	for i, r := range runes {
+		if i > 0 && unicode.IsUpper(r) && (unicode.IsLower(runes[i-1]) || unicode.IsDigit(runes[i-1]) ||
+			(unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
 			b.WriteByte(' ')
 		}
 		b.WriteRune(r)
-		prev = r
 	}
 	return strings.FieldsFunc(strings.ToLower(b.String()), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
