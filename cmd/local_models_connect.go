@@ -32,6 +32,7 @@ import (
 
 	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 	"github.com/spf13/cobra"
 )
 
@@ -124,6 +125,11 @@ func init() {
 }
 
 func runLocalModelsConnect(name, stateDir string, env harnessEnv, write, yes, replace bool, in io.Reader, out io.Writer, now time.Time) error {
+	return runLocalModelsConnectWithHostCheck(name, stateDir, env, write, yes, replace, in, out, now, worklock.IsHeldFile)
+}
+
+func runLocalModelsConnectWithHostCheck(name, stateDir string, env harnessEnv, write, yes, replace bool, in io.Reader, out io.Writer, now time.Time,
+	hostHeld func(string) (bool, int)) error {
 	app, ok := findModelProviderApp(name)
 	if !ok {
 		names := modelProviderAppNames()
@@ -140,6 +146,9 @@ func runLocalModelsConnect(name, stateDir string, env harnessEnv, write, yes, re
 	}
 	if err != nil {
 		return fmt.Errorf("read the model host state: %w", err)
+	}
+	if held, pid := hostHeld(filepath.Join(stateDir, localmodels.HostLockFileName)); !held || pid != state.PID {
+		return errors.New("no local model is running for this user; start one first, then run this command again")
 	}
 	if state.KeyFile != filepath.Join(stateDir, localmodels.HostKeyFileName) {
 		return errors.New("model host state names an unexpected key file")

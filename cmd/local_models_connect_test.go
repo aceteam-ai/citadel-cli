@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,7 +53,7 @@ func readProvider(t *testing.T, path string) (map[string]any, map[string]any) {
 func TestLocalModelsConnectPrintsWithoutWriting(t *testing.T) {
 	stateDir, key, env := connectFixture(t)
 	var out bytes.Buffer
-	if err := runLocalModelsConnect("opencode", stateDir, env, false, false, false, strings.NewReader(""), &out, time.Now()); err != nil {
+	if err := testRunLocalModelsConnect("opencode", stateDir, env, false, false, false, strings.NewReader(""), &out, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	got := out.String()
@@ -85,7 +86,7 @@ func TestLocalModelsConnectWriteKeepsOtherSettings(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	var out bytes.Buffer
-	if err := runLocalModelsConnect("opencode", stateDir, env, true, true, false, strings.NewReader(""), &out, now); err != nil {
+	if err := testRunLocalModelsConnect("opencode", stateDir, env, true, true, false, strings.NewReader(""), &out, now); err != nil {
 		t.Fatal(err)
 	}
 	doc, entry := readProvider(t, path)
@@ -109,7 +110,7 @@ func TestLocalModelsConnectWriteKeepsOtherSettings(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := runLocalModelsConnect("opencode", stateDir, env, true, true, false, strings.NewReader(""), &out, now.Add(time.Second)); err != nil {
+	if err := testRunLocalModelsConnect("opencode", stateDir, env, true, true, false, strings.NewReader(""), &out, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "already has this entry") {
@@ -128,14 +129,14 @@ func TestLocalModelsConnectReplaceNeedsReplaceFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	err := runLocalModelsConnect("opencode", stateDir, env, true, true, false, strings.NewReader(""), &out, time.Now())
+	err := testRunLocalModelsConnect("opencode", stateDir, env, true, true, false, strings.NewReader(""), &out, time.Now())
 	if err == nil || !strings.Contains(err.Error(), "--replace") {
 		t.Fatalf("--yes overwrote a different entry or gave no --replace hint: %v", err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != old {
 		t.Fatal("file changed without --replace")
 	}
-	if err := runLocalModelsConnect("opencode", stateDir, env, true, true, true, strings.NewReader(""), &out, time.Now()); err != nil {
+	if err := testRunLocalModelsConnect("opencode", stateDir, env, true, true, true, strings.NewReader(""), &out, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, entry := readProvider(t, path); entry["npm"] != "@ai-sdk/openai-compatible" {
@@ -146,7 +147,7 @@ func TestLocalModelsConnectReplaceNeedsReplaceFlag(t *testing.T) {
 func TestLocalModelsConnectAsksBeforeWriting(t *testing.T) {
 	stateDir, _, env := connectFixture(t)
 	var out bytes.Buffer
-	if err := runLocalModelsConnect("opencode", stateDir, env, true, false, false, strings.NewReader("n\n"), &out, time.Now()); err != nil {
+	if err := testRunLocalModelsConnect("opencode", stateDir, env, true, false, false, strings.NewReader("n\n"), &out, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "Nothing written.") {
@@ -164,13 +165,13 @@ func TestLocalModelsConnectRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := runLocalModelsConnect("opencode", empty, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "no local model is running") {
+	if err := testRunLocalModelsConnect("opencode", empty, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "no local model is running") {
 		t.Fatalf("missing host state: %v", err)
 	}
-	if err := runLocalModelsConnect("codex", empty, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "citadel local config codex") {
+	if err := testRunLocalModelsConnect("codex", empty, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "citadel local config codex") {
 		t.Fatalf("app without a provider setting: %v", err)
 	}
-	if err := runLocalModelsConnect("nope", empty, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "unknown app") {
+	if err := testRunLocalModelsConnect("nope", empty, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "unknown app") {
 		t.Fatalf("unknown app: %v", err)
 	}
 }
@@ -195,7 +196,24 @@ func TestLocalModelsConnectRejectsUnexpectedKeyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := runLocalModelsConnect("opencode", stateDir, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "unexpected key file") {
+	if err := testRunLocalModelsConnect("opencode", stateDir, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "unexpected key file") {
 		t.Fatalf("unexpected key file: %v", err)
 	}
+}
+
+func TestLocalModelsConnectRejectsStaleHostState(t *testing.T) {
+	stateDir, _, env := connectFixture(t)
+	var out bytes.Buffer
+	if err := runLocalModelsConnect("opencode", stateDir, env, false, false, false, nil, &out, time.Now()); err == nil || !strings.Contains(err.Error(), "no local model is running") {
+		t.Fatalf("stale host state: %v", err)
+	}
+	if err := runLocalModelsConnectWithHostCheck("opencode", stateDir, env, false, false, false, nil, &out, time.Now(),
+		func(string) (bool, int) { return true, os.Getpid() + 1 }); err == nil || !strings.Contains(err.Error(), "no local model is running") {
+		t.Fatalf("mismatched lock PID: %v", err)
+	}
+}
+
+func testRunLocalModelsConnect(name, stateDir string, env harnessEnv, write, yes, replace bool, in io.Reader, out io.Writer, now time.Time) error {
+	return runLocalModelsConnectWithHostCheck(name, stateDir, env, write, yes, replace, in, out, now,
+		func(string) (bool, int) { return true, os.Getpid() })
 }
