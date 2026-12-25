@@ -86,7 +86,9 @@ func TestEgressGuardHoldsTrafficUntilArmed(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent || hits.Load() != 1 {
 		t.Fatalf("armed proxy: status=%d hits=%d", resp.StatusCode, hits.Load())
 	}
-	g.HoldTraffic()
+	if err := g.HoldTraffic(); err != nil {
+		t.Fatal(err)
+	}
 	resp, err = c.Get("http://public.test/after-hold")
 	if err != nil {
 		t.Fatal(err)

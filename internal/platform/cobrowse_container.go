@@ -1183,6 +1183,7 @@ func (m *CobrowseSessionManager) recoverContainer(rec sessionRecord, dir, regDir
 	s.persistRecord()
 	// Tracking sessions get the watcher too: it follows the active page
 	// (citadel-cli#1738 S3).
+	s.console.dropUntilNow() // see Recover
 	s.startChooserWatch(proc.debugPort)
 	log.Printf("[cobrowse] re-adopted container session %s (generation %d)", rec.ID, s.generation)
 	m.startEgressSweep()

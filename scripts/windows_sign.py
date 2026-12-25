@@ -47,6 +47,8 @@ TOKEN_HOST = 'https://login.microsoftonline.com'
 EXPIRY_WARNING_DAYS = 30
 
 ZIP_MEMBERS = ('citadel.exe', 'citadel-start.exe')
+DESKTOP_MEMBER = 'citadel-desktop.exe'
+MACHINE_AMD64 = 0x8664
 MAX_PE = 512 << 20
 MAX_SIGNATURE = 1 << 20
 
@@ -330,6 +332,13 @@ def pe_certificate_table(source, size):
     return offset, length
 
 
+def pe_machine(source):
+    """COFF machine of a file pe_certificate_table already accepted."""
+    source.seek(0x3c)
+    source.seek(struct.unpack('<I', source.read(4))[0] + 4)
+    return struct.unpack('<H', source.read(2))[0]
+
+
 def _slash_rdns(value):
     """osslsigncode name form: /C=US/O=Example/CN=Name."""
     return re.findall(r'/([A-Za-z0-9.]+)=([^/]*)', value)
@@ -413,9 +422,10 @@ class Signer:
         self._jar, self._trust, self._environ = jar, trust, environ
         self._transport = transport
 
-    def sign_assets(self, runner, directory, tag, archives, installers):
+    def sign_assets(self, runner, directory, tag, archives, installers, desktop_sha256):
         """Sign and verify every PE; rewrite the assets in place.
 
+        `desktop_sha256` is the unsigned desktop app digest from the CI receipt.
         Returns {asset: {'files': {member: row}}}. The caller owns digests,
         receipts and remote replacement.
         """
@@ -435,7 +445,7 @@ class Signer:
                 results[archive_name] = {'files': archive_rows}
                 results[installer_name] = {'files': self._installer(
                     runner, directory, tag, archive_name, installer_name,
-                    archive_rows, work, jar, signing_env, plain_env)}
+                    archive_rows, desktop_sha256, work, jar, signing_env, plain_env)}
         return results
 
     def _sign_and_verify(self, runner, path, work, jar, signing_env, plain_env):
@@ -488,7 +498,7 @@ class Signer:
         return signer_from_certificates(text, signer)
 
     def _installer(self, runner, directory, tag, archive_name, installer_name,
-                   archive_rows, work, jar, signing_env, plain_env):
+                   archive_rows, desktop_sha256, work, jar, signing_env, plain_env):
         original = directory / installer_name
         with original.open('rb') as source:
             require(pe_certificate_table(source, original.stat().st_size) is None,
@@ -507,6 +517,20 @@ class Signer:
         require(sha256_file(signed_cli) == archive_rows['citadel.exe']['signed_sha256'],
                 'Windows installer source differs from signed archive')
 
+        inputs = [f'-DSOURCE_EXE={signed_cli}', f'-DVERSION={tag[1:]}']
+        embedded = {'citadel.exe': archive_rows['citadel.exe']}
+        if arch == 'amd64':
+            # The draft setup is bound to the CI manifest, so the app inside it
+            # is the original even after the CI artifact has expired.
+            desktop = self._extract(runner, original, folder / 'unsigned',
+                                    [DESKTOP_MEMBER], plain_env) / DESKTOP_MEMBER
+            require(desktop.is_file() and 0 < desktop.stat().st_size <= MAX_PE
+                    and sha256_file(desktop) == desktop_sha256,
+                    'Windows setup app differs from the CI receipt')
+            embedded[DESKTOP_MEMBER] = self._sign_and_verify(
+                runner, desktop, work, jar, signing_env, plain_env)
+            inputs.append(f'-DDESKTOP_EXE={desktop}')
+
         nsis_temp = folder / 'nsis-temp'
         nsis_temp.mkdir()
         # NSIS inserts its temporary path into the finalize command. Refuse
@@ -518,30 +542,22 @@ class Signer:
         build_env = dict(plain_env, TMPDIR=str(nsis_temp), CITADEL_NSIS_EXPORT=str(uninstaller))
         runner.run([
             self._tools['makensis'], '-V2', f'-DOUTPUT_FILE={export_setup}',
-            f'-DSOURCE_EXE={signed_cli}', f'-DVERSION={tag[1:]}',
-            '-DEXPORT_UNINSTALLER', 'windows/installer.nsi',
+            *inputs, '-DEXPORT_UNINSTALLER', 'windows/installer.nsi',
         ], env=build_env, timeout=300)
         require(uninstaller.is_file(), 'NSIS did not export its uninstaller')
-        uninstaller_row = self._sign_and_verify(
+        embedded['Uninstall.exe'] = self._sign_and_verify(
             runner, uninstaller, work, jar, signing_env, plain_env)
 
         setup = folder / 'setup.exe'
         runner.run([
             self._tools['makensis'], '-V2', f'-DOUTPUT_FILE={setup}',
-            f'-DSOURCE_EXE={signed_cli}', f'-DVERSION={tag[1:]}',
-            f'-DSIGNED_UNINSTALLER={uninstaller}', 'windows/installer.nsi',
+            *inputs, f'-DSIGNED_UNINSTALLER={uninstaller}', 'windows/installer.nsi',
         ], env=dict(plain_env, TMPDIR=str(nsis_temp)), timeout=300)
         setup_row = self._sign_and_verify(
             runner, setup, work, jar, signing_env, plain_env)
 
-        extracted = folder / 'extracted'
-        extracted.mkdir()
-        runner.run([
-            self._tools['7z'], 'e', '-y', f'-o{extracted}', str(setup),
-            'citadel.exe', 'Uninstall.exe',
-        ], env=plain_env, timeout=300)
-        for member, row in (('citadel.exe', archive_rows['citadel.exe']),
-                            ('Uninstall.exe', uninstaller_row)):
+        extracted = self._extract(runner, setup, folder / 'extracted', list(embedded), plain_env)
+        for member, row in embedded.items():
             path = extracted / member
             require(path.is_file() and 0 < path.stat().st_size <= MAX_PE
                     and sha256_file(path) == row['signed_sha256'],
@@ -549,8 +565,13 @@ class Signer:
             require(self._verify(runner, path, work, plain_env) == row['signer_subject'],
                     'Windows setup executable signer differs')
         _install(setup, directory / installer_name)
-        return {installer_name: setup_row, 'citadel.exe': archive_rows['citadel.exe'],
-                'Uninstall.exe': uninstaller_row}
+        return {installer_name: setup_row, **embedded}
+
+    def _extract(self, runner, setup, target, members, plain_env):
+        target.mkdir()
+        runner.run([self._tools['7z'], 'e', '-y', f'-o{target}', str(setup), *members],
+                   env=plain_env, timeout=300)
+        return target
 
     def _archive(self, runner, path, work, jar, signing_env, plain_env):
         folder = work / 'archive'

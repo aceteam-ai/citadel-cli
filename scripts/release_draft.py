@@ -40,8 +40,12 @@ APPLE_ATTESTATION = 'macos-stage-a.json.sig'
 APPLE_RECEIPT_VERSION = 2
 PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
 WINDOWS_RECEIPT = 'windows-stage.json'
-WINDOWS_RECEIPT_VERSION = 2
+WINDOWS_RECEIPT_VERSION = 3
 RECEIPTS = (APPLE_RECEIPT, WINDOWS_RECEIPT)
+# The windows-desktop job of the CI run named in the receipt uploads this. Only
+# the amd64 setup carries the app; the arm64 setup stays CLI-only.
+DESKTOP_ARTIFACT = 'citadel-desktop-windows-amd64'
+MAX_DESKTOP = 128 << 20
 PLATFORMS = (
     'linux_amd64',
     'linux_arm64',
@@ -211,14 +215,15 @@ class Runner:
         ).strip()
 
     def download(self, asset_id, path, size):
-        # Download immutable asset IDs with an independent byte/time bound.
-        argv = [
-            'gh',
-            'api',
-            f'repos/{REPO}/releases/assets/{asset_id}',
-            '-H',
-            'Accept: application/octet-stream',
-        ]
+        self.stream([f'repos/{REPO}/releases/assets/{asset_id}',
+                     '-H', 'Accept: application/octet-stream'], path, size)
+
+    def download_artifact(self, artifact_id, path, size):
+        self.stream([f'repos/{REPO}/actions/artifacts/{artifact_id}/zip'], path, size)
+
+    def stream(self, request, path, size):
+        # Download immutable IDs with an independent byte/time bound.
+        argv = ['gh', 'api', *request]
         process = subprocess.Popen(
             argv, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
@@ -498,7 +503,58 @@ def require_tag_at(runner, tag, source):
     )
 
 
-def build_archives(runner, tag, directory):
+def run_artifact(runner, run_id, name, limit, label):
+    """Return the one unexpired artifact of that name from exactly this run."""
+    catalog = runner.api(f'actions/runs/{run_id}/artifacts?per_page=100')
+    require(isinstance(catalog, dict) and type(catalog.get('total_count')) is int
+            and isinstance(catalog.get('artifacts'), list)
+            and catalog['total_count'] == len(catalog['artifacts']) <= 100,
+            f'{label} artifact inventory refused')
+    matches = [item for item in catalog['artifacts']
+               if isinstance(item, dict) and item.get('name') == name]
+    require(len(matches) == 1 and matches[0].get('expired') is False
+            and type(matches[0].get('size_in_bytes')) is int
+            and 0 < matches[0]['size_in_bytes'] <= limit,
+            f'{label} artifact is missing or oversized')
+    return matches[0]
+
+
+def fetch_desktop_app(runner, commit, ci_run, branch, directory):
+    """Fetch the unsigned desktop app the approved CI run built from this commit.
+
+    The caller has already bound `ci_run` to the source (ci_identity). The
+    artifact must name that same run, commit and branch, is downloaded by its
+    immutable ID, and must match the digest the forge recorded at upload.
+    """
+    item = run_artifact(runner, ci_run, DESKTOP_ARTIFACT, MAX_DESKTOP, 'CI desktop app')
+    origin = item.get('workflow_run')
+    require(isinstance(origin, dict) and origin.get('id') == int(ci_run)
+            and origin.get('head_sha') == commit and origin.get('head_branch') == branch
+            and type(item.get('id')) is int,
+            'CI desktop app artifact does not match the approved source')
+    bundle, app = directory / 'desktop-app.zip', directory / windows.DESKTOP_MEMBER
+    runner.download_artifact(item['id'], bundle, item['size_in_bytes'])
+    require(item.get('digest') == 'sha256:' + digest(bundle),
+            'CI desktop app artifact digest mismatch')
+    try:
+        with zipfile.ZipFile(bundle) as archive:
+            infos = archive.infolist()
+            require([i.filename for i in infos] == [windows.DESKTOP_MEMBER]
+                    and 0 < infos[0].file_size <= MAX_DESKTOP,
+                    'CI desktop app artifact has unexpected files')
+            with archive.open(infos[0]) as source, app.open('xb') as output:
+                # zipfile stops at the declared size and checks the CRC.
+                shutil.copyfileobj(source, output, 65536)
+        with app.open('rb') as source:
+            require(windows.pe_certificate_table(source, app.stat().st_size) is None
+                    and windows.pe_machine(source) == windows.MACHINE_AMD64,
+                    'CI desktop app is not an unsigned amd64 executable')
+    except (zipfile.BadZipFile, windows.Refused):
+        raise Refused('CI desktop app artifact is invalid') from None
+    return app
+
+
+def build_archives(runner, tag, directory, desktop):
     names = archive_names(tag)
     # Same gentle Go limits as release.sh, plus the CI container's hard CPU cap.
     environment = dict(os.environ, GOMAXPROCS='4', GOFLAGS='-p=4', CGO_ENABLED='0')
@@ -533,7 +589,9 @@ def build_archives(runner, tag, directory):
                 runner.run([
                     'makensis', '-V2', f'-DOUTPUT_FILE={setup}',
                     f'-DSOURCE_EXE={temporary / "citadel.exe"}',
-                    f'-DVERSION={tag[1:]}', 'windows/installer.nsi',
+                    f'-DVERSION={tag[1:]}',
+                    *([f'-DDESKTOP_EXE={desktop}'] if arch == 'amd64' else []),
+                    'windows/installer.nsi',
                 ], timeout=300)
             else:
                 with tarfile.open(destination, 'w:gz') as archive:
@@ -627,7 +685,11 @@ def ci_draft(runner, commit, ci_run, run_id):
     require_tag_absent(runner, tag)
     with tempfile.TemporaryDirectory(prefix='citadel-release-') as temporary:
         directory = pathlib.Path(temporary)
-        build_archives(runner, tag, directory)
+        staging = directory / 'desktop'
+        staging.mkdir(mode=0o700)
+        desktop = fetch_desktop_app(runner, commit, ci_run, branch, staging)
+        desktop_digest = digest(desktop)
+        build_archives(runner, tag, directory, desktop)
         require(
             clean_release_branch(runner, tag) == commit,
             f'{branch} moved during the build; draft refused',
@@ -647,6 +709,7 @@ def ci_draft(runner, commit, ci_run, run_id):
             'ci_run': int(ci_run),
             'pr': pr,
             'checksums_sha256': digest(directory / 'checksums.txt'),
+            'desktop_app_sha256': desktop_digest,
         }
         notes = directory / 'notes.txt'
         protocol_source = (runner.root / 'internal/protocol/protocol.go').read_text()
@@ -803,9 +866,11 @@ def receipt_from(text):
     require(len(rows) == 1, 'expected one CI draft receipt')
     receipt = json.loads(rows[0])
     require(
-        set(receipt) == {'tag', 'commit', 'run_id', 'ci_run', 'pr', 'checksums_sha256'}
+        set(receipt) == {'tag', 'commit', 'run_id', 'ci_run', 'pr', 'checksums_sha256',
+                         'desktop_app_sha256'}
         and re.fullmatch('[0-9a-f]{40}', receipt['commit'])
         and re.fullmatch('[0-9a-f]{64}', receipt['checksums_sha256'])
+        and re.fullmatch('[0-9a-f]{64}', receipt['desktop_app_sha256'])
         and all(
             type(receipt[k]) is int and receipt[k] > 0
             for k in ('run_id', 'ci_run', 'pr')
@@ -1077,17 +1142,8 @@ def verify_ci_darwin_binding(runner, directory, tag, ci_receipt, record):
     team = pinned_apple_team_id()
     require(all(row['team_id'] == team for row in record['darwin'].values()),
             'Darwin signing team differs from local pin')
-    catalog = runner.api(f'actions/runs/{ci_receipt["run_id"]}/artifacts?per_page=100')
-    require(isinstance(catalog, dict) and type(catalog.get('total_count')) is int
-            and isinstance(catalog.get('artifacts'), list)
-            and catalog['total_count'] == len(catalog['artifacts']) <= 100,
-            'CI Darwin artifact inventory refused')
-    matches = [item for item in catalog['artifacts']
-               if isinstance(item, dict) and item.get('name') == CI_DARWIN_ARTIFACT]
-    require(len(matches) == 1 and matches[0].get('expired') is False
-            and type(matches[0].get('size_in_bytes')) is int
-            and 0 < matches[0]['size_in_bytes'] <= 2 * MAX_ARCHIVE + (1 << 20),
-            'CI Darwin artifact is missing or oversized')
+    run_artifact(runner, ci_receipt['run_id'], CI_DARWIN_ARTIFACT,
+                 2 * MAX_ARCHIVE + (1 << 20), 'CI Darwin')
     originals = directory / 'ci-darwin-originals'
     originals.mkdir(mode=0o700)
     runner.run(['gh', 'run', 'download', str(ci_receipt['run_id']),
@@ -1199,6 +1255,8 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
         require(digest(directory / name) == entry['new_sha256'], 'Windows stage asset digest mismatch')
         zipped = name.endswith('.zip')
         members = list(windows.ZIP_MEMBERS) if zipped else [name, 'citadel.exe', 'Uninstall.exe']
+        if name.endswith('_windows_amd64_setup.exe'):
+            members.append(windows.DESKTOP_MEMBER)
         require(set(entry['files']) == set(members), 'invalid Windows stage file set')
         for member in members:
             row = entry['files'][member]
@@ -1238,6 +1296,9 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
             require(entry['files']['citadel.exe']
                     == record['windows'][archive_name]['files']['citadel.exe'],
                     'Windows setup binary differs from the signed archive')
+            require(arch != 'amd64' or entry['files'][windows.DESKTOP_MEMBER]['unsigned_sha256']
+                    == ci_receipt['desktop_app_sha256'],
+                    'Windows setup app differs from the CI build')
             with (directory / name).open('rb') as setup:
                 require(windows.pe_certificate_table(setup, (directory / name).stat().st_size) is not None,
                         'Windows stage setup carries no Authenticode signature')
@@ -1406,7 +1467,8 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         if windows_stage is not None:
             rows = windows_stage.sign_assets(
                 runner, directory, tag,
-                [n for n in windows_asset_names(tag) if n.endswith('.zip')], installer_names(tag))
+                [n for n in windows_asset_names(tag) if n.endswith('.zip')], installer_names(tag),
+                receipt['desktop_app_sha256'])
             for name in windows_asset_names(tag):
                 rows[name].update(old_sha256=originals[name], new_sha256=digest(directory / name))
             record = {'version': WINDOWS_RECEIPT_VERSION, 'tag': tag, 'commit': source,

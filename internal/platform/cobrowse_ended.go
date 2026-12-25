@@ -118,6 +118,7 @@ func PrepareSelfRestart(reason, detail string) {
 //     so a surviving one would let a second session open the same profile.
 //   - Public-only and download-deny sessions are stopped on every OS: their
 //     policy watchers run in this process and cannot protect a surviving browser.
+//   - Pipe sessions are stopped on every OS: the pipe ends with this process.
 //   - Where adoption is unsupported every session is stopped cleanly.
 //   - Other sessions are left running with their record stamped with the reason
 //     they will end for if they do not survive.
@@ -133,7 +134,7 @@ func (m *CobrowseSessionManager) prepareSelfRestart(reason, detail string) {
 	for _, s := range all {
 		s.mu.Lock()
 		// Policy watchers die with this process, so their sessions must stop.
-		stop := !adoptionSupported || s.persistent || s.encProfile != nil || s.egress != "" || s.downloadDeny
+		stop := !adoptionSupported || s.persistent || s.encProfile != nil || s.egress != "" || s.downloadDeny || s.proc.overPipe()
 		s.mu.Unlock()
 		if !stop {
 			_ = m.MarkSessionEnding(s, reason, detail)

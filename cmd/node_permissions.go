@@ -53,6 +53,8 @@ func savePermissionsChecked(dir string, p *config.Permissions) error {
 	next.Streams = cur.Streams
 	// And for ComputerUse: only `citadel permission computer-use` changes it.
 	next.ComputerUse = cur.ComputerUse
+	// And for WorkspaceUncappedDisk: only its own local command changes it.
+	next.WorkspaceUncappedDisk = cur.WorkspaceUncappedDisk
 	return config.SavePermissions(dir, &next)
 }
 

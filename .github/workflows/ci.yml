@@ -142,7 +142,7 @@ jobs:
     name: Build + Test
     runs-on: ubuntu-latest
     if: always()
-    needs: [check, test, macos-cobrowse]
+    needs: [check, test, macos-cobrowse, workspace-quota]
     steps:
       - name: All build and test jobs succeeded
         env:
@@ -155,6 +155,31 @@ jobs:
               exit 1
             fi
           done
+
+  # A GPU workspace's disk limit against real engines (citadel-cli#2505): a
+  # write past the limit fails in the container, the host keeps its space, and
+  # an engine that cannot enforce the limit is refused with the reason.
+  workspace-quota:
+    name: Workspace disk quota (runtime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install XFS tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xfsprogs
+
+      - name: Quota enforcement and refusal
+        run: ./scripts/workspace-quota-runtime-fixture.sh
 
   # macOS co-browse gate (citadel-cli#1903, #1909). Runs the darwin-tagged
   # host-runner, session-dir and local-mode tests on GitHub-hosted macos-latest.
@@ -696,9 +721,9 @@ jobs:
             exit 1
           fi
 
-  # This executable is an unsigned preview. The release installer binds it to
-  # the CLI in a later slice. Run on every main push so a version-only release
-  # draft still has a same-run app artifact for that future binding.
+  # The release draft fetches this unsigned executable from this exact run and
+  # packs it into the amd64 setup (scripts/release_draft.py, fetch_desktop_app).
+  # Build it on every push, so a version-only release commit still has one.
   windows-desktop:
     name: Windows desktop app
     runs-on: windows-latest
@@ -718,6 +743,8 @@ jobs:
           filters: |
             desktop:
               - 'desktop/**'
+              - 'windows/**'
+              - 'scripts/test-windows-app-setup.ps1'
               - '.github/workflows/ci.yml'
 
       - name: Set up Node
@@ -764,7 +791,25 @@ jobs:
           if ((Get-Item $app).Length -eq 0) { throw 'Empty desktop executable' }
           if (Test-Path 'desktop/src-tauri/target/release/bundle') { throw 'Unexpected Tauri installer bundle' }
 
-      - name: Upload unsigned desktop preview
+      - name: Set up Go
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup installs, closes and removes the app
+        if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS install failed' }
+          go build -o citadel-setup-test.exe ./cmd/citadel
+          if ($LASTEXITCODE -ne 0) { throw 'CLI build failed' }
+          ./scripts/test-windows-app-setup.ps1 -App desktop/src-tauri/target/release/citadel-desktop.exe -Cli citadel-setup-test.exe
+
+      - name: Upload unsigned desktop app
         if: github.event_name == 'push' || steps.changes.outputs.desktop == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

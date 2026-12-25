@@ -452,6 +452,21 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 	if limitsErr := rt.PreflightLimitControllers(requiredControllers...); limitsErr != nil {
 		return fmt.Errorf("cannot start %s: %w", serviceName, limitsErr)
 	}
+	if err := rt.PreflightNetworkNone(composeFilePath); err != nil {
+		return fmt.Errorf("cannot start %s: %w", serviceName, err)
+	}
+
+	// A public workspace needs a live node guard and its helper around the
+	// compose up. begin rewrites the installed file, so it runs before any copy.
+	if isWorkspaceName(serviceName) {
+		finishEgress, egressErr := nodeWorkspaceEgress.begin(composeFilePath, rt, func() error {
+			return stopServiceByCompose(composeFilePath, false)
+		})
+		if egressErr != nil {
+			return fmt.Errorf("cannot start %s: %w", serviceName, egressErr)
+		}
+		defer func() { retErr = finishEgress(retErr) }()
+	}
 
 	// Podman consumes NVIDIA devices through CDI rather than Docker's --gpus /
 	// deploy reservation vocabulary. Rewrite a private temporary copy and leave

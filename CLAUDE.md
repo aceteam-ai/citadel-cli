@@ -94,6 +94,21 @@ readiness route choice and `guest.screenshot` the saved image rules; the package
 config dir, cmd injects it. It runs no model and no container, and does not dial-filter own or
 hypervisor addresses yet (S7.3). Tests: `internal/computeruse/target_test.go`, `cmd/computer_use_test.go`.
 
+`cmd.decideWorkspaceDisk` (`cmd/workspace_quota.go`, citadel-cli#2505) owns whether a GPU workspace volume is
+capped, refused or uncapped. It asks the engine to create a throwaway volume with the cap
+(`probeWorkspaceVolume`) rather than inspecting the host filesystem, because only the engine knows where its
+volumes live and whether it may set project quotas. It runs before any teardown, so a refused update leaves the
+installed workspace running. The uncapped opt-in is `workspace_uncapped_disk`, local only
+(`citadel permission workspace-uncapped-disk` is its only writer, `savePermissionsChecked` keeps it): never read it
+from an assignment's config, which a tenant may influence. It never removes a cap the engine can enforce, and
+`workspaceDisk.validate` refuses the zero value. A project quota alone does not bind a tenant: a file's owner may move
+it to another project, so a capped workspace also needs `workspaceSeccompProfile`, the vendored engine default with
+the `workspaceDeniedIoctls` removed. Podman takes that profile through Docker Compose only from
+`minWorkspaceCapPodman` on, so `workspaceSeccompSupport` counts an older one, or an unreadable version, as unable to
+enforce the cap; never drop the seccomp option to make such a workspace start. Review that list if `browserruntime.SeccompProfileJSON` is updated to allow
+`file_setattr`. The Workspace disk quota CI job runs `scripts/workspace-quota-runtime-fixture.sh`, which proves both
+the cap and the refusal.
+
 `streamserve.Run` (`internal/stream/serve`) owns the stream host behind `citadel stream serve`
 (#1353): `LoadDefinitions` decides which local definitions load (digest, this node's own org and
 fabric node id, the `stream.yaml` allowlist via `config.LoadStreamSettingsStrict`, a pinned local
@@ -395,6 +410,42 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`CobrowseSessionManager.ConsoleRead` owns `action=console_read` (status `console_capture`,
+`platform.ConsoleCaptureV1`, citadel-cli#2659). `cobrowseSession.watchConsole` starts and stops with the
+chooser watcher and keeps one connection per page; `consoleTargets` decides which pages to follow. A followed
+page can navigate anywhere, so `followConsole` decides recording per document: `mainDocument` names it before
+any of its events arrive and `consoleAdmits` answers before more is read, so a refused page or a browser sign-in
+page is never recorded, replayed events included. `targetSet.judge` is the one policy verdict, shared with `sync`. `consoleRing` is the only store: memory only, bounded, closed
+at session end. Its text is page content, so never log it or add it to the registry record. A new connection
+makes the browser replay a page's earlier events: `consoleCursor` drops the ones already recorded and
+`consoleRing.dropUntilNow` those printed while a human drove or before a re-adoption. Replayed events also come
+without object previews: `consoleQueue` asks the page for them and keeps the entries in order. `since_seq` is
+inclusive, so a caller passes back `next_seq`. Tests: `internal/platform/cobrowse_console*_test.go`.
+
+`CobrowseSessionManager.Snapshot` owns the visible-page read (`action=snapshot`, status `snapshot`,
+`platform.SnapshotV1`, `docs/cobrowse-snapshot.md`). `perceivableTextScript` decides which text a person
+could see and fails closed: `unsure` names the effects that withhold text, and `layerOf` and `grounds` trust a
+background only where it is certainly painted, otherwise the text must be readable with and without it. Add a
+new CSS effect there with a fixture case. Reuse the script for any
+new page read an agent gets, and do not return ids, classes or tag names, which are page-chosen text nobody
+sees. Field contents are never walked, so no value can leak through a name. `readMainFrame` is the shared
+isolated-world read with the page and driver fence after every await; `FormSchema` uses it too. The bounds
+are enforced in the page and again in `decodePageNodes`. `FindText` (`action=find_text`, status `find_text`,
+`platform.FindTextV1`) runs the same walk with a filter, so it can never match withheld text. `extract` and `page_text` do not use this filter
+yet (#2518). `runSnapshotRealBrowser` pins the hidden-text cases on Linux and Windows.
+
+`CobrowseSessionManager.SetDevice` owns `action=set_device` (status `device` and `device_presets`,
+`platform.DevicePresetsV1`, citadel-cli#2658): `devicePresets` is the fixed table and `desktop` clears all
+emulation, an explicit viewport included. A preset and `set_viewport` share one `emulation` value and one
+retained connection (`attachEmulation`), because Chrome ends an override when the connection that set it closes;
+each replaces the other, and `restoreEmulation` reapplies it after re-adoption. It belongs to one page:
+`deviceLocked` reports `desktop` while a popup is active. The page is not reloaded.
+`ScreenshotFullPage` owns `full_page: true` and `fullPageScale` its size bounds. `captureFullPage` must run on the
+retained connection when the page is emulated: a clipped capture from any other connection silently ends the
+emulation. It must also be the page `ScreenshotFullPage` masked and measured, so `emulationFor` always compares
+page URLs, untracked sessions included. Coordinates for click and scroll are in the status `viewport`, which on a page without a mobile
+viewport tag is wider than the image. `TestCobrowseRealBrowserDevicePresets` pins it on Linux and Windows.
+
 `platform.networkCapture` owns a guarded session's request log (`action=network_read`, status `network_capture`,
 `platform.NetworkCaptureV1`): it is fed from the effect watcher's read loop, on the `Network.enable` that guard
 already sends, so a session without a running effect guard has no capture and does not report the capability
@@ -452,6 +503,14 @@ distinguishable from an exit. `Manager.resumeRefusal` blocks an unattended start
 session's conversation. `declaredsession.Report` is the only projection of these sessions that leaves
 the node (heartbeat `declared_sessions`): add a field there only if it cannot carry argv, a path, an
 environment value or console output. See `docs/declared-session-reconcile.md`.
+
+`TargetProbe.Frame` makes `inspectTargetCachedOn` read the target in the named iframe's own isolated
+world (#2655): `page_url` is then the frame's document, `top_url` the embedding page, and the frame and
+its `loaderId` are bound into the guard token. A frame target is never reported as a safe top-level GET.
+`ClickFrameGuarded` probes by frame id and maps the probed point through `framePagePoint`, before the
+move and again before the press. `framePagePoint` refuses a frame that `affineQuad` rejects (a
+perspective transform) and runs its overlay hit test in an isolated world, because the embedding page
+can replace `elementFromPoint` in its own. The `RealBrowserFrameGuard` tests pin it.
 
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
@@ -596,7 +655,13 @@ IPv6 address is added (`ipv6Slash64s`, for an off-link prefix); a failed route
 read falls back to the masks. Linux reads only the main routing table. Hairpin
 NAT through the router's public IPv4 stays a known gap. The guard refuses
 past `EgressGuardOptions.MaxConns` (503) and closes a tunnel idle for
-`IdleTimeout` (`idleReader`); it has no proxy auth yet. A
+`IdleTimeout` (`idleReader`); it has no proxy auth yet.
+`EgressGuard.HoldTraffic` drains it before `ArmEffectGuard` attaches to a
+running session: it ends admitted work on both the upstream and the browser
+side, so a page that stops reading cannot stall the arm, and waits at most
+`HoldWait`. A hold that fails closes the guard for good (`AllowTraffic` is then
+a no-op) and `ArmEffectGuard` stops the session (`TestHoldTraffic*`,
+`TestArmEffectGuardFailureEndsTheSession`). A
 proxied browser also gets `--disable-extensions`, `--disable-quic`,
 `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` and BOTH
 WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`
@@ -627,9 +692,9 @@ turns it off locally. `TestEgress*` in `internal/platform` and the
 separate document-level host policy that sits above this address floor.
 
 `platform.targetSet` owns a session's open pages (S15, aceteam#13503): popups
-and new tabs. It is local mode only: a manager opts in with
-`EnableTargetTracking`; the node-wide manager does not, and its status, actions
-and stream are unchanged. `reconcileTargets` is the pure rule: a page becomes
+and new tabs. A manager opts in with `EnableTargetTracking`;
+both local mode and the node-wide manager (`newNodeCobrowseSessionManager`) do,
+so tracking never identifies local mode. `reconcileTargets` is the pure rule: a page becomes
 active only when the browser reports (`Target.getTargets` openerId; `/json` has
 no opener) that the active page opened it, a page opened by a background tab
 stays listed until the user picks it, and a closing page returns to the most
@@ -862,13 +927,15 @@ table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whe
 under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
 Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
 
-`platform.profilePipeRequired` decides whether a saved-profile session is driven over a private pipe
+`platform.pipeRequiredFor` decides whether a session is driven over a private pipe: one with a
+saved profile, or any session of a manager marked with `EnableLocalMode` (#1584). Page tracking is not that
+signal, because the node-wide manager tracks pages too. The pipe is used
 instead of a loopback TCP port (citadel-cli#2597, Linux only so far). `cdppipe.Broker` owns the pipe and
 serves the usual `/json` and `/devtools` endpoints in memory, so co-browse code still takes an int
 "debug port": a value for which `cdppipe.IsHandle` is true is a broker, is above every TCP port, and is
 reachable only through `cdppipe.DialContext`. New code that dials CDP must use `cdppipe.Dialer` or
-`cdppipe.Transport`, or it fails on a saved profile. There is no TCP fallback: such a session never runs in
-the container and never detaches, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
+`cdppipe.Transport`, or it fails on a pipe session. There is no TCP fallback: such a session never runs in
+the container and never detaches, `prepareSelfRestart` stops it, its registry record holds no port and is never adopted, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
 `pipeBrowserBinary` starts the browser executable itself because launcher scripts leak the pipe to helpers.
 The browser exits when the pipe closes. `platform.ProfileIsolation` stays `none` until the browser also
 runs as its own user: a process of the node's user can still read the working dir. Root is out of scope.
@@ -933,6 +1000,17 @@ before any patch exists, `restoreLocks` puts base lock files back before every c
 which excludes a run from `resolved` but not from the record. Tests: `score_*_test.go` (a real
 Go toolchain on synthetic repos, a stand-in `uv` for Python) and `adapter_test.go` (parsers
 pinned to captured output). See `docs/lane-score.md`.
+
+`localmodels.Host` (`internal/localmodels/host.go`, #2153) owns one local model's life for the current OS user, and
+`Host.ServeHTTP` owns admission to its loopback listener: browser headers, then Host, then a key on every route. It
+deliberately does not reuse the gateway's `v1AuthMiddleware`, which admits any loopback caller. The API key is shared
+with agent apps, so `Host.serveControl` needs the separate per-start control token. `localmodels.FindHost` trusts the
+state file only while the PID in it holds the host lock, so a key never goes to a process that took over a dead host's
+port. `cmd.readyModelHost` finds it again before every message, so an open chat never reuses a dead host's address. The host is found only through `cmd.findModelHost`; do not add it to `status.DiscoverLocalEngines`, which feeds
+the mesh gateway, GPU queues and heartbeat: running a model locally must not serve it. `cmd.keepModel` and
+`cmd.startKeptModelHost` own the opt-in return at sign-in, through the worker's one Run entry; `citadel worker stop`
+also stops the host because the Windows installer relies on it to free the binary. Tests: `internal/localmodels` and
+`TestLocalModelsHost*` in `cmd`, which run a real second process over a fake engine (also on windows-latest).
 
 `localaudit.Log` owns the local co-browse audit chain under
 `<local state dir>/cobrowse-audit`, an owner-only dir with one JSONL file per UTC
@@ -1030,6 +1108,19 @@ stand-ins reach the container only through the read-only `agent.toml` that `Writ
 owner-only parent. `RenderAgentConfig` (`render.go`) owns that file: its input has no target, token or guest address,
 and its keys are the ones NVIDIA/NOCA `agent/src/noca_agent/config.py` accepts at the commit named there. Tests:
 `runspec_test.go` (a fake engine behind `Engine.Exec`) and `render_test.go`.
+
+`cmd.workspaceEgress` (`cmd/workspace_egress.go`, citadel-cli#2504) owns a public GPU workspace's only way out.
+The workload always runs with no network: `workspaceCompose` never emits a route, and `workspaceEgress.begin`,
+called from `startServiceForHostMode` around the compose up, starts a held `workspaceproxy.NodeGuard`, adds the
+transport helper to the installed compose file and releases traffic only after the helper's canary arrives. The
+guard decides and dials; the helper only copies bytes. The guard lives in the worker process, so `enable` is called
+once by `runWork` under the single-instance lock and any other process is refused a public start. A start that skips
+`begin` (a raw compose up) leaves the workspace without a network. `close` runs on Stop, Uninstall, a failed start
+and worker exit; `watch` closes a guard whose server died. `listCatalogInstalled` reports a running workspace with
+no live guard or helper as `HealthError`, which makes the reconcile engine start it again and still lets a desired
+stop through (`transitionStep`). `ContainerRuntime.PreflightNetworkNone` refuses any `network_mode: none` compose file on
+podman-compose, which can drop the setting silently; a new compose up site must call it. Tests: `cmd/workspace_egress_test.go` (real guard, fake engine) and
+`TestWorkspaceEgressRuntime`, which only `.github/workflows/workspace-egress.yml` runs, on real engines.
 
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
@@ -1144,6 +1235,17 @@ PATCH of a draft release and restates its tag and target: GitHub renames a draft
 whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_sign.py` owns the Authenticode
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
+
+**Desktop app in the Windows setup.** `windows/installer.nsi` packs
+`citadel-desktop.exe` beside `citadel.exe` when built with `DESKTOP_EXE`, which
+only the amd64 setup is; it stays per-user (`RequestExecutionLevel user`). The
+draft job does not build the app: `release_draft.fetch_desktop_app` takes it from
+the `windows-desktop` job of the CI run named in the receipt, so that job must
+build and upload on every push, never behind a path filter. The Windows stage
+signs the app before it rebuilds the setup. Install and uninstall close a running
+app with `citadel-desktop.exe --quit`; the uninstaller removes a `CitadelDesktop`
+HKCU Run value only when it starts that installation's app, so app sign-in start
+must use that name. `scripts/test-windows-app-setup.ps1` covers this in CI.
 
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
@@ -6828,6 +6930,19 @@ graceful stop is CTRL_BREAK, and `citadel worker stop` asks through
 own the Run value (local drive paths only, no UNC); only `citadel worker
 autostart enable` writes it, and `cmd.enableUserAutostart` refuses an exe this
 user does not own (`update.ExecutableOwnership`).
+
+`cmd.checkNoMachineService` keeps the per-user worker from starting while an
+administrator-installed service is active on the PC, or when that cannot be
+read (#2136). `runWorkLauncher` owns the refusal, so sign-in, the page and the
+desktop tray all get it; `startSetupWorker` checks first to refuse before any
+step. `citadel worker state` (`cmd.collectWorkerState`) is the JSON the desktop
+tray polls. It must stay read-only and make no outbound call:
+`isWorkerStateCommand` skips the startup work in `PersistentPreRun`, and the
+connection comes from the running worker over the owner-only session control
+endpoint, never a new route. `can_resume` applies the setup page's posture rule.
+An app-hosted setup also writes its enrollment stage to the app's private stdout
+pipe after the handshake (`reportSetupProgress`; stage names only, no code or
+link). Tests: `cmd/worker_state_test.go`.
 
 ### Per-user worker on macOS: a LaunchAgent (citadel-cli#1903 M3)
 
