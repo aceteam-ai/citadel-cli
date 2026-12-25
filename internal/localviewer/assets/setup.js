@@ -28,7 +28,7 @@
     setText("dialog-title", title);
     setText("dialog-body", body);
     $("dialog-confirm").textContent = confirm;
-    $("dialog-confirm").className = confirm === "Disconnect" || confirm === "Allow commands" ? "danger" : "primary";
+    $("dialog-confirm").className = ["Disconnect", "Allow commands", "Replace"].includes(confirm) ? "danger" : "primary";
     $("dialog-file").hidden = !path;
     setText("dialog-path", path || "");
     $("dialog-copy").onclick = () => navigator.clipboard.writeText(path || "");
@@ -331,12 +331,15 @@
         const summary = document.createElement("summary"); summary.textContent = "Show settings file"; row._file.appendChild(summary);
         row._path = document.createElement("code"); row._file.appendChild(row._path);
         row._note = document.createElement("p"); row._file.appendChild(row._note);
+        row._reveal = document.createElement("button"); row._reveal.textContent = "Show in folder"; row._file.appendChild(row._reveal);
+        row._revealed = document.createElement("span"); row._file.appendChild(row._revealed);
       }
       setNodeText(row._name, a.title + " ");
       setNodeText(row._state, a.state === "connected" ? "Connected" : "");
       row._button.hidden = a.state === "connected";
       setNodeText(row._button, "Connect");
       row._button.onclick = () => askConnect(a);
+      row._reveal.onclick = () => reveal("app_settings:" + a.name, row._revealed);
       setNodeText(row._path, a.path || "");
       setNodeText(row._note, a.note ? "Citadel isn't sure where this app keeps its settings. Check the file before connecting." : "");
     });
@@ -345,12 +348,31 @@
     syncRows("missing-apps", missing, a => a.name, (row, a) => { if (row.textContent !== a.title) row.textContent = a.title; });
   }
 
-  async function connect(app) {
+  // The server resolves the name; the page never sends a path to open.
+  async function reveal(target, message) {
+    try { await api("POST", "/api/setup/reveal", { confirm: true, target }); setNodeText(message, ""); }
+    catch (e) { setNodeText(message, " " + e.message); }
+  }
+
+  // Replacing a different Citadel entry has its own dialog, and the request
+  // names the shown file a second time.
+  async function askReplace(app) {
+    if (!await ask("Replace the Citadel entry in " + app.title + "?", app.title + " has a different Citadel entry. Citadel will replace it with this copy's. Your other settings stay, and a backup is saved next to the old file.", "Replace", app.path)) return;
+    await connect(app, true);
+  }
+
+  async function connect(app, replace) {
+    $("connect-replace").hidden = true;
     try {
-      const res = await api("POST", "/api/setup/connect/" + encodeURIComponent(app.name), { confirm: true, path: app.path });
+      const res = await api("POST", "/api/setup/connect/" + encodeURIComponent(app.name), replace ?
+        { confirm: true, path: app.path, replace: true, confirm_replace: app.path } : { confirm: true, path: app.path });
       setText("connect-result", res.outcome === "already" ? app.title + " was already connected." :
-        res.outcome === "declined" ? (res.message || app.title + " already has a different Citadel entry. Check its settings file before replacing it.") :
+        res.outcome === "declined" ? app.title + " already has a different Citadel entry, so nothing was changed." :
           "Connected. Restart " + app.title + ", then ask it to browse a site.");
+      if (res.outcome === "declined") {
+        $("connect-replace").hidden = false;
+        $("connect-replace").onclick = () => askReplace(app);
+      }
       await load();
     } catch (e) {
       setText("connect-result", "Could not connect " + app.title + ": " + e.message);
@@ -384,6 +406,7 @@
       renderApps(st.apps);
       renderSessions(st);
       $("generic").value = st.generic_entry || "";
+      $("reveal-logs").hidden = !st.worker;
       setText("setup-version", st.version ? "Version " + st.version : "");
       $("setup-updates").hidden = !st.auto_update;
       $("linux-service").hidden = !/Linux/i.test((typeof navigator === "undefined" ? "" :
@@ -393,6 +416,7 @@
           typeof st.auto_update.enabled !== "boolean" ? "Couldn't read the update setting." :
           st.auto_update.enabled ? "Update automatically: On. A running worker installs signed updates when idle." : "Update automatically: Off.");
         $("setup-updates-off").hidden = !(st.auto_update.available && st.auto_update.enabled);
+        $("setup-updates-on").hidden = !(st.auto_update.available && st.auto_update.enabled === false);
       }
       updateEnrollControls();
       updateStatus();
@@ -537,7 +561,7 @@
       row.className = s.status === "failed" ? "danger" : "";
     });
     $(msgId).textContent = res.message || (res.ok ? (listId === "disconnect-steps" ? "Disconnected. Local mode keeps working." :
-      listId === "setup-updates-steps" ? "Automatic updates are off." :
+      listId === "setup-updates-steps" ? "The update setting is saved." :
         "This PC is available. AceTeam agents can browse public websites on it.") : "Not every step finished. Review the steps below.");
     $(msgId).className = res.ok ? "" : "refused";
   }
@@ -575,6 +599,12 @@
     await runAction("/api/setup/update/disable", $("setup-updates-off"), "setup-updates-steps", "setup-updates-message");
     await load();
   };
+  $("setup-updates-on").onclick = async () => {
+    await runAction("/api/setup/update/enable", $("setup-updates-on"), "setup-updates-steps", "setup-updates-message");
+    await load();
+  };
+  $("reveal-workspace").onclick = () => reveal("workspace", $("reveal-workspace-message"));
+  $("reveal-logs").onclick = () => reveal("log_folder", $("reveal-logs-message"));
   $("disconnect-start").onclick = async () => {
     const ok = await ask("Disconnect this PC from AceTeam?", "AceTeam agents can no longer use this PC. Citadel stops its background worker and won't start at sign-in. Your agent apps and saved logins keep working.", "Disconnect");
     if (!ok) return;

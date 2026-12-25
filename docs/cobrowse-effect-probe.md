@@ -42,6 +42,14 @@ not held, but requests the classifier refuses (ping, reports, non-web
 schemes) stay refused. A timer the agent planted before the handoff can still
 send an ordinary request in that window.
 
+A guarded session also keeps its last finished requests in memory for the
+`network_read` action, and reports `network_capture: network_capture_v1`. The
+log reads the Network events the guard already enables and takes no part in
+its decisions. Unlike held-effect status, an entry has the URL path and the
+query, with credentials replaced on the node before storage; it never has
+headers or bodies. A credential placed in a path segment is not recognized. A
+session without the guard has no such log.
+
 | Browser behavior | Current evidence | Guard eligibility |
 | --- | --- | --- |
 | Existing page target attaches through the browser CDP connection | Linux Chrome real-browser S1 CI passed | S2 real-browser CI pending |
@@ -57,7 +65,7 @@ send an ordinary request in that window.
 | WebSocket and WebTransport | Blocked by URL pattern; creation ends the session | Refused (session ends) |
 | WebRTC relayed through TURN over TLS on port 443 | Rides a proxy CONNECT tunnel that Fetch never sees | Known gap, documented; not held |
 | Prerender and non-web schemes | Unproven | Ineligible |
-| Watcher detach while a request is paused | Unproven | Ineligible |
+| Watcher detach while a request is paused | The `EffectProbeDetachWhilePaused` real-browser probe (Linux and Windows) pauses a click POST, closes only the DevTools connection that paused it, and logs one outcome: `released` (the server got it once), `failed` (the page saw a network error, nothing sent) or `stuck`. It fails on a duplicate delivery or on a page result that contradicts the server. No outcome has been recorded here yet | Ineligible; the guard keeps closing the proxy before it detaches |
 | First iframe and popup document pause to fixture arrival | The opted-in Linux and Windows probe logs each interval; this is a local fixture timing, not a production latency distribution | No eligibility claim from timing alone |
 | Per-request pause latency on ordinary pages | A representative ordinary-form fixture reports 3 scripted inputs and 1 held effect; a per-action model would require 3 decisions. The live platform baseline, production latency and prompt-rate distribution remain unmeasured | Ineligible pending broader measurements |
 

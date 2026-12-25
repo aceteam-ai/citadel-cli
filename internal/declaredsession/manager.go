@@ -26,11 +26,16 @@ type ManagedStatus struct {
 	Classification string `json:"classification"`
 	State          State  `json:"state"`
 	StopMarker     bool   `json:"stop_marker"`
+	// Live is set only for an authenticated holder in its verified scope.
+	Live bool `json:"live"`
+	// Viewers is nil when the holder is not live or predates the count.
+	Viewers *int `json:"viewers,omitempty"`
 }
 
 type managerPeer interface {
 	Hello() Hello
 	Status(context.Context) (State, error)
+	Viewers(context.Context) (int, error)
 	Stop(context.Context, string) error
 	PrepareRestart(context.Context, string) error
 	Close() error
@@ -173,7 +178,10 @@ func (m *Manager) observe(ctx context.Context, declaration Declaration, session 
 			defer peer.Close()
 			live, liveErr := peer.Status(ctx)
 			if liveErr == nil && haveState && sameHolderRecord(stored, peer.Hello(), live, observation) {
-				result.State, result.Classification = live, live.Phase
+				result.State, result.Classification, result.Live = live, live.Phase, true
+				if count, err := peer.Viewers(ctx); err == nil {
+					result.Viewers = &count
+				}
 				if haveMarker {
 					result.Classification = "stopping"
 					if marker.DeclarationRevision != declaration.Revision {
@@ -234,6 +242,14 @@ func (m *Manager) Status(ctx context.Context, name string) (ManagedStatus, error
 	if err != nil {
 		return ManagedStatus{Name: name, Classification: "config_error"}, err
 	}
+	return m.Observe(ctx, declaration)
+}
+
+// Observe classifies one host-process declaration without reading the
+// configuration, so a last good declaration can still be reported while the
+// file on disk does not load.
+func (m *Manager) Observe(ctx context.Context, declaration Declaration) (ManagedStatus, error) {
+	name := declaration.Name
 	session, err := m.store.OpenSession(name, false)
 	if errors.Is(err, os.ErrNotExist) {
 		status, _, err := m.observe(ctx, declaration, nil)

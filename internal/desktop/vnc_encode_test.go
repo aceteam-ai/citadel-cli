@@ -286,6 +286,26 @@ func TestDirtyTilesCoalescesRowRun(t *testing.T) {
 	}
 }
 
+// A change in the partial tile at the right edge (width not a multiple of 64)
+// used to be dropped because the run was never closed.
+func TestDirtyTilesRightEdgePartialTile(t *testing.T) {
+	for _, w := range []int{8, 100, 200} {
+		h := 70
+		frame := makeBGRXFrame(w, h)
+		prev := append([]byte{}, frame...)
+		px, py := w-1, 66
+		frame[(py*w+px)*4] ^= 0xff
+
+		rects := dirtyTiles(prev, frame, w, h)
+		if len(rects) != 1 {
+			t.Fatalf("w=%d: expected 1 dirty rect, got %v", w, rects)
+		}
+		if r := rects[0]; !(image.Point{X: px, Y: py}).In(r) || r.Max.X != w {
+			t.Errorf("w=%d: rect %v does not cover the edge pixel (%d,%d)", w, r, px, py)
+		}
+	}
+}
+
 func TestWriteFramebufferUpdateRectsRawNrects(t *testing.T) {
 	w, h := 64, 64
 	pix := makeBGRXFrame(w, h)

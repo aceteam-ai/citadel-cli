@@ -240,6 +240,21 @@ func TestLocalModelsHostStartStatusUnloadStop(t *testing.T) {
 	}
 }
 
+func TestLocalModelsHostStopsForAnInstaller(t *testing.T) {
+	f := newHostFixture(t)
+	if _, err := runHostCommand(t, localModelsStartCmd, "a.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second call finds nothing to stop
+		if err := stopModelHostForReplace(t.Context(), f.dir, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if localmodels.HostPID(f.dir) != 0 {
+			t.Fatal("the host still runs")
+		}
+	}
+}
+
 func TestLocalModelsHostReplacesAFailedModel(t *testing.T) {
 	f := newHostFixture(t)
 	if _, err := runHostCommand(t, localModelsStartCmd, "broken.gguf"); err != nil {

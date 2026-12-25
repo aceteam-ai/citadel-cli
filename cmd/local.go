@@ -34,7 +34,9 @@ var localMCPCmd = &cobra.Command{
 	Short: "Serve the local tools over MCP (stdio) for an agent on this computer",
 	Long: `Starts a Model Context Protocol server on stdin/stdout that serves only
 Citadel's local tools, including local_cobrowse_*. It never reads an AceTeam API
-key or device token and never contacts AceTeam.
+key or device token and never contacts AceTeam. If "citadel local serve" is
+running for your account, it relays to that process instead, so browser
+sessions survive restarting the agent app.
 
 Point your harness at it with the absolute path to citadel, for example:
   {"mcpServers": {"citadel": {"command": "C:\\Users\\YOU\\AppData\\Local\\Citadel\\citadel.exe", "args": ["local", "mcp"]}}}`,
@@ -128,6 +130,13 @@ var localE2EHook func(*localCobrowseOptions)
 
 func runLocalMCP(cmd *cobra.Command, args []string) error {
 	debugToStderr = true
+	// A running `citadel local serve` owns co-browse for this account: relay to
+	// it so sessions outlive this process. Only "nothing is listening" falls
+	// back to serving in-process; an endpoint another account controls is
+	// refused rather than bypassed or trusted.
+	if relayed, err := relayToLocalServe(os.Stdin, os.Stdout); relayed || err != nil {
+		return err
+	}
 	opts := localCobrowseOptions{ownerDir: localStateDir, viewer: true, nodePermissions: viewerNodePermissions()}
 	if localE2EHook != nil {
 		localE2EHook(&opts)

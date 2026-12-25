@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -81,5 +83,35 @@ func TestLaunchEngineReportsOutOfMemoryOutput(t *testing.T) {
 	var launchErr *EngineLaunchError
 	if !errors.As(err, &launchErr) || !EngineOutOfMemory(launchErr.Log) {
 		t.Fatalf("launch error = %v, want an out-of-memory launch error", err)
+	}
+}
+
+// Another process holds the engine's port and answers its health check while
+// the engine is alive but has not bound yet. It must never see the key.
+func TestLaunchEngineKeepsTheKeyFromAnotherListener(t *testing.T) {
+	t.Setenv("CITADEL_LOCALMODELS_FAKE_ENGINE", "1")
+	t.Setenv("CITADEL_LOCALMODELS_FAKE_ENGINE_NO_BIND", "1")
+	var probes, credentials atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			credentials.Add(1)
+		}
+	}))
+	defer other.Close()
+	old := pickEnginePort
+	pickEnginePort = func() (int, error) { return other.Listener.Addr().(*net.TCPAddr).Port, nil }
+	defer func() { pickEnginePort = old }()
+	spec := fakeEngineSpec(t)
+	spec.Progress = func(int) {}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	engine, err := LaunchEngine(ctx, spec)
+	if err == nil {
+		engine.Stop()
+		t.Fatal("launched an engine that does not own its port")
+	}
+	if probes.Load() == 0 || credentials.Load() != 0 {
+		t.Fatalf("other listener saw %d requests, %d with the key", probes.Load(), credentials.Load())
 	}
 }

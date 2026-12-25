@@ -7,12 +7,10 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/signal"
 	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/aep"
@@ -21,6 +19,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/meetingpolicy"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
+	"github.com/aceteam-ai/citadel-cli/internal/stopsignal"
 	"github.com/aceteam-ai/citadel-cli/internal/usage"
 )
 
@@ -453,7 +452,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	defer cancel()
 
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	stopsignal.Notify(sigs)
+	defer stopsignal.Stop(sigs)
 
 	// Connect to source
 	r.log("info", "Starting Worker (%s)", r.source.Name())

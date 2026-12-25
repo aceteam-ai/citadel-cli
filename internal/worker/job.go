@@ -229,6 +229,7 @@ const (
 	JobTypeFileWriteBytes       = "FILE_WRITE_BYTES"        // Write a file from raw base64-encoded bytes (binary-safe)
 	JobTypeFileFetch            = "FILE_FETCH"              // Stage an exact coordinator capability into the workspace
 	JobTypeObjectPull           = "OBJECT_PULL"             // Stream a private HTTPS object into the workspace
+	JobTypeFileWriteChunk       = "FILE_WRITE_CHUNK"        // Assemble a large file from ordered chunks, then verify and publish it once
 	JobTypeFileEdit             = "FILE_EDIT"               // Edit (string replace) a file in the workspace
 	JobTypeFileList             = "FILE_LIST"               // List directory contents in the workspace
 	JobTypeFileSearch           = "FILE_SEARCH"             // Search for text across files in the workspace
@@ -349,6 +350,7 @@ var allKnownJobTypes = []string{
 	JobTypeFileWriteBytes,
 	JobTypeFileFetch,
 	JobTypeObjectPull,
+	JobTypeFileWriteChunk,
 	JobTypeFileEdit,
 	JobTypeFileList,
 	JobTypeFileSearch,
@@ -474,6 +476,7 @@ var gatedJobTypeReasons = map[string]string{
 	JobTypeFileWriteIfUnchanged: "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileWriteBytes:       "this node has no workspace directory configured",
 	JobTypeFileFetch:            "FILE_FETCH requires supported Linux anonymous staging, a workspace, Files permission and a trusted HTTPS coordinator origin",
+	JobTypeFileWriteChunk:       "FILE_WRITE_CHUNK requires supported Linux create-only staging, a workspace and Files permission",
 	JobTypeObjectPull:           "OBJECT_PULL requires supported Linux anonymous staging, a workspace and Files permission",
 	JobTypeFileEdit:             "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",
 	JobTypeFileList:             "the node's \"files\" permission is disabled (default-deny on a fresh node; enable it with citadel_set_worker_permission)",

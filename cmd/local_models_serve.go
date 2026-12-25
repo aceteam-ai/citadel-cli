@@ -35,24 +35,24 @@ var localModelsServeCmd = &cobra.Command{
 			return err
 		}
 		stateDir := filepath.Join(localStateDir(), "models")
-		engineKeyPath, err := createLocalEngineKey(stateDir)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(engineKeyPath)
-		engineKey, err := os.ReadFile(engineKeyPath)
-		if err != nil {
-			return err
-		}
-		spec := localmodels.EngineLaunchSpec{Server: server, Model: model, Alias: alias,
-			KeyFile: engineKeyPath, Key: strings.TrimSpace(string(engineKey))}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
 		return serveLocalModelHost(ctx, stateDir, alias, localModelsIdleTimeout,
 			func(ctx context.Context, progress func(int)) (*localmodels.RunningEngine, error) {
-				spec := spec
-				spec.Progress = progress
-				return localmodels.LaunchEngine(ctx, spec)
+				// Every launch gets its own key. The engine has read the file
+				// by the time it is ready.
+				keyPath, err := createLocalEngineKey(stateDir)
+				if err != nil {
+					return nil, err
+				}
+				defer os.Remove(keyPath)
+				key, err := os.ReadFile(keyPath)
+				if err != nil {
+					return nil, err
+				}
+				return localmodels.LaunchEngine(ctx, localmodels.EngineLaunchSpec{Server: server,
+					Model: model, Alias: alias, KeyFile: keyPath,
+					Key: strings.TrimSpace(string(key)), Progress: progress})
 			}, cmd.OutOrStdout())
 	},
 }

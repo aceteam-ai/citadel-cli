@@ -38,6 +38,7 @@ const (
 	// citadel process itself.
 	EnvVLLMHost           = "CITADEL_VLLM_HOST"
 	EnvLlamacppHostPort   = "CITADEL_LLAMACPP_HOST_PORT"
+	EnvLlamAmpereHostPort = "CITADEL_LLAMAMPERE_HOST_PORT"
 	EnvVLLMHostPort       = "CITADEL_VLLM_HOST_PORT"
 	EnvExtractionHostPort = "CITADEL_EXTRACTION_HOST_PORT"
 	EnvDiffusersHostPort  = "CITADEL_DIFFUSERS_HOST_PORT"
@@ -250,6 +251,11 @@ const (
 	// kokoro/omnivoice, the service has no auth of its own and its sole consumer
 	// is the co-located citadel worker). CPU-only: no NVIDIA runtime needed.
 	SanottsHostPort = 8219
+	// llamampere: the llama.cpp fork for NVIDIA Ampere (services/compose/
+	// llamampere.yml, citadel-cli#2612). Next free slot in the 8200 block after
+	// basalt's 8220. host 8221 -> container 8080, loopback by default like
+	// llamacpp.
+	LlamAmpereHostPort = 8221
 	// voice-clone: the voice-cloning TTS module (Resemble AI Chatterbox, MIT, the
 	// default; opt-in k2-fsa OmniVoice CC-BY-NC voice design) --
 	// aceteam-ai/citadel-services#28/#29. Next free slot in the 8200 block after
@@ -397,6 +403,7 @@ var ServiceHostPorts = map[string]int{
 	"meeting":         MeetingdHostPort,
 	"meeting-cdp":     MeetingCDPHostPort,
 	"gotenberg":       GotenbergHostPort,
+	"llamampere":      LlamAmpereHostPort,
 	"bonsai":          BonsaiHostPort,
 	"kokoro":          TTSHostPort,
 	"nvr":             FrigateHostPort,
@@ -422,6 +429,7 @@ var serviceHostPortEnv = map[string]string{
 	"meeting":         EnvMeetingdHostPort,
 	"meeting-cdp":     EnvMeetingCDPHostPort,
 	"gotenberg":       EnvGotenbergHostPort,
+	"llamampere":      EnvLlamAmpereHostPort,
 	"bonsai":          EnvBonsaiHostPort,
 	"kokoro":          EnvTTSHostPort,
 	"nvr":             EnvFrigateHostPort,
@@ -561,7 +569,7 @@ const (
 	// host (internal/localmodels.Host). It sits in the 8200 block but is
 	// citadel's own listener, not a module publish. The host falls back to a
 	// free port when this one is taken, so read the live port from its state file.
-	ModelHostPort = 8221
+	ModelHostPort = 8222
 )
 
 // ReservedCitadelPorts is the set of host ports owned by citadel's own
