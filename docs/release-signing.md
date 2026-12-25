@@ -151,7 +151,7 @@ moving and cannot make an in-flight draft unsignable.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
    `scripts/release.sh --draft-status` is read-only: it lists each draft with
-   its stage (`unsigned`, `stage_a_done` or `signed`, from asset names alone)
+   its stage (`unsigned`, `stage_a_done` or `signed`, from uploaded asset names)
    and age, and exits 2 when an `unsigned` draft is two hours old or its age
    cannot be read (`release_draft.draft_status`). The release operator's loop
    runs it and alerts on exit 2; it runs on the release side so the alert still

@@ -1722,17 +1722,18 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
 
 
 STALE_STAGE_A_SECONDS = 2 * 60 * 60
-STATUS_TAG = re.compile(r'v\d+\.\d+\.\d+')
+STATUS_TAG = re.compile(r'v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}')
 STATUS_STALE_EXIT = 2
 
 
 def draft_stage(release):
-    """Classify a draft by its asset names only: no download, no verification.
+    """Classify a draft by uploaded asset names: no download or verification.
 
     A stage A receipt counts only with its attestation, because stage B refuses
     one without the other.
     """
-    names = {a.get('name') for a in release.get('assets') or () if isinstance(a, dict)}
+    names = {a.get('name') for a in release.get('assets') or ()
+             if isinstance(a, dict) and a.get('state') == 'uploaded'}
     if 'checksums.txt.sig' in names:
         return 'signed'
     if APPLE_RECEIPT in names and APPLE_ATTESTATION in names:

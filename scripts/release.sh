@@ -81,7 +81,11 @@ fi
 
 # Read-only draft status: each draft's stage and age. Exits 2 when a draft has
 # gone two hours without stage A, so the operator's loop can alert on it.
-if [[ "${1:-}" == "--draft-status" && "$#" -eq 1 ]]; then
+if [[ "${1:-}" == "--draft-status" ]]; then
+  if [[ "$#" -ne 1 ]]; then
+    echo "Usage: scripts/release.sh --draft-status" >&2
+    exit 1
+  fi
   exec python3 -I -B "$SCRIPT_DIR/release_draft.py" status
 fi
 

@@ -3,7 +3,9 @@
 import datetime
 import importlib.util
 import io
+import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -25,8 +27,8 @@ def draft(tag, age, *extra, is_draft=True, created=None):
     # Classification reads only the stage asset names, so the archive names
     # come from a fixed valid tag even when the test tag is malformed.
     names = release.release_asset_names('v2.300.0') + ['checksums.txt']
-    assets = [{'name': name} for name in names]
-    assets += [{'name': name} for name in extra]
+    assets = [{'name': name, 'state': 'uploaded'} for name in names]
+    assets += [{'name': name, 'state': 'uploaded'} for name in extra]
     return {'tag_name': tag, 'draft': is_draft, 'assets': assets,
             'created_at': created if created is not None else stamp(age)}
 
@@ -83,6 +85,20 @@ class DraftStatusTests(unittest.TestCase):
         self.assertEqual(stale, ['v2.300.0'])
         self.assertIn('stage=unsigned', text)
 
+    def test_incomplete_assets_do_not_complete_a_stage(self):
+        for stage_assets, incomplete in (
+            ((release.APPLE_RECEIPT, release.APPLE_ATTESTATION),
+             release.APPLE_ATTESTATION),
+            (('checksums.txt.sig',), 'checksums.txt.sig'),
+        ):
+            with self.subTest(incomplete=incomplete):
+                item = draft('v2.300.0', datetime.timedelta(hours=3), *stage_assets)
+                next(asset for asset in item['assets']
+                     if asset['name'] == incomplete)['state'] = 'starter'
+                stale, text = self.status([item])
+                self.assertEqual(stale, ['v2.300.0'])
+                self.assertIn('stage=unsigned age=180m STALE_STAGE_A', text)
+
     def test_age_threshold(self):
         just_under = datetime.timedelta(hours=2) - datetime.timedelta(seconds=1)
         at = datetime.timedelta(hours=2)
@@ -112,22 +128,38 @@ class DraftStatusTests(unittest.TestCase):
         self.assertEqual((stale, text), ([], 'no drafts\n'))
 
     def test_remote_tag_is_not_echoed(self):
-        stale, text = self.status([
-            draft('v2.300.0\nALERT: forged', datetime.timedelta(hours=1))])
-        self.assertNotIn('forged', text)
-        self.assertIn('draft <invalid tag> stage=unsigned age=60m\n', text)
-        self.assertEqual(stale, [])
+        for tag in ('v2.300.0\nALERT: forged', 'v2.٣٠٠.0',
+                    'v2.1234567890.0'):
+            with self.subTest(tag=tag):
+                stale, text = self.status([
+                    draft(tag, datetime.timedelta(hours=1))])
+                self.assertNotIn(tag, text)
+                self.assertNotIn('forged', text)
+                self.assertIn('draft <invalid tag> stage=unsigned age=60m\n', text)
+                self.assertEqual(stale, [])
 
     def test_main_exits_two_only_when_stale(self):
-        for releases, code in (
-            ([draft('v2.300.0', datetime.timedelta(minutes=5))], 0),
-            ([draft('v2.300.0', datetime.timedelta(hours=3))], release.STATUS_STALE_EXIT),
+        for age, code in (
+            (datetime.timedelta(minutes=5), 0),
+            (datetime.timedelta(hours=3), release.STATUS_STALE_EXIT),
         ):
+            created = (datetime.datetime.now(datetime.timezone.utc) - age).isoformat()
+            releases = [draft('v2.300.0', age, created=created)]
             fake = FakeAPI(self.root, releases)
             with mock.patch.object(release, 'Runner', return_value=fake), \
                  mock.patch.object(release.sys, 'argv', ['release_draft.py', 'status']), \
                  mock.patch.object(release.sys, 'stdout', io.StringIO()):
                 self.assertEqual(release.main(), code)
+
+    def test_draft_status_rejects_extra_arguments(self):
+        script = pathlib.Path(__file__).with_name('release.sh')
+        env = {**os.environ, 'CITADEL_RELEASE_GENTLE': 'off'}
+        result = subprocess.run(
+            ['bash', str(script), '--draft-status', 'unexpected'],
+            capture_output=True, text=True, check=False, env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('Usage: scripts/release.sh --draft-status', result.stderr)
 
     def test_forge_failure_refuses(self):
         fake = FakeAPI(self.root, {'not': 'a list'})
