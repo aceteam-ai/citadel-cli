@@ -3,6 +3,7 @@ package cobrowseclass
 import (
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -35,10 +36,21 @@ var (
 		regexp.MustCompile(`^\d{4}[ .-]\d{4}[ .-]\d{5}`),
 		regexp.MustCompile(`^\d{13,19}`),
 	}
-	phoneRe = regexp.MustCompile(`^\+\d{1,3}(?:[ .-]\(?\d{1,4}\)?){2,6}|^\(\d{2,3}\)[ .-]?\d{3,4}[ .-]?\d{3,4}|^\d{2}(?:[ .-]\d{2}){4}|^\d{3}[ .-]\d{3}[ .-]\d{4}|^\d{10,11}`)
-	ssnRe   = regexp.MustCompile(`^\d{3}-\d{2}-\d{4}|^\d{3} \d{2} \d{4}|^\d{9}`)
-	sinRe   = regexp.MustCompile(`^\d{3}-\d{3}-\d{3}|^\d{3} \d{3} \d{3}|^\d{9}`)
-	ibanRe  = regexp.MustCompile(`[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]){11,30}`)
+	phoneRes = func() []*regexp.Regexp {
+		out := make([]*regexp.Regexp, 0, 9)
+		// Try each group count separately. A trailing year or ZIP must not
+		// make a valid shorter phone fail shape or boundary checks.
+		for groups := 2; groups <= 6; groups++ {
+			out = append(out, regexp.MustCompile(`^\+\d{1,3}(?:[ .-]\(?\d{1,4}\)?){`+strconv.Itoa(groups)+`}`))
+		}
+		for _, shape := range []string{`^\(\d{2,3}\)[ .-]?\d{3,4}[ .-]?\d{3,4}`, `^\d{2}(?:[ .-]\d{2}){4}`, `^\d{3}[ .-]\d{3}[ .-]\d{4}`, `^\d{10,11}`} {
+			out = append(out, regexp.MustCompile(shape))
+		}
+		return out
+	}()
+	ssnRe  = regexp.MustCompile(`^\d{3}-\d{2}-\d{4}|^\d{3} \d{2} \d{4}|^\d{9}`)
+	sinRe  = regexp.MustCompile(`^\d{3}-\d{3}-\d{3}|^\d{3} \d{3} \d{3}|^\d{9}`)
+	ibanRe = regexp.MustCompile(`^[A-Za-z]{2}\d{2}(?:[ ]?[A-Za-z0-9]){11,30}`)
 )
 
 // DetectValue reports which detectors fire on a field value, sorted and
@@ -62,10 +74,8 @@ func DetectValue(v string) ([]string, error) {
 	if emailRe.MatchString(v) {
 		found[DetectEmail] = true
 	}
-	for _, m := range ibanRe.FindAllString(v, -1) {
-		if ibanAny(m) {
-			found[DetectIBAN] = true
-		}
+	if scanIBANCandidates(v) {
+		found[DetectIBAN] = true
 	}
 	for _, re := range cardRes {
 		if scanNumericCandidates(v, re, func(m string) bool { return luhn(digitsOnly(m)) }) {
@@ -79,8 +89,11 @@ func DetectValue(v string) ([]string, error) {
 	if scanNumericCandidates(v, sinRe, func(m string) bool { return sinValid(digitsOnly(m)) }) {
 		found[DetectSIN] = true
 	}
-	if scanNumericCandidates(v, phoneRe, func(m string) bool { return phoneShape(m, digitsOnly(m)) }) {
-		found[DetectPhone] = true
+	for _, re := range phoneRes {
+		if scanNumericCandidates(v, re, func(m string) bool { return phoneShape(m, digitsOnly(m)) }) {
+			found[DetectPhone] = true
+			break
+		}
 	}
 	out := make([]string, 0, len(found))
 	for _, n := range []string{DetectCard, DetectEmail, DetectIBAN, DetectPhone, DetectSIN, DetectSSN} {
@@ -89,6 +102,25 @@ func DetectValue(v string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// scanIBANCandidates retries each possible country-and-check-digit start.
+// A rejected reference token must not consume a valid IBAN after it.
+func scanIBANCandidates(s string) bool {
+	for i := 0; i+4 <= len(s); i++ {
+		if !asciiLetter(s[i]) || !asciiLetter(s[i+1]) || s[i+2] < '0' || s[i+2] > '9' || s[i+3] < '0' || s[i+3] > '9' {
+			continue
+		}
+		loc := ibanRe.FindStringIndex(s[i:])
+		if loc != nil && loc[0] == 0 && ibanAny(s[i:i+loc[1]]) {
+			return true
+		}
+	}
+	return false
+}
+
+func asciiLetter(b byte) bool {
+	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
 }
 
 // scanNumericCandidates retries each token start, including starts inside a

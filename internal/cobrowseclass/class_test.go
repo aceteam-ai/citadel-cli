@@ -169,6 +169,13 @@ func TestDetectValueAfterRejectedNumericCandidate(t *testing.T) {
 		{"phone with trunk prefix", "+44 (0) 20 7946 0958", DetectPhone},
 		{"phone with parenthesized area", "(020) 7946 0958", DetectPhone},
 		{"phone with local two digit groups", "06 12 34 56 78", DetectPhone},
+		{"international phone then year", "+44 20 7946 0958 2026", DetectPhone},
+		{"international phone then zip", "+44 20 7946 0958 90210", DetectPhone},
+		{"international phone then newline and zip", "+44 20 7946 0958\n90210", DetectPhone},
+		{"short international phone then zip", "+81-3-1234-5678 10001", DetectPhone},
+		{"international two digit groups then zip", "+33 1 42 68 53 00 90210", DetectPhone},
+		{"reference token before iban", "ID00 DE89 3704 0044 0532 0130 00", DetectIBAN},
+		{"reference token before iban on next line", "ID00\nDE89 3704 0044 0532 0130 00", DetectIBAN},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
