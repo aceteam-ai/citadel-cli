@@ -105,3 +105,28 @@ func TestDefaultInterfacePrefixesIncludesLoopback(t *testing.T) {
 	}
 	t.Logf("loopback 127.0.0.1/8 not listed (ok on some hosts): %v", l)
 }
+
+func TestOwnNetNAT64AndMappedPrefixes(t *testing.T) {
+	o := NewOwnNet(fakeIfaces("198.51.100.7/24", "::ffff:203.0.113.7/120"))
+	for _, tc := range []struct {
+		addr string
+		want bool
+	}{
+		{"64:ff9b::c633:6407", true},
+		{"64:ff9b::c633:6409%eth0", true},
+		{"64:ff9b::c633:6501", false},
+		{"203.0.113.9", true},
+		{"203.0.114.9", false},
+	} {
+		if got := o.Contains(netip.MustParseAddr(tc.addr)); got != tc.want {
+			t.Errorf("Contains(%s) = %v, want %v", tc.addr, got, tc.want)
+		}
+	}
+	var absent *OwnNet
+	if !absent.Contains(netip.MustParseAddr("9.9.9.9")) {
+		t.Fatal("nil receiver must fail closed")
+	}
+	if !(&OwnNet{}).Contains(netip.MustParseAddr("9.9.9.9")) {
+		t.Fatal("zero-value receiver must fail closed")
+	}
+}

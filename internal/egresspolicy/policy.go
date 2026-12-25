@@ -39,7 +39,7 @@ func New(o Options) *Policy {
 // this machine's own and not on one of its directly attached networks. When
 // the interface list cannot be read it denies (OwnNet fails closed).
 func (p *Policy) Check(a netip.Addr) error {
-	if !a.IsValid() {
+	if p == nil || p.own == nil || !a.IsValid() {
 		return ErrDenied
 	}
 	a = a.WithZone("")
@@ -67,7 +67,7 @@ func (p *Policy) FilterAnswers(addrs []netip.Addr) []netip.Addr {
 	out := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		if p.Check(a) == nil {
-			out = append(out, a)
+			out = append(out, a.WithZone(""))
 		}
 	}
 	return out

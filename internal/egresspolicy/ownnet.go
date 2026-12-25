@@ -93,13 +93,38 @@ func (o *OwnNet) prefixes() ([]netip.Prefix, bool) {
 // Contains reports whether a equals an interface address or falls inside an
 // interface's on-link prefix. It fails closed when the list is unavailable.
 func (o *OwnNet) Contains(a netip.Addr) bool {
+	if o == nil || o.list == nil || o.now == nil || !a.IsValid() {
+		return true
+	}
 	a = a.Unmap().WithZone("")
 	list, ok := o.prefixes()
 	if !ok {
 		return true
 	}
+	if ownNetContains(list, a) {
+		return true
+	}
+	if nat64.Contains(a) {
+		b := a.As16()
+		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		return ownNetContains(list, v4)
+	}
+	return false
+}
+
+func ownNetContains(list []netip.Prefix, a netip.Addr) bool {
 	for _, p := range list {
+		if !p.IsValid() {
+			continue
+		}
 		ip := p.Addr().Unmap().WithZone("")
+		bits := p.Bits()
+		if p.Addr().Is4In6() {
+			bits -= 96
+			if bits < 0 {
+				bits = 0
+			}
+		}
 		if ip == a {
 			return true
 		}
@@ -110,10 +135,10 @@ func (o *OwnNet) Contains(a netip.Addr) bool {
 		if ip.Is4() {
 			min = minOwnNetBits4
 		}
-		if p.Bits() < min {
+		if bits < min {
 			continue
 		}
-		if netip.PrefixFrom(ip, p.Bits()).Masked().Contains(a) {
+		if netip.PrefixFrom(ip, bits).Masked().Contains(a) {
 			return true
 		}
 	}

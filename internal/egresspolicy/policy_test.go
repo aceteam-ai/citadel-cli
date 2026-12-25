@@ -133,3 +133,28 @@ func BenchmarkPolicyCheck(b *testing.B) {
 		}
 	}
 }
+
+func TestPolicyNAT64OwnNetAndNilReceiver(t *testing.T) {
+	p := New(Options{Interfaces: fakeIfaces("198.51.100.7/24"), AllowIPv6: true})
+	for _, addr := range []string{"64:ff9b::c633:6407", "64:ff9b::c633:6409%eth0"} {
+		if err := p.Check(netip.MustParseAddr(addr)); !errors.Is(err, ErrDenied) {
+			t.Errorf("%s: got %v, want ErrDenied", addr, err)
+		}
+	}
+	var absent *Policy
+	if err := absent.Check(netip.MustParseAddr("9.9.9.9")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("nil policy: got %v, want ErrDenied", err)
+	}
+	if err := (&Policy{}).Check(netip.MustParseAddr("9.9.9.9")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("zero-value policy: got %v, want ErrDenied", err)
+	}
+}
+
+func TestPolicyFilterAnswersRemovesZone(t *testing.T) {
+	p := New(Options{Interfaces: fakeIfaces(), AllowIPv6: true})
+	got := p.FilterAnswers([]netip.Addr{netip.MustParseAddr("2606:4700:4700::1111%eth0")})
+	want := []netip.Addr{netip.MustParseAddr("2606:4700:4700::1111")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
