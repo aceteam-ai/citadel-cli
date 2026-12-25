@@ -164,6 +164,8 @@ type CobrowseSessionStatus struct {
 	// BatchFill names the one-job batch fill contract (the fill action,
 	// BatchFillV1). Every session reports it, tracked or not.
 	BatchFill string `json:"batch_fill,omitempty"`
+	// ConsoleCapture names the console_read contract (ConsoleCaptureV1).
+	ConsoleCapture string `json:"console_capture,omitempty"`
 	// Snapshot names the page snapshot contract (the snapshot action,
 	// SnapshotV1). Every session reports it, tracked or not.
 	Snapshot string `json:"snapshot,omitempty"`
@@ -481,6 +483,8 @@ type cobrowseSession struct {
 	watchOnce   sync.Once
 	// watchStopped makes a start after any stop a no-op.
 	watchStopped bool
+	// console holds the captured console entries, in memory only.
+	console consoleRing
 }
 
 var (
@@ -1514,11 +1518,12 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.FileUploadPageFence = FileUploadPageFenceV1
 		st.InputEdit = InputEditV1
 	} else {
-		st.Features = []string{"tabs", DevicePresetsV1}
+		st.Features = []string{"tabs", DevicePresetsV1, ConsoleCaptureV1}
 	}
 	// Batch fill, snapshot, find and the site fence run on tracked and
 	// untracked sessions alike.
 	st.BatchFill = BatchFillV1
+	st.ConsoleCapture = ConsoleCaptureV1
 	st.Snapshot = SnapshotV1
 	st.FindText = FindTextV1
 	st.WriteSiteFence = WriteSiteFenceV1

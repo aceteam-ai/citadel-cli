@@ -410,6 +410,18 @@ the time, from `timeout_ms` bounded by the job deadline; without it the batch ge
 budget. `jobprivacy.CobrowseInputField` drops `fields` from retained copies. There is no write dedupe
 yet, so `idempotency_v1` is not advertised. Tests: `internal/platform/cobrowse_fill*_test.go`.
 
+`CobrowseSessionManager.ConsoleRead` owns `action=console_read` (status `console_capture`,
+`platform.ConsoleCaptureV1`, citadel-cli#2659). `cobrowseSession.watchConsole` starts and stops with the
+chooser watcher and keeps one connection per page; `consoleTargets` decides which pages to follow. A followed
+page can navigate anywhere, so `followConsole` decides recording per document: `mainDocument` names it before
+any of its events arrive and `consoleAdmits` answers before more is read, so a refused page or a browser sign-in
+page is never recorded, replayed events included. `targetSet.judge` is the one policy verdict, shared with `sync`. `consoleRing` is the only store: memory only, bounded, closed
+at session end. Its text is page content, so never log it or add it to the registry record. A new connection
+makes the browser replay a page's earlier events: `consoleCursor` drops the ones already recorded and
+`consoleRing.dropUntilNow` those printed while a human drove or before a re-adoption. Replayed events also come
+without object previews: `consoleQueue` asks the page for them and keeps the entries in order. `since_seq` is
+inclusive, so a caller passes back `next_seq`. Tests: `internal/platform/cobrowse_console*_test.go`.
+
 `CobrowseSessionManager.Snapshot` owns the visible-page read (`action=snapshot`, status `snapshot`,
 `platform.SnapshotV1`, `docs/cobrowse-snapshot.md`). `perceivableTextScript` decides which text a person
 could see and fails closed: `unsure` names the effects that withhold text, and `layerOf` and `grounds` trust a

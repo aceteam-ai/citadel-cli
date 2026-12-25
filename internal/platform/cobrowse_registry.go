@@ -768,6 +768,9 @@ func (m *CobrowseSessionManager) recoverSessions() {
 		s.persistRecord()
 		// Tracking sessions get the watcher too: it follows the active page
 		// (citadel-cli#1738 S3).
+		// The console buffer did not survive the restart, and the browser would
+		// replay what a human's turn printed.
+		s.console.dropUntilNow()
 		s.startChooserWatch(s.proc.debugPort)
 		log.Printf("[cobrowse] re-adopted session %s (generation %d)", rec.ID, s.generation)
 		// Adopted sessions never have a guard; sweep them if public-only
