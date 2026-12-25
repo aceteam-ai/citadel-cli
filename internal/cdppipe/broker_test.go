@@ -27,13 +27,22 @@ type fakeBrowser struct {
 	sessions int
 	detached []string
 	seen     []map[string]any
+
+	// holdDiscover, when set, delays the answer to target discovery until it
+	// closes; other commands are still answered.
+	holdDiscover chan struct{}
 }
 
 func startFake(t *testing.T) (*Broker, *fakeBrowser) {
 	t.Helper()
+	return startFakeHeld(t, nil)
+}
+
+func startFakeHeld(t *testing.T, holdDiscover chan struct{}) (*Broker, *fakeBrowser) {
+	t.Helper()
 	nodeOut, cmds := net.Pipe()
 	events, nodeIn := net.Pipe()
-	f := &fakeBrowser{t: t, cmds: cmds, out: events}
+	f := &fakeBrowser{t: t, cmds: cmds, out: events, holdDiscover: holdDiscover}
 	go f.serve()
 	b := New(nodeIn, nodeOut)
 	t.Cleanup(b.Close)
@@ -73,9 +82,21 @@ func (f *fakeBrowser) serve() {
 		params, _ := m["params"].(map[string]any)
 		switch m["method"] {
 		case "Target.setDiscoverTargets":
-			for _, id := range []string{"old", "new"} {
-				f.send(map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": map[string]any{"targetId": id}}})
+			discover := func() {
+				for _, id := range []string{"old", "new"} {
+					f.send(map[string]any{"method": "Target.targetCreated", "params": map[string]any{"targetInfo": map[string]any{"targetId": id}}})
+				}
+				f.send(reply)
 			}
+			if f.holdDiscover != nil {
+				go func() {
+					<-f.holdDiscover
+					discover()
+				}()
+			} else {
+				discover()
+			}
+			continue
 		case "Target.getTargets":
 			page := func(id, typ string) map[string]any {
 				return map[string]any{"targetId": id, "type": typ, "title": id, "url": "https://example.test/" + id}
@@ -153,6 +174,28 @@ func TestEndpointsMatchADebugPort(t *testing.T) {
 	getJSON(t, b, "/json", &pages)
 	if len(pages) != 2 || pages[0]["id"] != "new" || pages[1]["id"] != "old" {
 		t.Fatalf("pages must be newest first, workers left out: %v", pages)
+	}
+}
+
+// A page list requested before target discovery has finished must wait for it,
+// or it comes back in the browser's order instead of newest first.
+func TestPagesWaitForTargetDiscovery(t *testing.T) {
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	b, _ := startFakeHeld(t, hold)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	early, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	if pages, err := b.pages(early); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pages before discovery = %v, %v, want a wait", pages, err)
+	}
+	release()
+	pages, err := b.pages(ctx)
+	if err != nil || len(pages) != 2 || pages[0].ID != "new" || pages[1].ID != "old" {
+		t.Fatalf("pages after discovery = %v, %v, want newest first", pages, err)
 	}
 }
 

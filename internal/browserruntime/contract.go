@@ -64,6 +64,10 @@ const (
 	ImageLabelChromiumMajor  = "aceteam.browser-runtime.chromium-major"
 	ContractVersion          = "1"
 	ChromiumMajorFileInImage = "/etc/browser-runtime/chromium-major"
+
+	// ImageLabelFFmpeg is "1" on an image that ships ffmpeg with the VP9 encoder
+	// the co-browse segment encoder needs. The Dockerfile build fails without it.
+	ImageLabelFFmpeg = "aceteam.browser-runtime.ffmpeg"
 )
 
 // Browser kinds. Adding a kind is one entry here plus the image's binary

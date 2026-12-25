@@ -31,6 +31,23 @@ parsed. It carries no path, query, field values, filename or raw body. Unknown
 or oversized bodies show no names. Status and audit retain the origin-only
 summary; names disappear when the held request is decided or removed.
 
+The attached viewer, and only it, also receives a `held_effects` text frame
+that shows what each held request would send, so the human approves the
+request itself (D6). `effectguard.BuildApproval` owns that presentation:
+origin, the path and its query parameters, and the body fields of a form,
+JSON or multipart body, with credential values masked (by field name, and by
+value shape, including tokens in a path segment and credential-named pairs
+nested inside a value; a value with no name is hidden, and so is every value
+beside one that itself names a credential, as in `name=password&value=...`), file parts named without their
+file name or contents, and every part bounded. Other or malformed bodies, and
+bodies over 64 KiB, show only their size. The presentation lives in the held
+table entry and is dropped when the request is decided, expires or the
+watcher stops. `withViewerHeldTable` is the one gate for this frame and
+`held_effect`: an attached viewer, no handoff, a running browser of the same
+generation, and an armed guard with no gap. Its only reader is the stream adapter
+(`TestOnlyTheViewerStreamReadsEffectApprovals`), and it never reaches status,
+audit lines, logs or job results.
+
 Dedicated workers are left paused where Fetch is unavailable and report
 `effect_guard_gap`; while it is set every input action (click, type, key,
 select, scroll, navigate, file input) is refused with `ErrEffectGuardGap`.

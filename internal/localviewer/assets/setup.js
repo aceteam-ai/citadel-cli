@@ -185,6 +185,11 @@
       setText("availability-running", worker.running ? "On" : "Off");
       setText("availability-autostart", AUTOSTART[worker.autostart] || "Unknown");
     }
+    // Pause and Resume (#2137) only on a PC with a known per-user worker.
+    const control = !!(lastState?.worker_control && worker && connected && !active);
+    $("worker-control").hidden = !control;
+    $("worker-pause").hidden = !(control && worker.running);
+    $("worker-resume").hidden = !(control && !worker.running);
   }
 
   // The doctor's lines are from the last check. The worker is read on every
@@ -258,7 +263,10 @@
     let title = "Ready", summary = "Your agent apps can use Citadel to browse the web for you. Everything stays on this computer.";
     let pill = connected ? "Connected to AceTeam" : "Local mode";
     let action = null;
-    if (serverLost) { title = "This page is no longer connected"; summary = "Close this tab and open Citadel again."; }
+    if (serverLost && lastState?.host === "app") {
+      // The desktop app restarts its setup child and loads the fresh page.
+      title = "Citadel stopped responding"; summary = "Restarting it...";
+    } else if (serverLost) { title = "This page is no longer connected"; summary = "Close this tab and open Citadel again."; }
     else if (!lastState) { title = "Loading"; summary = "Checking this PC's setup state."; }
     else if (checks.length) {
       title = "Needs attention"; summary = checks.length + (checks.length === 1 ? " thing needs a look." : " things need a look.");
@@ -595,6 +603,27 @@
     await runAction("/api/setup/worker/start", $("worker-start"), "worker-steps", "worker-message");
     await load();
   };
+  async function workerControl(path, button) {
+    button.disabled = true;
+    const msg = $("worker-control-message");
+    msg.textContent = "Working...";
+    msg.className = "";
+    try {
+      const res = await api("POST", path, { confirm: true });
+      msg.textContent = res.message || (res.ok ? "Done." : "Not every step finished.");
+      msg.className = res.ok ? "" : "refused";
+    } catch (e) {
+      msg.textContent = e.message;
+      msg.className = "refused";
+    }
+    button.disabled = false;
+    await load();
+  }
+  $("worker-pause").onclick = async () => {
+    if (!await ask("Pause this PC?", "AceTeam agents can't use this PC until you resume it. It starts again when you sign in if that is on.", "Pause")) return;
+    await workerControl("/api/setup/worker/pause", $("worker-pause"));
+  };
+  $("worker-resume").onclick = () => workerControl("/api/setup/worker/resume", $("worker-resume"));
   $("setup-updates-off").onclick = async () => {
     await runAction("/api/setup/update/disable", $("setup-updates-off"), "setup-updates-steps", "setup-updates-message");
     await load();
