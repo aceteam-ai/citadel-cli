@@ -142,6 +142,11 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isHarnessLocalCLI(cmd) {
 			return
 		}
+		// A capped local test run reads no node state and contacts nothing
+		// (citadel-cli#1785); it also follows profile admission.
+		if isTestrunCommand(cmd) {
+			return
+		}
 		// The CI runner supervisor runs as the dedicated CI account, and its
 		// provision/firewall leaves run as root from a unit or an operator.
 		// None of them may install CA trust, repair or check for an update, or

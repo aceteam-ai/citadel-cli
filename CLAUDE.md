@@ -993,6 +993,13 @@ only, no redirects, no token or body in errors). The broker `Minter` is an inter
 lane attribution, credential helper and `gh` wrapper are later slices and nothing wires the cache yet.
 Tests: `internal/ghtoken/cache_test.go` (fake clock, fake minter, httptest GitHub).
 
+`testrun.RunLocal` (`internal/testrun`, first slice of citadel-cli#1785) owns `citadel testrun`: one
+verification command under a local CPU cap (process-group niceness, and a concurrency limit of
+`worklock.AcquireFile` slot locks in a per-user `testrun-slots` dir) with a receipt whose exit code comes
+from the process state, never from output, and which carries an argv digest, never the argv. Remote
+placement on another node is not built, so every receipt says `placement: local` with a fallback reason.
+`cmd.runTestrun` maps a timeout to exit 124. Tests: `internal/testrun/testrun_test.go`, `cmd/testrun_test.go`.
+
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and
 nothing else: `ParseTaskSpec` refuses a spec that names a command, `adapterFor` picks the
