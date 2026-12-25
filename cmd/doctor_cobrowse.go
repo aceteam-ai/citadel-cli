@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/browserruntime"
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
@@ -25,11 +27,18 @@ type browserReadinessProbes struct {
 	lookPath   func(string) (string, error)
 	readFile   func(string) ([]byte, error)
 	run        doctorCommandRunner
+	ffmpeg     func() (string, error)
+	// runtimeImage is the release's pinned browser-runtime image, or empty.
+	runtimeImage string
+	// engine runs one container-engine command.
+	engine func(ctx context.Context, args ...string) ([]byte, error)
 }
 
 func productionBrowserReadinessProbes() browserReadinessProbes {
 	return browserReadinessProbes{runtime.GOOS, runtime.GOARCH, platform.FindChromium, exec.LookPath, os.ReadFile, func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, name, args...).Output()
+	}, platform.FindFFmpeg, browserruntime.PinnedImage, func(ctx context.Context, args ...string) ([]byte, error) {
+		return catalog.SelectContainerRuntime().EngineCommandContext(ctx, args...).Output()
 	}}
 }
 
@@ -88,6 +97,7 @@ func cobrowseReadiness(dir string, p browserReadinessProbes) []browserReadinessC
 		checks = append(checks, browserReadinessCheck{name: "Xvfb / user namespaces", status: "INFO", detail: "Linux-only readiness checks"})
 	}
 	checks = append(checks, browserFontReadiness(p)...)
+	checks = append(checks, ffmpegReadiness(p)...)
 	guardOK := perr == nil && permissions.CobrowsePublicOnly && (!active || permissions.SetupPosture == config.SetupPostureCobrowseOnly)
 	guard := browserReadinessCheck{name: "public-only egress", status: "OK", detail: "on; private-address destinations refused"}
 	if !guardOK {
@@ -99,6 +109,37 @@ func cobrowseReadiness(dir string, p browserReadinessProbes) []browserReadinessC
 	}
 	checks = append(checks, guard)
 	return checks
+}
+
+// ffmpegReadiness reports ffmpeg on the host and in the browser-runtime image.
+// Only recording needs it, so a missing ffmpeg warns and never fails doctor. The
+// image is judged by its label: doctor neither pulls nor starts it.
+func ffmpegReadiness(p browserReadinessProbes) []browserReadinessCheck {
+	host := browserReadinessCheck{name: "ffmpeg (host)", status: "OK"}
+	path, err := p.ffmpeg()
+	if err != nil || path == "" {
+		host.status = "WARN"
+		host.detail = "not found; browser recording is unavailable; " + platform.FFmpegInstallHint(p.goos)
+	} else {
+		host.detail = path
+	}
+	image := browserReadinessCheck{name: "ffmpeg (browser-runtime image)", status: "INFO"}
+	if p.runtimeImage == "" {
+		image.detail = "this release pins no browser-runtime image; sessions use the host browser"
+		return []browserReadinessCheck{host, image}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := p.engine(ctx, "image", "inspect", "--format", `{{index .Config.Labels "`+browserruntime.ImageLabelFFmpeg+`"}}`, p.runtimeImage)
+	switch {
+	case err != nil:
+		image.detail = "not verified; the image is not present or the container engine is unavailable"
+	case strings.TrimSpace(string(out)) == "1":
+		image.status, image.detail = "OK", "included in the image"
+	default:
+		image.status, image.detail = "WARN", "the image does not declare ffmpeg; update Citadel to get a newer image"
+	}
+	return []browserReadinessCheck{host, image}
 }
 
 func browserFontReadiness(p browserReadinessProbes) []browserReadinessCheck {

@@ -81,6 +81,9 @@ RUN set -e; \
     fi; \
     mkdir -p /etc/browser-runtime; \
     echo "$major" > /etc/browser-runtime/chromium-major
+# The ffmpeg label below is a claim `citadel doctor` reads, so prove it here:
+# co-browse recording needs the VP9 encoder (aceteam-ai/citadel-cli#1813).
+RUN ffmpeg -hide_banner -encoders | grep -q libvpx-vp9
 # Renderer sandbox marker (aceteam-ai/citadel-cli#1788). Empty unless the build
 # passes SANDBOX_VERIFIED=1, which a build step may do ONLY after
 #   docker run ... --security-opt seccomp=<internal/browserruntime/seccomp.json> \
@@ -92,6 +95,7 @@ ARG SANDBOX_VERIFIED=""
 LABEL aceteam.browser-runtime.contract="1" \
       aceteam.browser-runtime.chromium-major="${CHROMIUM_MAJOR}" \
       aceteam.browser-runtime.sandbox="${SANDBOX_VERIFIED}" \
+      aceteam.browser-runtime.ffmpeg="1" \
       org.opencontainers.image.source="https://github.com/aceteam-ai/citadel-cli" \
       org.opencontainers.image.title="browser-runtime"
 
