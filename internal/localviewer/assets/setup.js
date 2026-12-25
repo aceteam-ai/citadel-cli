@@ -185,6 +185,11 @@
       setText("availability-running", worker.running ? "On" : "Off");
       setText("availability-autostart", AUTOSTART[worker.autostart] || "Unknown");
     }
+    // Pause and Resume (#2137) only on a PC with a known per-user worker.
+    const control = !!(lastState?.worker_control && worker && connected && !active);
+    $("worker-control").hidden = !control;
+    $("worker-pause").hidden = !(control && worker.running);
+    $("worker-resume").hidden = !(control && !worker.running);
   }
 
   // The doctor's lines are from the last check. The worker is read on every
@@ -595,6 +600,27 @@
     await runAction("/api/setup/worker/start", $("worker-start"), "worker-steps", "worker-message");
     await load();
   };
+  async function workerControl(path, button) {
+    button.disabled = true;
+    const msg = $("worker-control-message");
+    msg.textContent = "Working...";
+    msg.className = "";
+    try {
+      const res = await api("POST", path, { confirm: true });
+      msg.textContent = res.message || (res.ok ? "Done." : "Not every step finished.");
+      msg.className = res.ok ? "" : "refused";
+    } catch (e) {
+      msg.textContent = e.message;
+      msg.className = "refused";
+    }
+    button.disabled = false;
+    await load();
+  }
+  $("worker-pause").onclick = async () => {
+    if (!await ask("Pause this PC?", "AceTeam agents can't use this PC until you resume it. It starts again when you sign in if that is on.", "Pause")) return;
+    await workerControl("/api/setup/worker/pause", $("worker-pause"));
+  };
+  $("worker-resume").onclick = () => workerControl("/api/setup/worker/resume", $("worker-resume"));
   $("setup-updates-off").onclick = async () => {
     await runAction("/api/setup/update/disable", $("setup-updates-off"), "setup-updates-steps", "setup-updates-message");
     await load();
