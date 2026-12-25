@@ -103,7 +103,9 @@ installed workspace running. The uncapped opt-in is `workspace_uncapped_disk`, l
 from an assignment's config, which a tenant may influence. It never removes a cap the engine can enforce, and
 `workspaceDisk.validate` refuses the zero value. A project quota alone does not bind a tenant: a file's owner may move
 it to another project, so a capped workspace also needs `workspaceSeccompProfile`, the vendored engine default with
-the `workspaceDeniedIoctls` removed. Review that list if `browserruntime.SeccompProfileJSON` is updated to allow
+the `workspaceDeniedIoctls` removed. Podman takes that profile through Docker Compose only from
+`minWorkspaceCapPodman` on, so `workspaceSeccompSupport` counts an older one, or an unreadable version, as unable to
+enforce the cap; never drop the seccomp option to make such a workspace start. Review that list if `browserruntime.SeccompProfileJSON` is updated to allow
 `file_setattr`. The Workspace disk quota CI job runs `scripts/workspace-quota-runtime-fixture.sh`, which proves both
 the cap and the refusal.
 

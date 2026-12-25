@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -62,6 +63,69 @@ func TestDecideWorkspaceDisk(t *testing.T) {
 				t.Fatalf("got %+v, %v", got, err)
 			}
 			for _, part := range tc.wantErr {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error %q lacks %q", err, part)
+				}
+			}
+		})
+	}
+}
+
+// A Podman that cannot take the seccomp profile must be found out here, before
+// any teardown: its volume accepts the cap, and only the container fails.
+func TestDecideWorkspaceDiskNeedsPodmanInlineSeccomp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake engine is a shell script")
+	}
+	capped := workspaceDisk{limitBytes: 5 << 30, seccompProfile: "/p.json"}
+	uncapped := workspaceDisk{uncapped: true}
+	const quotaRefused = "quota size requested but no quota support"
+	for _, tc := range []struct {
+		name, info string
+		volume     string
+		capped     bool
+		reasons    []string
+	}{
+		{name: "4.9.3", info: "echo 4.9.3", reasons: []string{"this engine is 4.9.3"}},
+		{name: "6.1.4", info: "echo 6.1.4", reasons: []string{"this engine is 6.1.4"}},
+		{name: "6.2.0 prerelease", info: "echo 6.2.0-rc1", reasons: []string{"6.2.0-rc1"}},
+		{name: "6.2.0", info: "echo 6.2.0", capped: true},
+		{name: "6.2.1", info: "echo 6.2.1; echo warning >&2", capped: true},
+		{name: "6.10.0", info: "echo 6.10.0", capped: true},
+		{name: "7.0.0", info: "echo 7.0.0", capped: true},
+		{name: "no version", info: "true", reasons: []string{"could not be read"}},
+		{name: "unknown version", info: "echo unknown", reasons: []string{"could not be read"}},
+		{name: "failed query", info: "echo 6.2.1; exit 1", reasons: []string{"could not be read"}},
+		{name: "old and no quota", info: "echo 5.4.0", volume: "case \"$*\" in *size=*) echo '" + quotaRefused + "' >&2; exit 1;; esac",
+			reasons: []string{quotaRefused, "this engine is 5.4.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			script := "#!/bin/sh\ncase \"$1\" in\ninfo) " + tc.info + ";;\nvolume) true; " + tc.volume + "\n;;\n*) exit 2;;\nesac\n"
+			if err := os.WriteFile(filepath.Join(bin, "podman"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			podman := catalog.ContainerRuntime{EngineBin: "podman"}
+			decide := func(optIn bool) (workspaceDisk, error) {
+				return decideWorkspaceDisk(context.Background(), podman, 5<<30, "/p.json", optIn, probeWorkspaceVolume)
+			}
+			if tc.capped {
+				for _, optIn := range []bool{false, true} {
+					if got, err := decide(optIn); err != nil || got != capped {
+						t.Errorf("opt-in %v: got %+v, %v; want the cap", optIn, got, err)
+					}
+				}
+				return
+			}
+			if got, err := decide(true); err != nil || got != uncapped {
+				t.Errorf("opt-in: got %+v, %v; want uncapped", got, err)
+			}
+			got, err := decide(false)
+			if err == nil || got != (workspaceDisk{}) {
+				t.Fatalf("got %+v, %v; want a refusal", got, err)
+			}
+			for _, part := range append(tc.reasons, "Use Podman 6.2.0 or newer", "workspace-uncapped-disk enable") {
 				if !strings.Contains(err.Error(), part) {
 					t.Errorf("error %q lacks %q", err, part)
 				}

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/aceteam-ai/citadel-cli/internal/browserruntime"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/config"
@@ -86,10 +87,57 @@ func workspaceVolumeOptions(rt catalog.ContainerRuntime, limitBytes uint64) map[
 	return map[string]string{"size": size}
 }
 
-// probeWorkspaceVolume asks the engine to create, then remove, a throwaway
+// minWorkspaceCapPodman is the first Podman whose Docker-compatible API accepts
+// the inline seccomp profile Docker Compose sends. Older ones read the profile
+// as a file name, so a capped workspace cannot be created there.
+const minWorkspaceCapPodman = "6.2.0"
+
+// workspaceSeccompSupport reports why this engine cannot run a workspace under
+// the seccomp profile its disk limit depends on. A Podman whose version cannot
+// be read counts as unable.
+func workspaceSeccompSupport(ctx context.Context, rt catalog.ContainerRuntime) error {
+	if !rt.IsPodman() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, workspaceProbeTimeout)
+	defer cancel()
+	const need = "the limit needs a seccomp profile that Podman accepts from Docker Compose only since " + minWorkspaceCapPodman
+	out, err := rt.Info(ctx, "--format", "{{.Version.Version}}").Output()
+	if err != nil {
+		return fmt.Errorf("%s, and this engine's version could not be read: %w", need, err)
+	}
+	version, err := semver.NewVersion(strings.TrimSpace(string(out)))
+	if err != nil {
+		return fmt.Errorf("%s, and this engine's version could not be read: %w", need, err)
+	}
+	if version.LessThan(semver.MustParse(minWorkspaceCapPodman)) {
+		return fmt.Errorf("%s, and this engine is %s", need, version)
+	}
+	return nil
+}
+
+// probeWorkspaceVolume asks whether the engine can enforce a volume with these
+// options, or with none, whether it can create a volume at all. It reports every
+// reason at once, so the owner does not fix one only to meet the next.
+func probeWorkspaceVolume(ctx context.Context, rt catalog.ContainerRuntime, options map[string]string) error {
+	err := createWorkspaceProbeVolume(ctx, rt, options)
+	if len(options) == 0 {
+		return err
+	}
+	seccompErr := workspaceSeccompSupport(ctx, rt)
+	if err != nil && seccompErr != nil {
+		return fmt.Errorf("%w; also, %w", err, seccompErr)
+	}
+	if err != nil {
+		return err
+	}
+	return seccompErr
+}
+
+// createWorkspaceProbeVolume asks the engine to create, then remove, a throwaway
 // volume with these options. The engine is the authority: it alone knows its
 // volume directory, that directory's filesystem and whether it may set quotas.
-func probeWorkspaceVolume(ctx context.Context, rt catalog.ContainerRuntime, options map[string]string) error {
+func createWorkspaceProbeVolume(ctx context.Context, rt catalog.ContainerRuntime, options map[string]string) error {
 	ctx, cancel := context.WithTimeout(ctx, workspaceProbeTimeout)
 	defer cancel()
 	var suffix [8]byte
@@ -134,10 +182,13 @@ func decideWorkspaceDisk(ctx context.Context, rt catalog.ContainerRuntime, limit
 		}
 		return workspaceDisk{uncapped: true}, nil
 	}
-	return workspaceDisk{}, fmt.Errorf("workspace refused: %s cannot enforce the %d GiB disk limit on its volume storage: %w. "+
-		"Put the engine's data directory on XFS mounted with the pquota option and run the engine as root, "+
+	fix := "Put the engine's data directory on XFS mounted with the pquota option and run the engine as root, "
+	if rt.IsPodman() {
+		fix = "Use Podman " + minWorkspaceCapPodman + " or newer, run as root, with its data directory on XFS mounted with the pquota option (all three are needed), "
+	}
+	return workspaceDisk{}, fmt.Errorf("workspace refused: %s cannot enforce the %d GiB disk limit: %w. %s"+
 		"or, to accept workspaces with no disk limit and only visible usage, run 'citadel permission workspace-uncapped-disk enable' on this node",
-		rt.Label(), limitBytes>>30, err)
+		rt.Label(), limitBytes>>30, err, fix)
 }
 
 // workspaceUncappedAllowed reads the owner's local opt-in. An unreadable

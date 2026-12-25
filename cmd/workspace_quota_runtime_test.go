@@ -71,7 +71,18 @@ func TestRuntimeWorkspaceQuotaCapsWrites(t *testing.T) {
 	runFixture(t, rt.EngineCommandContext(ctx, "build", "-t", image, dir))
 
 	profile := filepath.Join(dir, "seccomp.json")
-	disk, err := decideWorkspaceDisk(ctx, rt, limit, profile, false, probeWorkspaceVolume)
+	probe := workspaceVolumeProbe(probeWorkspaceVolume)
+	if err := workspaceSeccompSupport(ctx, rt); err != nil {
+		// The runner's Podman is too old to start a capped workspace through
+		// compose, so the node must refuse it. The rest of the test then checks
+		// the cap itself through `podman run`, which reads the profile's path.
+		if _, refusal := decideWorkspaceDisk(ctx, rt, limit, profile, false, probe); refusal == nil || !strings.Contains(refusal.Error(), minWorkspaceCapPodman) {
+			t.Fatalf("want a refusal that names Podman %s, got %v", minWorkspaceCapPodman, refusal)
+		}
+		t.Log(err)
+		probe = createWorkspaceProbeVolume
+	}
+	disk, err := decideWorkspaceDisk(ctx, rt, limit, profile, false, probe)
 	if err != nil {
 		t.Fatal(err)
 	}
