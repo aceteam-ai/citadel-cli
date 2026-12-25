@@ -263,7 +263,10 @@
     let title = "Ready", summary = "Your agent apps can use Citadel to browse the web for you. Everything stays on this computer.";
     let pill = connected ? "Connected to AceTeam" : "Local mode";
     let action = null;
-    if (serverLost) { title = "This page is no longer connected"; summary = "Close this tab and open Citadel again."; }
+    if (serverLost && lastState?.host === "app") {
+      // The desktop app restarts its setup child and loads the fresh page.
+      title = "Citadel stopped responding"; summary = "Restarting it...";
+    } else if (serverLost) { title = "This page is no longer connected"; summary = "Close this tab and open Citadel again."; }
     else if (!lastState) { title = "Loading"; summary = "Checking this PC's setup state."; }
     else if (checks.length) {
       title = "Needs attention"; summary = checks.length + (checks.length === 1 ? " thing needs a look." : " things need a look.");

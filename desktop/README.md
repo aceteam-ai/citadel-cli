@@ -8,8 +8,11 @@ URL through stdout, and displays the local setup page in the app window. This
 path requires no AceTeam sign-in. A second app launch focuses the existing
 window. Closing the window hides it to the tray. **Quit** in the tray menu ends
 the app and closes the setup child's stdin so the local setup server and its
-enrollment helper stop. It never stops the background worker. If the child exits unexpectedly, the
-app starts it again and uses a fresh URL. If WebView2 cannot open, a native
+enrollment helper stop. It never stops the background worker. If the child exits
+unexpectedly, the app starts it again and uses a fresh URL; meanwhile the page,
+which reads `host: app` from its state, says Citadel stopped responding and is
+restarting. The window cannot be made smaller than 720x560, the size the setup
+page is laid out for. If WebView2 cannot open, a native
 message includes the WebView2 download link and the app exits. The "Citadel
 browser setup" Start menu entry opens browser-based setup separately.
 
