@@ -132,6 +132,20 @@ type EffectDecisionResult struct {
 	Error    string `json:"error,omitempty"`
 }
 
+// HeldEffectsType is the "type" of the TEXT frame that shows the attached
+// viewer what each held request would send. The server sends it when the set
+// changes, starting with the first held request.
+const HeldEffectsType = "held_effects"
+
+// HeldEffectsMessage lists the live held requests in a viewer-only form: the
+// origin, the path with its query and the body fields, with credential values
+// masked and every part bounded (see effectguard.Approval). It is sent only
+// to the viewer connection; status and audit keep the origin-only summary.
+type HeldEffectsMessage struct {
+	Type    string                 `json:"type"` // always "held_effects"
+	Effects []effectguard.Approval `json:"effects"`
+}
+
 // FileChooserType is the "type" of the TEXT frame that tells the viewer whether
 // a file chooser is pending. A viewer with human control may also see staged
 // files it can attach; a read-only AI-session offer lists no staged files.

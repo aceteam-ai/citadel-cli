@@ -795,6 +795,17 @@ func TestStartSetupWorker(t *testing.T) {
 			t.Fatalf("offered=%v posture=%v: %v %v", c.offered, c.posture, err, calls)
 		}
 	}
+	for _, c := range []struct {
+		err  error
+		copy string
+	}{{errMachineServiceRuns, workerMachineServiceCopy}, {boom, workerServiceUnknownCopy}} {
+		calls = nil
+		d := recordWorker(&calls, "windows", true, true, nil, nil, nil)
+		d.noMachineSvc = func() error { return c.err }
+		if _, err := startSetupWorker(d); err == nil || err.Error() != c.copy || len(calls) != 0 {
+			t.Fatalf("administrator service %v: %v %v", c.err, err, calls)
+		}
+	}
 	cases := []struct {
 		name                      string
 		releaseErr, autoErr, sErr error

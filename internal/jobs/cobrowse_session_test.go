@@ -318,15 +318,26 @@ func TestCobrowseSession_FrameActionsRejectInvalidFrameBeforeSessionLookup(t *te
 	}
 }
 
-func TestCobrowseSession_FrameClickRejectsCoordinatesAndTargetToken(t *testing.T) {
-	for _, extra := range []map[string]string{{"x": "1", "y": "2"}, {"expected_target_token": ""}} {
-		payload := map[string]string{"action": CobrowseSessionActionClick, "session_id": "missing", "frame": "0", "selector": "#go"}
-		for k, v := range extra {
-			payload[k] = v
+func TestCobrowseSession_FrameTargetRejectsCoordinates(t *testing.T) {
+	for _, action := range []string{CobrowseSessionActionClick, CobrowseSessionActionInspectTarget} {
+		_, err := runSession(t, map[string]string{
+			"action": action, "session_id": "missing", "frame": "0", "x": "1", "y": "2",
+		})
+		if err == nil || !strings.Contains(err.Error(), "requires a selector without coordinates") {
+			t.Fatalf("%s accepted coordinates with a frame: %v", action, err)
 		}
-		_, err := runSession(t, payload)
-		if err == nil || !strings.Contains(err.Error(), "frame click requires") {
-			t.Fatalf("frame click accepted conflicting target: %v", err)
+	}
+}
+
+// A malformed token on a frame click is refused, never treated as no token.
+func TestCobrowseSession_FrameClickChecksItsTargetToken(t *testing.T) {
+	for _, token := range []string{"", "abc", strings.Repeat("z", 64)} {
+		_, err := runSession(t, map[string]string{
+			"action": CobrowseSessionActionClick, "session_id": "missing", "frame": "0", "selector": "#go",
+			"expected_target_token": token,
+		})
+		if !errors.Is(err, platform.ErrTargetChanged) {
+			t.Fatalf("token %q: %v", token, err)
 		}
 	}
 }
@@ -691,5 +702,41 @@ func TestCobrowseSession_FormSchemaRequiresLiveSession(t *testing.T) {
 	out, err := runSession(t, map[string]string{"action": "capabilities"})
 	if err != nil || !strings.Contains(string(out), "cobrowse.form_schema.v1") || strings.Contains(string(out), "cobrowse.form_fill.v1") {
 		t.Fatalf("schema-only capability missing: %s, %v", out, err)
+	}
+}
+
+func TestCobrowseSession_SnapshotValidation(t *testing.T) {
+	for _, tc := range []struct {
+		payload map[string]string
+		want    string
+	}{
+		{map[string]string{}, "session_id"},
+		{map[string]string{"session_id": "missing"}, "no such browser session"},
+		{map[string]string{"session_id": "missing", "target_id": "other"}, "target_id is not supported"},
+		{map[string]string{"session_id": "missing", "frame": "0"}, "frame is not supported"},
+	} {
+		tc.payload["action"] = CobrowseSessionActionSnapshot
+		if _, err := runSession(t, tc.payload); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: err = %v, want %q", tc.payload, err, tc.want)
+		}
+	}
+}
+
+func TestCobrowseSession_FindTextValidation(t *testing.T) {
+	for _, tc := range []struct {
+		payload map[string]string
+		want    string
+	}{
+		{map[string]string{"text": "Save"}, "session_id"},
+		{map[string]string{"session_id": "missing"}, "requires 'text'"},
+		{map[string]string{"session_id": "missing", "text": "Save"}, "no such browser session"},
+		{map[string]string{"session_id": "missing", "text": "Save", "exact": "yes"}, "'exact' must be"},
+		{map[string]string{"session_id": "missing", "text": "Save", "target_id": "other"}, "target_id is not supported"},
+		{map[string]string{"session_id": "missing", "text": "Save", "frame": "0"}, "frame is not supported"},
+	} {
+		tc.payload["action"] = CobrowseSessionActionFindText
+		if _, err := runSession(t, tc.payload); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: err = %v, want %q", tc.payload, err, tc.want)
+		}
 	}
 }

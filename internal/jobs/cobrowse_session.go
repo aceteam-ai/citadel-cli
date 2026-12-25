@@ -73,8 +73,19 @@ const (
 	CobrowseSessionActionKey           = "key"
 	CobrowseSessionActionScroll        = "scroll"
 	CobrowseSessionActionSetViewport   = "set_viewport"
-	CobrowseSessionActionExtract       = "extract"
-	CobrowseSessionActionFormSchema    = "form_schema"
+	// CobrowseSessionActionConsoleRead pages through the session's captured
+	// console (platform.ConsoleCaptureV1).
+	CobrowseSessionActionConsoleRead = "console_read"
+	// CobrowseSessionActionSetDevice applies a device preset (platform.DevicePresetsV1).
+	CobrowseSessionActionSetDevice  = "set_device"
+	CobrowseSessionActionExtract    = "extract"
+	CobrowseSessionActionFormSchema = "form_schema"
+	// CobrowseSessionActionSnapshot lists the page's visible controls, headings
+	// and text (platform.SnapshotV1).
+	CobrowseSessionActionSnapshot = "snapshot"
+	// CobrowseSessionActionFindText finds visible elements by their text
+	// (platform.FindTextV1).
+	CobrowseSessionActionFindText = "find_text"
 	// CobrowseSessionActionFill fills up to 50 fields in one job
 	// (platform.BatchFillV1); see parseFillAction for the payload.
 	CobrowseSessionActionFill = "fill"
@@ -182,8 +193,8 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema:
-		if action == CobrowseSessionActionFormSchema && target != "" {
+	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema, CobrowseSessionActionSnapshot, CobrowseSessionActionFindText:
+		if (action == CobrowseSessionActionFormSchema || action == CobrowseSessionActionSnapshot || action == CobrowseSessionActionFindText) && target != "" {
 			return nil, fmt.Errorf("target_id is not supported for %s", action)
 		}
 		if id != "" && tracked {
@@ -191,7 +202,7 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionSetViewport:
+	case CobrowseSessionActionSetViewport, CobrowseSessionActionSetDevice:
 		err = run()
 	case CobrowseSessionActionSetFileInput:
 		// The approved chooser path validates target_id under the session
@@ -283,7 +294,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
-		features = append(features, platform.BatchFillV1)
+		features = append(features, platform.BatchFillV1, platform.SnapshotV1, platform.FindTextV1, platform.DevicePresetsV1, platform.ConsoleCaptureV1)
 		out := map[string]any{}
 		out["profile_isolation"] = platform.ProfileIsolation()
 		out["features"] = h.sealedCapabilities(ctx, out, features)
@@ -377,6 +388,49 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		return json.Marshal(schema)
+
+	case CobrowseSessionActionConsoleRead:
+		id, since, limit, err := parseConsoleRead(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		page, err := mgr.ConsoleRead(id, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(page)
+
+	case CobrowseSessionActionSnapshot:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("snapshot requires a 'session_id' field")
+		}
+		if job.Payload["frame"] != "" {
+			return nil, fmt.Errorf("frame is not supported for snapshot")
+		}
+		snapshot, err := mgr.Snapshot(id)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(snapshot)
+
+	case CobrowseSessionActionFindText:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("find_text requires a 'session_id' field")
+		}
+		if job.Payload["frame"] != "" {
+			return nil, fmt.Errorf("frame is not supported for find_text")
+		}
+		exact := job.Payload["exact"]
+		if exact != "" && exact != "true" && exact != "false" {
+			return nil, fmt.Errorf("find_text 'exact' must be true or false")
+		}
+		found, err := mgr.FindText(id, job.Payload["text"], exact == "true")
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(found)
 
 	case CobrowseSessionActionSetThrottle:
 		id, preset := job.Payload["session_id"], job.Payload["preset"]
@@ -495,21 +549,44 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		return sessionStatusResult(st)
 
+	case CobrowseSessionActionSetDevice:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("set_device requires a 'session_id' field")
+		}
+		st, err := mgr.SetDevice(id, job.Payload["target_id"], job.Payload["device"])
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+
 	case CobrowseSessionActionScreenshot:
 		id := job.Payload["session_id"]
 		if id == "" {
 			return nil, fmt.Errorf("screenshot requires a 'session_id' field")
 		}
+		fullPage := false
+		switch job.Payload["full_page"] {
+		case "", "false":
+		case "true":
+			fullPage = true
+		default:
+			return nil, fmt.Errorf("screenshot 'full_page' must be true or false")
+		}
 		var img string
 		var st platform.CobrowseSessionStatus
 		var page platform.CobrowseTarget
 		var err error
-		if !mgr.SessionTargetsEnabled(id) && job.Payload["target_id"] == "" {
+		if !fullPage && !mgr.SessionTargetsEnabled(id) && job.Payload["target_id"] == "" {
 			// Preserve main's single-connection screenshot and status read for
 			// legacy sessions; tracked reads also carry the selected page.
 			img, st, err = mgr.ScreenshotStatus(id)
 		} else {
-			img, page, err = mgr.ScreenshotTarget(id, job.Payload["target_id"])
+			if fullPage {
+				img, page, err = mgr.ScreenshotFullPage(id, job.Payload["target_id"])
+			} else {
+				img, page, err = mgr.ScreenshotTarget(id, job.Payload["target_id"])
+			}
 			if err == nil {
 				var ok bool
 				st, ok = mgr.SessionStatus(id)
@@ -538,11 +615,14 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		var st platform.CobrowseSessionStatus
 		if frame := job.Payload["frame"]; frame != "" {
-			_, guarded := job.Payload["expected_target_token"]
-			if hasCoords || guarded {
-				return nil, fmt.Errorf("frame click requires a selector without coordinates or a target token")
+			if hasCoords {
+				return nil, fmt.Errorf("frame click requires a selector without coordinates")
 			}
-			st, err = mgr.ClickFrame(id, frame, selector)
+			if expected, guarded := job.Payload["expected_target_token"]; guarded {
+				st, err = mgr.ClickFrameGuarded(id, frame, selector, expected)
+			} else {
+				st, err = mgr.ClickFrame(id, frame, selector)
+			}
 		} else if expected, guarded := job.Payload["expected_target_token"]; guarded {
 			st, err = mgr.ClickGuarded(id, selector, x, y, expected)
 		} else {
@@ -573,7 +653,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if kind == "click" && (selector == "") == !hasCoords {
 			return nil, fmt.Errorf("inspect_target requires exactly one selector or coordinate pair")
 		}
-		info, err := mgr.InspectTarget(id, platform.TargetProbe{Kind: kind, Selector: selector, X: x, Y: y})
+		frame := job.Payload["frame"]
+		if frame != "" && hasCoords {
+			return nil, fmt.Errorf("inspect_target with a frame requires a selector without coordinates")
+		}
+		info, err := mgr.InspectTarget(id, platform.TargetProbe{Kind: kind, Selector: selector, X: x, Y: y, Frame: frame})
 		if err != nil {
 			return nil, err
 		}
@@ -1137,6 +1221,25 @@ func sessionListResult(list []platform.CobrowseSessionStatus) ([]byte, error) {
 	// host states what a session needs on this OS, so an empty list on a
 	// machine missing a browser still says what to install (citadel-cli#1548).
 	return json.Marshal(map[string]any{"sessions": sessions, "host": platform.CobrowseHostInfo()})
+}
+
+// parseConsoleRead validates a console_read payload: session_id and the optional
+// since_seq and limit. The node returns platform.MaxConsoleEntries at most.
+func parseConsoleRead(payload map[string]string) (id string, since uint64, limit int, err error) {
+	if id = payload["session_id"]; id == "" {
+		return "", 0, 0, fmt.Errorf("console_read requires a 'session_id' field")
+	}
+	if raw := payload["since_seq"]; raw != "" {
+		if since, err = strconv.ParseUint(raw, 10, 64); err != nil {
+			return "", 0, 0, fmt.Errorf("console_read 'since_seq' must be a non-negative integer")
+		}
+	}
+	if raw := payload["limit"]; raw != "" {
+		if limit, err = strconv.Atoi(raw); err != nil || limit <= 0 {
+			return "", 0, 0, fmt.Errorf("console_read 'limit' must be a positive integer")
+		}
+	}
+	return id, since, limit, nil
 }
 
 // parseTypeAction validates a type payload: session_id, text, and the optional

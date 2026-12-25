@@ -72,9 +72,10 @@ func newHostFixture(t *testing.T, launch func(n int32) (*RunningEngine, error)) 
 	host, err := NewHost(HostConfig{
 		Alias: "fixture-model",
 		Key:   testHostKey,
-		Launch: func(context.Context) (*RunningEngine, error) {
+		Launch: func(context.Context, func(int)) (*RunningEngine, error) {
 			return launch(fixture.launches.Add(1))
 		},
+		ControlToken:   testControlToken,
 		RestartBackoff: time.Millisecond,
 		Now:            func() time.Time { return *fixture.now.Load() },
 	})
@@ -356,7 +357,7 @@ func TestEngineOutOfMemoryClassification(t *testing.T) {
 
 func TestSetListenAddrRequiresIPv4Loopback(t *testing.T) {
 	host, err := NewHost(HostConfig{Alias: "m", Key: testHostKey,
-		Launch: func(context.Context) (*RunningEngine, error) { return nil, nil }})
+		Launch: func(context.Context, func(int)) (*RunningEngine, error) { return nil, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

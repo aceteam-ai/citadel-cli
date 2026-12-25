@@ -66,3 +66,18 @@ func TestCobrowseChooserIDKeepsDecimalForm(t *testing.T) {
 		}
 	}
 }
+
+// console_read's positions have the same decimal rule.
+func TestCobrowseConsolePositionKeepsDecimalForm(t *testing.T) {
+	h := &captureHandler{}
+	a := NewLegacyHandlerAdapter(JobTypeCobrowseSession, h)
+	_, err := a.Execute(context.Background(), &Job{Type: JobTypeCobrowseSession, Payload: map[string]any{
+		"action": "console_read", "since_seq": float64(12345678), "limit": float64(500),
+	}}, &NoOpStreamWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.payload["since_seq"] != "12345678" || h.payload["limit"] != "500" {
+		t.Errorf("payload = %v", h.payload)
+	}
+}
