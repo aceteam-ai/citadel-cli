@@ -135,6 +135,7 @@ type sessionRecord struct {
 	ViewportConfigured bool   `json:"viewport_configured,omitempty"`
 	ViewportWidth      int    `json:"viewport_width,omitempty"`
 	ViewportHeight     int    `json:"viewport_height,omitempty"`
+	Device             string `json:"device,omitempty"`
 	// Egress records a proxied session. Its guard lives in the launching
 	// process, so such a record is never adopted.
 	Egress string `json:"egress,omitempty"`
@@ -400,9 +401,10 @@ func (s *cobrowseSession) persistRecord() {
 		ScopeUser:          proc.scopeUser,
 		Handoff:            s.explicitHandoff,
 		Tracking:           s.tracking,
-		ViewportConfigured: s.viewportConfigured,
-		ViewportWidth:      s.viewportWidth,
-		ViewportHeight:     s.viewportHeight,
+		ViewportConfigured: s.emulation != (emulation{}),
+		ViewportWidth:      s.emulation.width,
+		ViewportHeight:     s.emulation.height,
+		Device:             s.emulation.device,
 		Egress:             s.egress,
 		State:              RecordLive,
 		Generation:         s.generation,
@@ -743,7 +745,7 @@ func (m *CobrowseSessionManager) recoverSessions() {
 		}
 		sweepProtected.Store(dir, struct{}{})
 		if rec.ViewportConfigured {
-			if err := s.restoreViewport(rec.ViewportWidth, rec.ViewportHeight); err != nil {
+			if err := s.restoreEmulation(emulation{width: rec.ViewportWidth, height: rec.ViewportHeight, device: rec.Device}); err != nil {
 				log.Printf("[cobrowse] could not restore viewport for session %s: %v", rec.ID, err)
 			}
 		}

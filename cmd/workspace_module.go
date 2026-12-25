@@ -36,19 +36,12 @@ func refuseDirectWorkspaceInstall(source string, manifest *catalog.ServiceManife
 // workspaceCompose constructs the complete workspace service rather than
 // layering restrictions onto catalog compose. A compose merge could retain a
 // catalog host mount, capability, or network declaration.
+//
+// The result never contains a route out. A public workspace only carries the
+// egress label and the proxy variables; workspaceEgress adds the helper when it
+// starts the workspace behind a live node guard, so any start that skips the
+// guard leaves the workspace with no network.
 func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string, disk workspaceDisk) ([]byte, error) {
-	return workspaceComposeWithProxy(catalogCompose, config, rt, volume, disk, nil)
-}
-
-// workspaceProxyMount is supplied only by the node-owned guard lifecycle.
-// A desired-state row cannot supply any of these host paths.
-type workspaceProxyMount struct {
-	directory string
-	binary    string
-	canaryURL string
-}
-
-func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, rt catalog.ContainerRuntime, volume string, disk workspaceDisk, proxy *workspaceProxyMount) ([]byte, error) {
 	if !workspaceVolumePattern.MatchString(volume) {
 		return nil, fmt.Errorf("invalid workspace volume name")
 	}
@@ -92,13 +85,6 @@ func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, 
 	if egress != "" && egress != "none" && egress != "public" {
 		return nil, fmt.Errorf("invalid WORKSPACE_EGRESS")
 	}
-	if egress == "public" && (proxy == nil || !filepath.IsAbs(proxy.directory) || !filepath.IsAbs(proxy.binary) || proxy.canaryURL == "") {
-		return nil, fmt.Errorf("WORKSPACE_EGRESS requires a node-owned guard")
-	}
-	if egress != "public" && proxy != nil {
-		return nil, fmt.Errorf("workspace proxy is unavailable with no network")
-	}
-
 	securityOpt := []string{"no-new-privileges:true"}
 	volumeSpec := map[string]any{}
 	if !disk.uncapped {
@@ -124,28 +110,21 @@ func workspaceComposeWithProxy(catalogCompose []byte, config map[string]string, 
 			"devices": []map[string]any{{"driver": "nvidia", "count": 1, "capabilities": []string{"gpu"}}},
 		}}}
 	}
-	services := map[string]any{workspaceModuleName: service}
-	if proxy != nil {
-		service["environment"] = map[string]string{
-			"HTTP_PROXY": "http://127.0.0.1:3128", "HTTPS_PROXY": "http://127.0.0.1:3128",
-			"ALL_PROXY": "http://127.0.0.1:3128", "NO_PROXY": "localhost,127.0.0.1,::1",
+	if egress == "public" {
+		service["labels"] = map[string]string{workspaceEgressLabel: "public"}
+		environment := map[string]string{}
+		// curl reads only the lower-case http_proxy; other tools read only the
+		// upper-case names.
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
+			environment[name] = workspaceProxyURL
+			environment[strings.ToLower(name)] = workspaceProxyURL
 		}
-		helper := map[string]any{
-			"image": image, "network_mode": "service:" + workspaceModuleName,
-			"depends_on": []string{workspaceModuleName},
-			"entrypoint": []string{"/run/citadel", "workspace-proxy-shim", "/run/workspace/egress.sock", proxy.canaryURL},
-			"user":       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-			"volumes":    []string{proxy.directory + ":/run/workspace:ro", proxy.binary + ":/run/citadel:ro"},
-			"cap_drop":   []string{"ALL"}, "security_opt": []string{"no-new-privileges:true"},
-			"read_only": true,
-		}
-		if rt.IsPodman() {
-			helper["userns_mode"] = "keep-id"
-		}
-		services["workspace-proxy"] = helper
+		environment["NO_PROXY"] = "localhost,127.0.0.1,::1"
+		environment["no_proxy"] = environment["NO_PROXY"]
+		service["environment"] = environment
 	}
 	return yaml.Marshal(map[string]any{
-		"services": services,
+		"services": map[string]any{workspaceModuleName: service},
 		"volumes":  map[string]any{volume: volumeSpec},
 	})
 }
