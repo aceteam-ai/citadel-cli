@@ -87,7 +87,7 @@ func runChat(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	client, err := newChatClient(choice, host)
+	client, err := newChatClient(choice)
 	if err != nil {
 		return fmt.Errorf("resolve engine %q endpoint: %w", choice.Engine, err)
 	}

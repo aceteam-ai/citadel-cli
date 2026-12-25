@@ -13,8 +13,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -374,7 +376,7 @@ func TestLocalModelsHostServesChatAndMCPTools(t *testing.T) {
 	}
 
 	unload()
-	client, err := newChatClient(localchat.EngineChoice{Engine: localmodels.HostEngineName, Model: host.Model, Port: host.Port}, host)
+	client, err := newChatClient(localchat.EngineChoice{Engine: localmodels.HostEngineName, Model: host.Model, Port: host.Port})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +399,7 @@ func TestLocalModelsHostServesChatAndMCPTools(t *testing.T) {
 		chatClient: mesh.NewClient((&net.Dialer{}).DialContext),
 		modelHost:  findModelHost,
 	}
-	listed, err := localListModelsCall(deps)
+	listed, err := localListModelsCall(t.Context(), deps)
 	if err != nil || !strings.Contains(listed, `"engine":"local-model"`) || !strings.Contains(listed, `"Example-7B"`) ||
 		strings.Contains(listed, host.Key) {
 		t.Fatalf("local_list_models = %s, %v", listed, err)
@@ -406,6 +408,78 @@ func TestLocalModelsHostServesChatAndMCPTools(t *testing.T) {
 	reply, err := localChatCall(t.Context(), deps, json.RawMessage(`{"prompt":"hi"}`))
 	if err != nil || !strings.Contains(reply, "hello from the host") {
 		t.Fatalf("local_chat = %s, %v", reply, err)
+	}
+}
+
+// An open chat outlives its host. Whoever listens on the dead host's port next
+// must receive neither the API key, which later hosts reuse, nor a message.
+func TestLocalModelsHostChatRefusesAPortTakeover(t *testing.T) {
+	f := newHostFixture(t)
+	if _, err := runHostCommand(t, localModelsStartCmd, "Example-7B.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	host := f.waitState(t, localmodels.HostReady)
+	client, err := newChatClient(localchat.EngineChoice{Engine: localmodels.HostEngineName, Model: host.Model, Port: host.Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(text string) error {
+		return client.Stream(t.Context(), []localchat.Message{{Role: "user", Content: text}}, 0, func(localchat.StreamChunk) {})
+	}
+	if err := send("hi"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runHostCommand(t, localModelsStopCmd); err != nil {
+		t.Fatal(err)
+	}
+
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(host.Port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	other := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, `{"state":"ready"}`)
+	}))
+	_ = other.Listener.Close()
+	other.Listener = listener
+	other.Start()
+	defer other.Close()
+	if err := send("private text"); err == nil || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("send after the host stopped = %v", err)
+	}
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("the new listener received %d requests", n)
+	}
+
+	// The same chat works again once the user's own host is back, on whatever
+	// port that host got.
+	if _, err := runHostCommand(t, localModelsStartCmd, "Example-7B.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitState(t, localmodels.HostReady)
+	if err := send("hi again"); err != nil || requests.Load() != 0 {
+		t.Fatalf("send to the new host = %v, other listener saw %d requests", err, requests.Load())
+	}
+}
+
+// A host that stops during the wait must not leave its old address in use.
+func TestLocalModelsHostIsFoundAgainAfterTheWait(t *testing.T) {
+	f := newHostFixture(t)
+	if _, err := runHostCommand(t, localModelsStartCmd, "Example-7B.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	host := f.waitState(t, localmodels.HostReady)
+	calls := 0
+	find := func() (*localmodels.HostConnection, error) {
+		if calls++; calls > 1 {
+			return nil, nil
+		}
+		return host, nil
+	}
+	if got, err := readyModelHost(t.Context(), find, host.Model, nil); got != nil || err == nil {
+		t.Fatalf("readyModelHost = %+v, %v", got, err)
 	}
 }
 

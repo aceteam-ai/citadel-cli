@@ -722,6 +722,9 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		if limitsErr := rt.PreflightLimitControllers(requiredControllers...); limitsErr != nil {
 			return nil, fmt.Errorf("cannot start %s: %w", svc.Name, limitsErr)
 		}
+		if netErr := rt.PreflightNetworkNone(composePath); netErr != nil {
+			return nil, fmt.Errorf("cannot start %s: %w", svc.Name, netErr)
+		}
 		actualComposePath := composePath
 		cleanupPodmanCompose := func() {}
 		if rt.EngineBin == "podman" {
@@ -1620,6 +1623,7 @@ var serviceModelEnvVar = map[string]string{
 	"llamacpp":   "LLAMACPP_MODEL",
 	"llamampere": "LLAMAMPERE_MODEL",
 	"bonsai":     "BONSAI_MODEL",
+	"basalt":     "BASALT_MODEL",
 	// citadel-cli#2298: how the 500M size is selected on a node.
 	"granite-docling": "GRANITE_DOCLING_MODEL",
 }
@@ -1662,7 +1666,7 @@ func ggufRepoFiles(engineName string) func(string) []string {
 			}
 			var ggufs []string
 			for _, f := range files {
-				if strings.HasSuffix(strings.ToLower(f), ".gguf") {
+				if strings.HasSuffix(strings.ToLower(f), embeddedservices.ModelFileExt(engineName)) {
 					ggufs = append(ggufs, f)
 				}
 			}
@@ -1691,17 +1695,17 @@ func ggufRepoFiles(engineName string) func(string) []string {
 
 // resolveServiceModelFile maps a SERVICE_START model reference to the value to
 // persist. Engines that do not select a GGUF file keep the reference unchanged.
-// For llamacpp/bonsai, services.ResolveGGUFModel owns the rules (exact relative
+// Otherwise services.ResolveModelFile owns the rules (exact relative
 // path, repo/quantization name, shard 00001, ambiguity and escape refusals).
 func resolveServiceModelFile(engineName, model string) (string, error) {
-	if !embeddedservices.IsGGUFModelEngine(engineName) {
+	if !embeddedservices.IsModelFileEngine(engineName) {
 		return model, nil
 	}
 	dir, err := ggufStoreDir(engineName)
 	if err != nil {
 		return "", err
 	}
-	return embeddedservices.ResolveGGUFModel(dir, model, ggufRepoFiles(engineName))
+	return embeddedservices.ResolveModelFile(engineName, dir, model, ggufRepoFiles(engineName))
 }
 
 // modelIDPattern is the conservative allowlist for model identifiers persisted

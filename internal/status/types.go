@@ -163,7 +163,8 @@ type CIStatus struct {
 	State        string         `json:"state"`
 	Provisioning CIProvisioning `json:"provisioning"`
 	Slots        []CISlot       `json:"slots,omitempty"`
-	// PauseReasons is reserved for the guards slice (S2); S1 never sets it.
+	// PauseReasons names the guards holding the role, with the reading
+	// behind each. Only the thermal guard sets it so far.
 	PauseReasons      []CIPauseReason `json:"pause_reasons,omitempty"`
 	LastJobFinishedAt *time.Time      `json:"last_job_finished_at,omitempty"`
 	// RecentJobs are the last finished jobs (bounded). A job stays listed
@@ -180,7 +181,7 @@ type CIProvisioning struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
-// CIPauseReason is reserved for the S2 guards.
+// CIPauseReason is one guard holding the CI role.
 type CIPauseReason struct {
 	Guard   string     `json:"guard"`
 	Reading string     `json:"reading,omitempty"`

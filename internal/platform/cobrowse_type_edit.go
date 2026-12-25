@@ -98,6 +98,9 @@ type TypeOptions struct {
 	// Clear selects the target's whole content so the insert replaces it; with
 	// empty text the content is deleted.
 	Clear bool
+	// ExpectedSite, when set, is the site key the page must be on right before
+	// the insert or delete.
+	ExpectedSite string
 }
 
 func (o TypeOptions) validate(text string) error {
@@ -307,13 +310,17 @@ func (r *actionRun) loaderID() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return r.loaderFrom(res), nil
+}
+
+func (r *actionRun) loaderFrom(res map[string]any) string {
 	if r.frameID != "" {
-		return extractFrameLoader(res, r.frameID), nil
+		return extractFrameLoader(res, r.frameID)
 	}
 	tree, _ := res["frameTree"].(map[string]any)
 	frame, _ := tree["frame"].(map[string]any)
 	id, _ := frame["loaderId"].(string)
-	return id, nil
+	return id
 }
 
 // boundStep runs fn on the bound element with optional call arguments. A
@@ -359,13 +366,22 @@ func (r *actionRun) boundStep(b editBinding, fn string, mapGone bool, args ...an
 // document, the same element still focused and, with clear, the selection still
 // spanning the whole content. A field that cannot report selection offsets
 // (email, number) passes here; the replace is confirmed after the insert by the
-// exact-match read-back, on every clear path.
+// exact-match read-back, on every clear path. The expected site is checked on the
+// same frame tree read as the document, so the element verified next belongs to a
+// document that is on the site; a page that left it is ErrTargetChanged, because
+// no text or key was sent.
 func (r *actionRun) verifyBound(b editBinding, clear bool) error {
-	loader, err := r.loaderID()
+	tree, err := r.conn.Call("Page.getFrameTree", nil)
 	if err != nil {
+		if r.site != "" {
+			return ErrTargetChanged
+		}
 		return err
 	}
-	if loader != b.loaderID {
+	if err := treeOnSite(tree, r.site); err != nil {
+		return err
+	}
+	if r.loaderFrom(tree) != b.loaderID {
 		return errEditTargetMoved
 	}
 	obj, err := r.boundStep(b, editVerifyFn, true, clear)
@@ -411,7 +427,8 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 			}
 			r.frameID, r.frameContext = frame.id, frame.contextID
 		}
-		return r.typeEdit(text, o)
+		r.site = o.ExpectedSite
+		return r.offSiteRefusal(r.typeEdit(text, o))
 	})
 	if err != nil {
 		return st, err
@@ -425,6 +442,10 @@ func (m *CobrowseSessionManager) TypeWith(id, text string, o TypeOptions) (Cobro
 // it once per text field on the batch's one connection.
 func (r *actionRun) typeEdit(text string, o TypeOptions) error {
 	if err := r.fence(); err != nil {
+		return err
+	}
+	// Before focus moves in the page; the bound forms check again in verifyBound.
+	if err := r.siteFence(); err != nil {
 		return err
 	}
 	ran := false
@@ -529,6 +550,11 @@ var errFieldNotEmptied = errors.New("the field was not emptied")
 // Shift=8), limited to the CheckKeyChord allowlist. A refused chord sends
 // nothing.
 func (m *CobrowseSessionManager) KeyWith(id, key string, modifiers int) (CobrowseSessionStatus, error) {
+	return m.KeyOnSite(id, key, modifiers, "")
+}
+
+// KeyOnSite is KeyWith with an expected site; an empty site is no fence.
+func (m *CobrowseSessionManager) KeyOnSite(id, key string, modifiers int, site string) (CobrowseSessionStatus, error) {
 	if err := CheckKeyChord(key, modifiers); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
@@ -546,7 +572,11 @@ func (m *CobrowseSessionManager) KeyWith(id, key string, modifiers int) (Cobrows
 		return CobrowseSessionStatus{}, fmt.Errorf("unsupported key")
 	}
 	st, err := s.runAction(b, p, "key", func(r *actionRun) error {
+		r.site = site
 		if err := r.fence(); err != nil {
+			return err
+		}
+		if err := r.siteFence(); err != nil {
 			return err
 		}
 		return r.pressKey(key, modifiers)
