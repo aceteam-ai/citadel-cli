@@ -104,7 +104,11 @@ type sessionRecord struct {
 	// BrowserVersion is the launched browser's product string (cleanBrowserVersion).
 	BrowserVersion string `json:"browser_version,omitempty"`
 	Display        string `json:"display,omitempty"`
-	DebugPort      int    `json:"debug_port"`
+	// DebugPort is a TCP port, and 0 for a pipe session: a pipe handle means
+	// nothing outside the process that made it.
+	DebugPort int `json:"debug_port"`
+	// Pipe records a session driven over a pipe, which is never adopted.
+	Pipe bool `json:"pipe,omitempty"`
 	// BrowserID is the per-launch random id in the browser's CDP websocket URL
 	// (/devtools/browser/<id>). Adoption requires the recorded port to report it.
 	BrowserID    string `json:"browser_id,omitempty"`
@@ -410,6 +414,9 @@ func (s *cobrowseSession) persistRecord() {
 		Generation:         s.generation,
 		PendingEnd:         s.pendingEnd,
 	}
+	if proc.overPipe() {
+		rec.Pipe, rec.DebugPort = true, 0
+	}
 	regDir := s.regDir
 	if !s.startedAt.IsZero() {
 		rec.StartedAt = s.startedAt.UTC().Format(time.RFC3339)
@@ -456,6 +463,9 @@ func verifyAdoptable(baseDir, dir string, rec sessionRecord) error {
 	}
 	if rec.DownloadDeny {
 		return errors.New("download deny session cannot be adopted without its policy watcher")
+	}
+	if rec.Pipe {
+		return errors.New("pipe session ended with the process that held its pipe")
 	}
 	if rec.Egress != "" {
 		// The browser still points at the old process's loopback guard port.
