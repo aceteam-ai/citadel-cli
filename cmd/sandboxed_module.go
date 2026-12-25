@@ -34,7 +34,7 @@ const sandboxExposureDoctorNote = "sandboxed helper modules are refused on this 
 
 // sandboxHostExposedServices checks desired configuration and running
 // containers. Any unknown result refuses dispatch.
-func sandboxHostExposedServices() ([]string, error) {
+func sandboxHostExposedServices(ctx context.Context, rt catalog.ContainerRuntime) ([]string, error) {
 	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		return nil, err
@@ -43,9 +43,9 @@ func sandboxHostExposedServices() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	live, err := runningHostExposures(ctx, catalog.SelectContainerRuntime().EngineBin)
+	live, err := runningHostExposures(ctx, rt)
 	if err != nil {
 		return nil, err
 	}

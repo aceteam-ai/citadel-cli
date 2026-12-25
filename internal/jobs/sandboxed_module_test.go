@@ -23,7 +23,7 @@ func fakeDeps(preflightErr, engineErr error, imagePresent bool) sandboxRuntimeDe
 		preflight:     func(catalog.ContainerRuntime) error { return preflightErr },
 		engineReady:   func(context.Context, catalog.ContainerRuntime) error { return engineErr },
 		imagePresent:  func(context.Context, catalog.ContainerRuntime, string) bool { return imagePresent },
-		hostExposure:  func() ([]string, error) { return nil, nil },
+		hostExposure:  func(context.Context, catalog.ContainerRuntime) ([]string, error) { return nil, nil },
 	}
 }
 
@@ -36,7 +36,7 @@ func TestEnsureSandboxedModuleRefusesHostExposure(t *testing.T) {
 
 	t.Run("exposed engine -> terminal refusal naming it", func(t *testing.T) {
 		d := fakeDeps(nil, nil, true)
-		d.hostExposure = func() ([]string, error) { return []string{"ollama"}, nil }
+		d.hostExposure = func(context.Context, catalog.ContainerRuntime) ([]string, error) { return []string{"ollama"}, nil }
 		err := ensureSandboxedModuleAvailable(ctx, okSpec(), d)
 		if !errors.Is(err, ErrSandboxedModuleUnavailable) {
 			t.Fatalf("err = %v, want a refusal matching ErrSandboxedModuleUnavailable", err)
@@ -58,7 +58,9 @@ func TestEnsureSandboxedModuleRefusesHostExposure(t *testing.T) {
 
 	t.Run("exposure unknown -> refusal", func(t *testing.T) {
 		d := fakeDeps(nil, nil, true)
-		d.hostExposure = func() ([]string, error) { return nil, errors.New("manifest unreadable") }
+		d.hostExposure = func(context.Context, catalog.ContainerRuntime) ([]string, error) {
+			return nil, errors.New("manifest unreadable")
+		}
 		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) || !strings.Contains(err.Error(), "cannot verify host exposure") {
 			t.Fatalf("err = %v, want refusal", err)
 		}
@@ -74,12 +76,17 @@ func TestEnsureSandboxedModuleRefusesHostExposure(t *testing.T) {
 
 	t.Run("no source installed -> production seam refuses", func(t *testing.T) {
 		SetSandboxHostExposureSource(nil)
-		if _, err := currentSandboxHostExposure(); err == nil {
+		if _, err := currentSandboxHostExposure(ctx, catalog.ContainerRuntime{}); err == nil {
 			t.Fatal("an uninstalled source must read as unknown")
 		}
-		SetSandboxHostExposureSource(func() ([]string, error) { return nil, nil })
+		SetSandboxHostExposureSource(func(gotCtx context.Context, rt catalog.ContainerRuntime) ([]string, error) {
+			if gotCtx != ctx || rt.EngineBin != "docker" {
+				return nil, errors.New("caller context or selected runtime was lost")
+			}
+			return nil, nil
+		})
 		t.Cleanup(func() { SetSandboxHostExposureSource(nil) })
-		if got, err := currentSandboxHostExposure(); err != nil || len(got) != 0 {
+		if got, err := currentSandboxHostExposure(ctx, catalog.ContainerRuntime{EngineBin: "docker"}); err != nil || len(got) != 0 {
 			t.Fatalf("installed source = %v, %v", got, err)
 		}
 	})
@@ -111,6 +118,25 @@ func TestSandboxedModuleCapabilitiesPreset(t *testing.T) {
 func TestProbeSandboxedRuntime(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("exposure uses the selected runtime and caller context", func(t *testing.T) {
+		d := fakeDeps(nil, nil, true)
+		selections := 0
+		d.selectRuntime = func() catalog.ContainerRuntime {
+			selections++
+			return catalog.ContainerRuntime{EngineBin: "podman"}
+		}
+		d.hostExposure = func(gotCtx context.Context, rt catalog.ContainerRuntime) ([]string, error) {
+			if gotCtx != ctx || rt.EngineBin != "podman" {
+				return nil, errors.New("wrong context or runtime")
+			}
+			return nil, nil
+		}
+		st := probeSandboxedRuntime(ctx, d)
+		if !st.Available || selections != 1 {
+			t.Fatalf("status=%+v runtime selections=%d", st, selections)
+		}
+	})
+
 	t.Run("preflight fails -> unavailable", func(t *testing.T) {
 		st := probeSandboxedRuntime(ctx, fakeDeps(errors.New("cpu controller not delegated"), nil, true))
 		if st.Available {
@@ -140,7 +166,9 @@ func TestProbeSandboxedRuntime(t *testing.T) {
 
 	t.Run("live exposure -> heartbeat unavailable", func(t *testing.T) {
 		d := fakeDeps(nil, nil, true)
-		d.hostExposure = func() ([]string, error) { return []string{"running container"}, nil }
+		d.hostExposure = func(context.Context, catalog.ContainerRuntime) ([]string, error) {
+			return []string{"running container"}, nil
+		}
 		st := probeSandboxedRuntime(ctx, d)
 		if st.Available || !strings.Contains(st.Reason, "host exposure detected") {
 			t.Fatalf("status = %+v", st)
@@ -149,7 +177,9 @@ func TestProbeSandboxedRuntime(t *testing.T) {
 
 	t.Run("inspection error -> heartbeat unavailable", func(t *testing.T) {
 		d := fakeDeps(nil, nil, true)
-		d.hostExposure = func() ([]string, error) { return nil, errors.New("inspect failed") }
+		d.hostExposure = func(context.Context, catalog.ContainerRuntime) ([]string, error) {
+			return nil, errors.New("inspect failed")
+		}
 		st := probeSandboxedRuntime(ctx, d)
 		if st.Available || !strings.Contains(st.Reason, "cannot verify host exposure") {
 			t.Fatalf("status = %+v", st)

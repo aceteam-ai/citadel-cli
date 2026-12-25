@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/compose"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
@@ -43,7 +43,7 @@ func strictExposedManifestServices(manifest *CitadelManifest, configDir string) 
 				env[key] = v
 			}
 		}
-		unsafe, err := strictComposeHostExposure(content, env, path, allowedBindKey)
+		unsafe, err := strictComposeHostExposure(content, env, path, allowedBindKey, addr != "")
 		if err != nil {
 			return nil, fmt.Errorf("service %s: %w", s.Name, err)
 		}
@@ -55,10 +55,10 @@ func strictExposedManifestServices(manifest *CitadelManifest, configDir string) 
 }
 
 func sandboxComposeContent(s Service, configDir string) (string, string, error) {
+	if strings.EqualFold(s.Type, "native") {
+		return "", "", fmt.Errorf("service %s is native and its host bind cannot be verified", s.Name)
+	}
 	if s.ComposeFile == "" {
-		if strings.EqualFold(s.Type, "native") {
-			return "", "", fmt.Errorf("service %s is native and its host bind cannot be verified", s.Name)
-		}
 		if embedded, ok := services.ServiceMap[s.Name]; ok {
 			path := filepath.Join(configDir, "services", s.Name+".yml")
 			if data, err := os.ReadFile(path); err == nil {
@@ -83,7 +83,7 @@ func sandboxComposeContent(s Service, configDir string) (string, string, error) 
 
 // Unknown network and port forms are errors, including unsupported variable
 // interpolation. Long-form ports publish to all interfaces without host_ip.
-func strictComposeHostExposure(content string, env map[string]string, path, allowedBindKey string) (bool, error) {
+func strictComposeHostExposure(content string, env map[string]string, path, allowedBindKey string, manifestBound bool) (bool, error) {
 	var doc struct {
 		Services map[string]struct {
 			NetworkMode string      `yaml:"network_mode"`
@@ -97,6 +97,7 @@ func strictComposeHostExposure(content string, env map[string]string, path, allo
 		return false, fmt.Errorf("compose file declares no services")
 	}
 	unsafe := false
+	interpolatedBind := false
 	for _, svc := range doc.Services {
 		switch svc.NetworkMode {
 		case "", "bridge", "none":
@@ -109,16 +110,17 @@ func strictComposeHostExposure(content string, env map[string]string, path, allo
 			bind := ""
 			switch port.Kind {
 			case yaml.ScalarNode:
-				if !validSandboxShortPort(port.Value) {
+				fields := sandboxShortPortFields(port.Value)
+				if fields == nil {
 					return false, fmt.Errorf("unrecognized short-form port syntax")
 				}
-				// Only known bind variables with an explicit manifest or process value
-				// can be resolved here. Other interpolations remain unknown.
-				if strings.Contains(port.Value, "${") {
-					known := allowedBindKey != "" && strings.Contains(port.Value, "${"+allowedBindKey)
-					if !known {
+				// Only the host-IP field can widen a publish. Host-port
+				// interpolation is safe when the host IP is literal loopback.
+				if len(fields) == 3 && strings.Contains(fields[0], "$") {
+					if !sandboxAllowedBindToken(fields[0], allowedBindKey) {
 						return false, fmt.Errorf("unresolved port interpolation")
 					}
+					interpolatedBind = true
 				}
 				var published bool
 				bind, published = services.ResolvePortSpecBind(port.Value, env)
@@ -155,26 +157,52 @@ func strictComposeHostExposure(content string, env map[string]string, path, allo
 			}
 		}
 	}
-	// Compose may load a project .env or a sibling --env-file. Their values
-	// could override interpolated bind defaults, so ambiguous files refuse.
-	if strings.Contains(content, "${") && path != "" {
+	// Env files only affect the exposure decision when the host-IP field
+	// interpolates the bind key and the manifest does not override that key.
+	if interpolatedBind && !manifestBound && path != "" {
 		for _, envPath := range []string{filepath.Join(filepath.Dir(path), ".env"), compose.SiblingEnvPath(path)} {
-			if _, err := os.Stat(envPath); err == nil {
-				return false, fmt.Errorf("compose env file makes interpolation ambiguous")
-			} else if !os.IsNotExist(err) {
-				return false, fmt.Errorf("cannot inspect compose env file: %w", err)
+			data, err := os.ReadFile(envPath)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return false, fmt.Errorf("cannot read compose env file: %w", err)
+			}
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "#") {
+					continue
+				}
+				if strings.HasPrefix(line, "export") && len(line) > len("export") && (line[len("export")] == ' ' || line[len("export")] == '\t') {
+					line = strings.TrimSpace(line[len("export"):])
+				}
+				key, value, found := strings.Cut(line, "=")
+				if !found || strings.TrimSpace(key) != allowedBindKey {
+					continue
+				}
+				value = strings.TrimSpace(value)
+				if len(value) >= 2 && (value[0] == '\'' && value[len(value)-1] == '\'' || value[0] == '"' && value[len(value)-1] == '"') {
+					value = value[1 : len(value)-1]
+				}
+				if !services.IsLoopbackBindAddr(value) {
+					unsafe = true
+				}
 			}
 		}
 	}
 	return unsafe, nil
 }
 
-// Count separators outside Compose interpolation. More than three fields is
-// not a short port publish form whose host address we can prove.
-func validSandboxShortPort(spec string) bool {
-	separators, expansion := 0, false
+// Split only on separators outside Compose interpolation. More than three
+// fields is not a short port publish form whose host address we can prove.
+func sandboxShortPortFields(spec string) []string {
+	var fields []string
+	start, expansion := 0, false
 	for i := 0; i < len(spec); i++ {
 		if i+1 < len(spec) && spec[i] == '$' && spec[i+1] == '{' {
+			if expansion {
+				return nil
+			}
 			expansion = true
 			i++
 			continue
@@ -184,25 +212,44 @@ func validSandboxShortPort(spec string) bool {
 			continue
 		}
 		if !expansion && spec[i] == ':' {
-			separators++
+			fields = append(fields, spec[start:i])
+			start = i + 1
 		}
 	}
-	return !expansion && separators <= 2 && strings.TrimSpace(spec) != ""
+	if expansion || len(fields) > 2 || strings.TrimSpace(spec) == "" {
+		return nil
+	}
+	return append(fields, spec[start:])
+}
+
+func sandboxAllowedBindToken(token, key string) bool {
+	if key == "" || !strings.HasPrefix(token, "${"+key) {
+		return false
+	}
+	if token == "${"+key+"}" {
+		return true
+	}
+	defaultPrefix := "${" + key + ":-"
+	if !strings.HasPrefix(token, defaultPrefix) || !strings.HasSuffix(token, "}") {
+		return false
+	}
+	def := strings.TrimSuffix(strings.TrimPrefix(token, defaultPrefix), "}")
+	return def != "" && !strings.ContainsAny(def, "${}")
 }
 
 // The selected runtime is authoritative even when containers are absent from
 // the manifest. Any list or inspect failure is an unknown exposure.
-func runningHostExposures(ctx context.Context, engine string) ([]string, error) {
-	if engine == "" {
+func runningHostExposures(ctx context.Context, rt catalog.ContainerRuntime) ([]string, error) {
+	if rt.EngineBin == "" {
 		return nil, fmt.Errorf("container runtime is not selected")
 	}
-	ids, err := exec.CommandContext(ctx, engine, "ps", "-q").Output()
+	ids, err := rt.EngineCommandContext(ctx, "ps", "-q").Output()
 	if err != nil {
 		return nil, fmt.Errorf("cannot list running containers: %w", err)
 	}
 	var exposed []string
 	for _, id := range strings.Fields(string(ids)) {
-		out, err := exec.CommandContext(ctx, engine, "inspect", id).Output()
+		out, err := rt.EngineCommandContext(ctx, "inspect", id).Output()
 		if err != nil {
 			return nil, fmt.Errorf("cannot inspect running container: %w", err)
 		}

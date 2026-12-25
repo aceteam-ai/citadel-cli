@@ -75,7 +75,7 @@ func (e *sandboxHostExposedError) Is(target error) bool {
 
 // SandboxHostExposureFunc lists configured services or running containers with
 // a non-loopback host listener. An error means the answer is unknown.
-type SandboxHostExposureFunc func() ([]string, error)
+type SandboxHostExposureFunc func(context.Context, catalog.ContainerRuntime) ([]string, error)
 
 var (
 	sandboxHostExposureMu  sync.RWMutex
@@ -92,14 +92,14 @@ func SetSandboxHostExposureSource(f SandboxHostExposureFunc) {
 	sandboxHostExposureSrc = f
 }
 
-func currentSandboxHostExposure() ([]string, error) {
+func currentSandboxHostExposure(ctx context.Context, rt catalog.ContainerRuntime) ([]string, error) {
 	sandboxHostExposureMu.RLock()
 	f := sandboxHostExposureSrc
 	sandboxHostExposureMu.RUnlock()
 	if f == nil {
 		return nil, errors.New("no host exposure source installed")
 	}
-	return f()
+	return f(ctx, rt)
 }
 
 // SandboxedRuntimeStatus is the generic (per-NODE, not per-module) availability
@@ -136,7 +136,7 @@ type sandboxRuntimeDeps struct {
 	preflight     func(rt catalog.ContainerRuntime) error
 	engineReady   func(ctx context.Context, rt catalog.ContainerRuntime) error
 	imagePresent  func(ctx context.Context, rt catalog.ContainerRuntime, ref string) bool
-	hostExposure  func() ([]string, error)
+	hostExposure  SandboxHostExposureFunc
 }
 
 func defaultSandboxRuntimeDeps() sandboxRuntimeDeps {
@@ -169,7 +169,7 @@ func probeSandboxedRuntime(ctx context.Context, d sandboxRuntimeDeps) SandboxedR
 	if d.hostExposure == nil {
 		return SandboxedRuntimeStatus{Reason: "host exposure check is unavailable"}
 	}
-	exposed, err := d.hostExposure()
+	exposed, err := d.hostExposure(ctx, rt)
 	if err != nil {
 		return SandboxedRuntimeStatus{Reason: "cannot verify host exposure: check the manifest, compose files, and selected runtime inspection"}
 	}

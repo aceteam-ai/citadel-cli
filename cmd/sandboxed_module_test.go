@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/services"
 )
 
@@ -38,6 +39,7 @@ func TestStrictSandboxManifestExposure(t *testing.T) {
 		{"corrupt compose", Service{Name: "custom", ComposeFile: "bad.yml"}, "services: ["},
 		{"unknown port", Service{Name: "custom", ComposeFile: "bad.yml"}, "services:\n  custom:\n    ports:\n      - [8000, 8000]\n"},
 		{"unknown network", Service{Name: "custom", ComposeFile: "bad.yml"}, "services:\n  custom:\n    network_mode: strange\n"},
+		{"native with compose", Service{Name: "custom", Type: "native", ComposeFile: custom}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.content != "" {
@@ -53,7 +55,7 @@ func TestStrictSandboxManifestExposure(t *testing.T) {
 		"services:\n  custom:\n    ports:\n      - target: 8000\n        published: 8000\n",
 		"services:\n  custom:\n    ports:\n      - '8000'\n",
 	} {
-		unsafe, err := strictComposeHostExposure(content, nil, "", "")
+		unsafe, err := strictComposeHostExposure(content, nil, "", "", false)
 		if err != nil || !unsafe {
 			t.Fatalf("content %q: unsafe=%v err=%v", content, unsafe, err)
 		}
@@ -74,9 +76,87 @@ func TestStrictSandboxManifestExposure(t *testing.T) {
 	t.Setenv(services.EnvOllamaBind, "")
 	composeFile := write("ollama.yml", services.ServiceMap["ollama"])
 	write("ollama.env", services.EnvOllamaBind+"=0.0.0.0\n")
-	if _, err := strictExposedManifestServices(&CitadelManifest{Services: []Service{{Name: "ollama", ComposeFile: composeFile}}}, dir); err == nil {
-		t.Fatal("env-file bind must not clear the guard")
+	got, err = strictExposedManifestServices(&CitadelManifest{Services: []Service{{Name: "ollama", ComposeFile: composeFile}}}, dir)
+	if err != nil || !reflect.DeepEqual(got, []string{"ollama"}) {
+		t.Fatalf("env-file wildcard bind exposed=%v err=%v", got, err)
 	}
+}
+
+func TestStrictSandboxShortPortBindInterpolation(t *testing.T) {
+	key := services.EnvOllamaBind
+	for _, tc := range []struct {
+		name, port, key string
+		unsafe, wantErr bool
+	}{
+		{"allowed default", "${" + key + ":-127.0.0.1}:11434:11434", key, false, false},
+		{"allowed bare token", "${" + key + "}:11434:11434", key, false, false},
+		{"variable prefix", "${" + key + "_ALT:-127.0.0.1}:11434:11434", key, false, true},
+		{"variable in host port", "${OTHER_IP:-127.0.0.1}:${" + key + "}:11434", key, false, true},
+		{"alternate operator", "${" + key + ":+0.0.0.0}:11434:11434", key, false, true},
+		{"literal loopback with host port variable", "127.0.0.1:${HOST_PORT}:11434", "", false, false},
+		{"literal wildcard with host port variable", "0.0.0.0:${HOST_PORT}:11434", "", true, false},
+		{"host port variable without IP", "${HOST_PORT}:11434", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := "services:\n  service:\n    ports:\n      - '" + tc.port + "'\n"
+			unsafe, err := strictComposeHostExposure(content, map[string]string{key: "127.0.0.1"}, "", tc.key, false)
+			if unsafe != tc.unsafe || (err != nil) != tc.wantErr {
+				t.Fatalf("unsafe=%v err=%v", unsafe, err)
+			}
+		})
+	}
+	for _, name := range []string{"kokoro", "omnivoice", "sanotts"} {
+		t.Run(name, func(t *testing.T) {
+			got, err := strictExposedManifestServices(&CitadelManifest{Services: []Service{{Name: name}}}, t.TempDir())
+			if err != nil || len(got) != 0 {
+				t.Fatalf("embedded loopback service exposed=%v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestStrictSandboxComposeEnvFiles(t *testing.T) {
+	key := services.EnvOllamaBind
+	for _, tc := range []struct {
+		name, envName, envContent, manifestBind string
+		unsafe                                  bool
+	}{
+		{"unrelated sibling env", "ollama.env", "MODEL=small\n", "", false},
+		{"unrelated project env", ".env", "IMAGE_TAG=local\n", "", false},
+		{"wildcard sibling env", "ollama.env", key + "=0.0.0.0\n", "", true},
+		{"wildcard project env", ".env", key + "=0.0.0.0\n", "", true},
+		{"exported wildcard env", "ollama.env", "export  " + key + "=0.0.0.0\n", "", true},
+		{"quoted loopback env", "ollama.env", key + "='127.0.0.1'\n", "", false},
+		{"explicit manifest bind", "ollama.env", key + "=0.0.0.0\n", "loopback", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "ollama.yml"), []byte(services.ServiceMap["ollama"]), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, tc.envName), []byte(tc.envContent), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(key, "")
+			got, err := strictExposedManifestServices(&CitadelManifest{Services: []Service{{Name: "ollama", Bind: tc.manifestBind, ComposeFile: "ollama.yml"}}}, dir)
+			if err != nil || (len(got) > 0) != tc.unsafe {
+				t.Fatalf("exposed=%v err=%v", got, err)
+			}
+		})
+	}
+	t.Run("literal host IP with image tag env", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "tei.yml"), []byte(services.ServiceMap["tei"]), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "tei.env"), []byte("IMAGE_TAG=local\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := strictExposedManifestServices(&CitadelManifest{Services: []Service{{Name: "tei", ComposeFile: "tei.yml"}}}, dir)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("literal host IP exposed=%v err=%v", got, err)
+		}
+	})
 }
 
 func TestInspectHostExposure(t *testing.T) {
@@ -99,7 +179,7 @@ func TestInspectHostExposure(t *testing.T) {
 			}
 		})
 	}
-	if _, err := runningHostExposures(context.Background(), "does-not-exist-sandbox-runtime"); err == nil || !strings.Contains(err.Error(), "list") {
+	if _, err := runningHostExposures(context.Background(), catalog.ContainerRuntime{EngineBin: "does-not-exist-sandbox-runtime"}); err == nil || !strings.Contains(err.Error(), "list") {
 		t.Fatalf("runtime failure = %v", err)
 	}
 }
@@ -114,20 +194,21 @@ func TestRunningHostExposuresIncludesUnlistedContainers(t *testing.T) {
 	if err := os.WriteFile(engine, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	got, err := runningHostExposures(context.Background(), engine)
+	rt := catalog.ContainerRuntime{EngineBin: engine}
+	got, err := runningHostExposures(context.Background(), rt)
 	if err != nil || !reflect.DeepEqual(got, []string{"running container"}) {
 		t.Fatalf("exposure=%v err=%v", got, err)
 	}
 	if err := os.WriteFile(engine, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runningHostExposures(context.Background(), engine); err == nil {
+	if _, err := runningHostExposures(context.Background(), rt); err == nil {
 		t.Fatal("runtime list failure must refuse")
 	}
 	if err := os.WriteFile(engine, []byte("#!/bin/sh\nif [ \"$1\" = ps ]; then echo unlisted; else echo '{}'; fi\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runningHostExposures(context.Background(), engine); err == nil {
+	if _, err := runningHostExposures(context.Background(), rt); err == nil {
 		t.Fatal("incomplete runtime inspection must refuse")
 	}
 }
