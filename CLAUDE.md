@@ -680,9 +680,9 @@ turns it off locally. `TestEgress*` in `internal/platform` and the
 separate document-level host policy that sits above this address floor.
 
 `platform.targetSet` owns a session's open pages (S15, aceteam#13503): popups
-and new tabs. It is local mode only: a manager opts in with
-`EnableTargetTracking`; the node-wide manager does not, and its status, actions
-and stream are unchanged. `reconcileTargets` is the pure rule: a page becomes
+and new tabs. A manager opts in with `EnableTargetTracking`;
+both local mode and the node-wide manager (`newNodeCobrowseSessionManager`) do,
+so tracking never identifies local mode. `reconcileTargets` is the pure rule: a page becomes
 active only when the browser reports (`Target.getTargets` openerId; `/json` has
 no opener) that the active page opened it, a page opened by a background tab
 stays listed until the user picks it, and a closing page returns to the most
@@ -915,13 +915,15 @@ table is memory only. In jobs, `CobrowseSessionHandler.sealedUnlock` decides whe
 under it; a plain `pin` start is unchanged. `jobprivacy` drops both envelope fields from retained copies.
 Tests: `internal/cobrowseprofile/sealedunlock_test.go`, `internal/jobs/cobrowse_session_sealed_test.go`.
 
-`platform.pipeRequiredFor` decides whether a saved-profile or local-mode (tracking, #1584) session is driven over a private pipe
+`platform.pipeRequiredFor` decides whether a session is driven over a private pipe: one with a
+saved profile, or any session of a manager marked with `EnableLocalMode` (#1584). Page tracking is not that
+signal, because the node-wide manager tracks pages too. The pipe is used
 instead of a loopback TCP port (citadel-cli#2597, Linux only so far). `cdppipe.Broker` owns the pipe and
 serves the usual `/json` and `/devtools` endpoints in memory, so co-browse code still takes an int
 "debug port": a value for which `cdppipe.IsHandle` is true is a broker, is above every TCP port, and is
 reachable only through `cdppipe.DialContext`. New code that dials CDP must use `cdppipe.Dialer` or
-`cdppipe.Transport`, or it fails on a saved profile. There is no TCP fallback: such a session never runs in
-the container and never detaches, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
+`cdppipe.Transport`, or it fails on a pipe session. There is no TCP fallback: such a session never runs in
+the container and never detaches, `prepareSelfRestart` stops it, its registry record holds no port and is never adopted, `defaultLaunchCobrowseProc` refuses a runner that ignored the pipe, and
 `pipeBrowserBinary` starts the browser executable itself because launcher scripts leak the pipe to helpers.
 The browser exits when the pipe closes. `platform.ProfileIsolation` stays `none` until the browser also
 runs as its own user: a process of the node's user can still read the working dir. Root is out of scope.

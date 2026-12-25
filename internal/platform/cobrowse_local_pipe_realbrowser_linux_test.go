@@ -13,7 +13,7 @@ import (
 )
 
 // TestCobrowseRealBrowserLocalModePipe is #1584's acceptance on Linux: a local
-// mode (page-tracking) session without a saved profile opens no listening TCP
+// mode session without a saved profile opens no listening TCP
 // port, and actions, popup tracking and screenshots still work over the pipe.
 func TestCobrowseRealBrowserLocalModePipe(t *testing.T) {
 	e := newRealEnv(t)
@@ -28,6 +28,7 @@ func TestCobrowseRealBrowserLocalModePipe(t *testing.T) {
 	defer srv.Close()
 
 	m := e.manager()
+	m.EnableLocalMode()
 	m.EnableTargetTracking(nil, nil)
 	st := startReal(t, m, srv.URL+"/")
 	if !cdppipe.IsHandle(st.DebugPort) {

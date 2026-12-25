@@ -327,6 +327,7 @@ func newLocalCobrowseRuntime(opts localCobrowseOptions) *localCobrowseRuntime {
 		},
 	})
 	if manager != nil {
+		manager.EnableLocalMode()
 		// A popup or new tab passes the same address filter as navigation;
 		// the egress guard still covers its connections.
 		manager.EnableTargetTracking(rt.svc.TargetPolicy(), rt.svc.RecordTargetEvent)
