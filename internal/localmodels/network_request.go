@@ -11,6 +11,9 @@ type explicitNetworkRequestKey struct{}
 // fetch model metadata, model files, or a pinned engine archive. Callers must
 // create this context at the action handler, never in a background poller.
 func WithExplicitNetworkRequest(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, explicitNetworkRequestKey{}, true)
 }
 

@@ -42,4 +42,7 @@ func TestLocalModelNetworkNeedsExplicitRequest(t *testing.T) {
 	if err := requireExplicitNetworkRequest(WithExplicitNetworkRequest(ctx)); err != nil {
 		t.Fatalf("explicit request refused: %v", err)
 	}
+	if err := requireExplicitNetworkRequest(WithExplicitNetworkRequest(nil)); err != nil {
+		t.Fatalf("explicit request with no parent context refused: %v", err)
+	}
 }
