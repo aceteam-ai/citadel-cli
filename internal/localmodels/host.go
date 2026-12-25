@@ -111,6 +111,7 @@ type HostStatus struct {
 type Host struct {
 	cfg       HostConfig
 	transport *http.Transport
+	controlMu sync.Mutex
 
 	mu          sync.Mutex
 	closed      bool
@@ -120,6 +121,7 @@ type Host struct {
 	reason      string
 	gen         uint64
 	cancelLoad  context.CancelFunc
+	loadDone    <-chan struct{}
 	engine      *RunningEngine
 	inflight    int
 	restarts    int
@@ -233,16 +235,22 @@ func (h *Host) Close() {
 // the engine has been stopped, so its GPU memory is free. The next request
 // loads the model again unless the GPU is held.
 func (h *Host) Unload() {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
 	h.mu.Lock()
 	reason := ""
 	if h.held {
 		reason = HostReasonHeld
 	}
 	eng := h.resetLocked(HostUnloaded, reason)
+	done := h.loadDone
 	h.restarts = 0
 	h.mu.Unlock()
 	if eng != nil {
 		eng.Stop()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -250,15 +258,27 @@ func (h *Host) Unload() {
 // would start, until ReleaseHold. It is the GPU sharing hook: an app that
 // needs the whole GPU (game mode) holds the host and gets the memory back.
 func (h *Host) Hold() {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
 	h.mu.Lock()
 	h.held = true
+	eng := h.resetLocked(HostUnloaded, HostReasonHeld)
+	done := h.loadDone
+	h.restarts = 0
 	h.mu.Unlock()
-	h.Unload()
+	if eng != nil {
+		eng.Stop()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 // ReleaseHold allows loads again. It loads nothing by itself: the next
 // request loads the model, as after an idle unload.
 func (h *Host) ReleaseHold() {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.held = false
@@ -294,10 +314,15 @@ func (h *Host) startLoadLocked(delay time.Duration) {
 		h.cancelLoad()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	h.cancelLoad = cancel
+	h.loadDone = done
 	h.state = HostLoading
 	h.reason = ""
-	go h.load(ctx, gen, delay)
+	go func() {
+		defer close(done)
+		h.load(ctx, gen, delay)
+	}()
 }
 
 func (h *Host) load(ctx context.Context, gen uint64, delay time.Duration) {

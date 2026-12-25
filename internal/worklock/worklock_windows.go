@@ -94,17 +94,23 @@ func acquireAt(path, version string, logf func(format string, args ...any), offs
 // disturbing it. It is the read-only counterpart to Acquire, not ownership
 // authority (see the Unix build for the full contract): a non-blocking exclusive LockFileEx probe on a separate handle
 // detects contention, the probe is unlocked immediately, and only a live citadel
-// holder PID is reported as held. A missing/stale/reused lock reports not held.
+// holder PID is reported as held. A missing or stale lock reports not held.
 func IsHeld(stateDir string) (held bool, holderPID int) {
-	return isHeldAt(LockPathForStateDir(stateDir), 0)
+	return isHeldAt(LockPathForStateDir(stateDir), 0, true)
 }
 
 // IsHeldFile is IsHeld for a lock taken with AcquireFile.
 func IsHeldFile(path string) (held bool, holderPID int) {
-	return isHeldAt(path, recordFreeLockOffset)
+	return isHeldAt(path, recordFreeLockOffset, true)
 }
 
-func isHeldAt(path string, offset uint32) (held bool, holderPID int) {
+// IsHeldFileByPID checks the OS lock and its recorded live PID without
+// requiring the executable name to match the worker name.
+func IsHeldFileByPID(path string) (held bool, holderPID int) {
+	return isHeldAt(path, recordFreeLockOffset, false)
+}
+
+func isHeldAt(path string, offset uint32, requireWorkerName bool) (held bool, holderPID int) {
 	f, err := os.OpenFile(path, os.O_RDONLY, 0o600)
 	if err != nil {
 		return false, 0
@@ -131,7 +137,7 @@ func isHeldAt(path string, offset uint32) (held bool, holderPID int) {
 		return false, 0
 	}
 
-	if rec.PID > 0 && processAlive(rec.PID) && processIsCitadel(rec.PID) {
+	if rec.PID > 0 && processAlive(rec.PID) && (!requireWorkerName || processIsCitadel(rec.PID)) {
 		return true, rec.PID
 	}
 	return false, 0

@@ -90,7 +90,7 @@ func serveLocalModelHost(ctx context.Context, stateDir, alias string, idle time.
 	if err != nil {
 		return err
 	}
-	controlKey, _, err := localmodels.EnsureHostControlKey(stateDir)
+	controlKey, _, err := localmodels.RotateHostControlKey(stateDir)
 	if err != nil {
 		return err
 	}

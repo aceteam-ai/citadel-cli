@@ -6,12 +6,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
 func controlAs(key string) func(*http.Request) {
@@ -103,6 +106,85 @@ func TestHostHoldAbandonsLoadInProgress(t *testing.T) {
 	}
 }
 
+func TestHostHoldWaitsForCancelledLaunchToStop(t *testing.T) {
+	launched := make(chan struct{})
+	finish := make(chan struct{})
+	stopped := make(chan struct{})
+	fixture := newHostFixture(t, func(int32) (*RunningEngine, error) {
+		close(launched)
+		<-finish
+		return &RunningEngine{Stop: func() { close(stopped) }}, nil
+	})
+	fixture.host.Load()
+	<-launched
+	held := make(chan struct{})
+	go func() { fixture.host.Hold(); close(held) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !fixture.host.Status().Held {
+		if time.Now().After(deadline) {
+			t.Fatal("hold did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-held:
+		t.Fatal("hold returned before launch completed")
+	default:
+	}
+	close(finish)
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hold did not finish")
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("hold returned before the cancelled engine stopped")
+	}
+	if status := fixture.host.Status(); !status.Held || status.State != HostUnloaded {
+		t.Fatalf("hold status = %+v", status)
+	}
+}
+
+func TestHostUnloadWaitsForCancelledLaunchToStop(t *testing.T) {
+	launched := make(chan struct{})
+	finish := make(chan struct{})
+	stopped := make(chan struct{})
+	fixture := newHostFixture(t, func(int32) (*RunningEngine, error) {
+		close(launched)
+		<-finish
+		return &RunningEngine{Stop: func() { close(stopped) }}, nil
+	})
+	fixture.host.Load()
+	<-launched
+	unloaded := make(chan struct{})
+	go func() { fixture.host.Unload(); close(unloaded) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for fixture.host.Status().State != HostUnloaded {
+		if time.Now().After(deadline) {
+			t.Fatal("unload did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-unloaded:
+		t.Fatal("unload returned before launch completed")
+	default:
+	}
+	close(finish)
+	select {
+	case <-unloaded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("unload did not finish")
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("unload returned before the cancelled engine stopped")
+	}
+}
+
 func TestHostControlNeedsTheControlKey(t *testing.T) {
 	fixture := newHostFixture(t, func(int32) (*RunningEngine, error) {
 		return nil, errors.New("must not launch")
@@ -172,6 +254,11 @@ func TestControlHostUsesStateAndControlKey(t *testing.T) {
 	fixture := newHostFixture(t, func(int32) (*RunningEngine, error) {
 		return nil, errors.New("must not launch")
 	})
+	lock, err := worklock.AcquireFile(filepath.Join(dir, HostLockFileName), "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lock.Release)
 	if err := writePrivateFileAtomic(dir, HostControlKeyFileName, []byte(testControlKey+"\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +267,7 @@ func TestControlHostUsesStateAndControlKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteHostState(dir, HostState{Version: 1, PID: 1, Port: portNumber,
+	if err := WriteHostState(dir, HostState{Version: 1, PID: os.Getpid(), Port: portNumber,
 		Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName)}); err != nil {
 		t.Fatal(err)
 	}
@@ -194,5 +281,61 @@ func TestControlHostUsesStateAndControlKey(t *testing.T) {
 	}
 	if _, err := ControlHost(context.Background(), dir, "delete"); err == nil {
 		t.Fatal("unknown action accepted")
+	}
+}
+
+func TestControlHostRefusesStaleOrMismatchedLock(t *testing.T) {
+	dir := t.TempDir()
+	var captured atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured.Store(r.Header.Get("Authorization") != "")
+	}))
+	defer server.Close()
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	portNumber, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFileAtomic(dir, HostControlKeyFileName, []byte(testControlKey+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	writeState := func(pid int) {
+		t.Helper()
+		if err := WriteHostState(dir, HostState{Version: 1, PID: pid, Port: portNumber,
+			Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeState(os.Getpid())
+	if _, err := ControlHost(context.Background(), dir, HostControlStatus); !errors.Is(err, ErrHostNotRunning) {
+		t.Fatalf("stale state: %v", err)
+	}
+	lock, err := worklock.AcquireFile(filepath.Join(dir, HostLockFileName), "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeState(os.Getpid() + 1)
+	if _, err := ControlHost(context.Background(), dir, HostControlStatus); !errors.Is(err, ErrHostNotRunning) {
+		t.Fatalf("mismatched PID: %v", err)
+	}
+	lock.Release()
+	if captured.Load() {
+		t.Fatal("sent control key to an unverified port")
+	}
+}
+
+func TestRotateHostControlKeyChangesEachLaunch(t *testing.T) {
+	dir := t.TempDir()
+	first, path, err := RotateHostControlKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, nextPath, err := RotateHostControlKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := ReadHostKey(path)
+	if err != nil || first == second || second != read || path != nextPath {
+		t.Fatal("control key did not rotate or could not be read")
 	}
 }

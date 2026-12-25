@@ -107,11 +107,18 @@ func EnsureHostKey(dir string) (string, string, error) {
 	return ensureKeyFile(dir, HostKeyFileName)
 }
 
-// EnsureHostControlKey returns the control key, creating it on first use.
-// Only this OS user's own tools (the CLI, the setup page, a GPU sharing
-// mode) read it.
-func EnsureHostControlKey(dir string) (string, string, error) {
-	return ensureKeyFile(dir, HostControlKeyFileName)
+// RotateHostControlKey creates a new key for each host launch. Only this OS
+// user's own tools read it. The caller must hold the host lock while rotating.
+func RotateHostControlKey(dir string) (string, string, error) {
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", "", err
+	}
+	key := hex.EncodeToString(random[:])
+	if err := writePrivateFileAtomic(dir, HostControlKeyFileName, []byte(key+"\n")); err != nil {
+		return "", "", err
+	}
+	return key, filepath.Join(dir, HostControlKeyFileName), nil
 }
 
 func ensureKeyFile(dir, name string) (string, string, error) {

@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
 // Control actions a running model host accepts on its /control routes.
@@ -46,6 +48,11 @@ func ControlHost(ctx context.Context, stateDir, action string) (HostStatus, erro
 		}
 		return HostStatus{}, err
 	}
+	// A crashed host can leave a state file behind. Never send a credential
+	// to its former port unless the published process still owns the lock.
+	if held, pid := worklock.IsHeldFileByPID(filepath.Join(stateDir, HostLockFileName)); !held || pid != state.PID {
+		return HostStatus{}, ErrHostNotRunning
+	}
 	key, err := ReadHostKey(filepath.Join(stateDir, HostControlKeyFileName))
 	if err != nil {
 		return HostStatus{}, fmt.Errorf("model host control key: %w", err)
@@ -58,8 +65,10 @@ func ControlHost(ctx context.Context, stateDir, action string) (HostStatus, erro
 		return HostStatus{}, err
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
+	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: nil},
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
