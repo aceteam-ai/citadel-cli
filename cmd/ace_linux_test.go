@@ -104,6 +104,28 @@ func TestAceExplicitHarnessOverridesDefault(t *testing.T) {
 	}
 }
 
+func TestAceRefusesRelativeCwd(t *testing.T) {
+	f, root := newAceFixture(t, map[string]agentsprobe.AuthState{"codex": agentsprobe.AuthStateAuthed})
+	_, _, err := runAceFixture(root, "--node-config-dir", f.dir, "--cwd", "relative/path")
+	if err == nil || !strings.Contains(err.Error(), "--cwd must be an absolute path") {
+		t.Fatalf("relative cwd: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(f.dir, "sessions.yaml")); !os.IsNotExist(statErr) {
+		t.Fatal("relative cwd wrote sessions.yaml")
+	}
+}
+
+func TestAceRecoveryIncompleteHasStopThenStartHint(t *testing.T) {
+	f, root := newAceFixture(t, map[string]agentsprobe.AuthState{"codex": agentsprobe.AuthStateAuthed})
+	f.fake.classification = "recovery_incomplete"
+	f.fake.err = declaredsession.ErrManager
+	stdout, _, err := runAceFixture(root, "--node-config-dir", f.dir)
+	if err == nil || !strings.Contains(err.Error(), "citadel sessions stop, then citadel sessions start") ||
+		!strings.Contains(stdout, `"classification":"recovery_incomplete"`) {
+		t.Fatalf("recovery guidance: stdout=%q err=%v", stdout, err)
+	}
+}
+
 func TestAceRefusesWithoutASignedInHarness(t *testing.T) {
 	f, root := newAceFixture(t, map[string]agentsprobe.AuthState{"claude": agentsprobe.AuthStateNo})
 	_, _, err := runAceFixture(root, "--node-config-dir", f.dir)
@@ -138,6 +160,10 @@ func TestAceStartsAnExistingDeclarationUnchanged(t *testing.T) {
 	_, root2 := newAceFixture(t, nil)
 	if _, _, err := runAceFixture(root2, "--node-config-dir", f.dir, "--harness", "claude"); err == nil || !strings.Contains(err.Error(), "already declared") {
 		t.Fatalf("err = %v", err)
+	}
+	_, root3 := newAceFixture(t, nil)
+	if _, _, err := runAceFixture(root3, "--node-config-dir", f.dir, "--cwd", "/srv/other"); err == nil || !strings.Contains(err.Error(), "--cwd applies only to a new declaration") {
+		t.Fatalf("existing declaration accepted --cwd: %v", err)
 	}
 }
 

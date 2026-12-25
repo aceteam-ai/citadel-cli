@@ -236,12 +236,16 @@ func runAce(cmd *cobra.Command, deps aceDeps, harness, nodeDir, cwd string) erro
 		if selErr != nil {
 			return errors.Join(selErr, store.Close())
 		}
-		if cwd == "" {
+		resolvedHome := cwd == ""
+		if resolvedHome {
 			if cwd, err = deps.homeDir(); err != nil {
 				return errors.Join(errors.New("cannot resolve your home directory; pass --cwd"), store.Close())
 			}
 		}
 		if !filepath.IsAbs(cwd) {
+			if resolvedHome {
+				return errors.Join(errors.New("resolved home directory is not absolute; pass --cwd"), store.Close())
+			}
 			return errors.Join(errors.New("--cwd must be an absolute path"), store.Close())
 		}
 		entry, encErr := aceDeclaration(chosen, cwd)
@@ -264,6 +268,9 @@ func runAce(cmd *cobra.Command, deps aceDeps, harness, nodeDir, cwd string) erro
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 	status, startErr := manager.Start(ctx, aceSessionName)
+	if status.Classification == "recovery_incomplete" {
+		startErr = errors.Join(startErr, errors.New("session recovery is incomplete; use citadel sessions stop, then citadel sessions start with the same session name and node-config-dir selection"))
+	}
 	writeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(status)
 	return errors.Join(startErr, writeErr, closeManager())
 }

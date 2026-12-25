@@ -28,8 +28,9 @@ func (s *Store) AddDeclaration(entry []byte) (Declaration, error) {
 		return Declaration{}, err
 	}
 	var doc yaml.Node
+	var before Snapshot
 	if present {
-		if _, err := DecodeConfig(raw); err != nil {
+		if before, err = DecodeConfig(raw); err != nil {
 			// Never rewrite a file the operator has to fix by hand.
 			return Declaration{}, err
 		}
@@ -61,10 +62,8 @@ func (s *Store) AddDeclaration(entry []byte) (Declaration, error) {
 	if err != nil {
 		// A duplicate name, a bad value or a full file all land here.
 		if present {
-			if before, decErr := DecodeConfig(raw); decErr == nil {
-				if _, exists := before.Lookup(entryName(node)); exists {
-					return Declaration{}, ErrConflict
-				}
+			if _, exists := before.Lookup(entryName(node)); exists {
+				return Declaration{}, ErrConflict
 			}
 		}
 		return Declaration{}, err
