@@ -1,10 +1,13 @@
 package platform
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -100,12 +103,32 @@ func TestConsoleCaptureLifecycle(t *testing.T) {
 	waitConsole(t, s)
 }
 
-// The buffer never reaches the status or the registry record.
-func TestConsoleStaysOutOfStatusAndRecord(t *testing.T) {
+// Captured text never reaches the status, the registry record or the log, from
+// the first event to the end of the session.
+func TestConsoleStaysOutOfStatusRecordAndLog(t *testing.T) {
 	const secret = "console-sentinel-text"
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	f := startTrackCDP(t, "B1", [2]string{"a", "http://app.test/"})
 	dir := t.TempDir()
-	s := &cobrowseSession{id: "cb-con", state: SessionRunning, profile: filepath.Join(dir, "p"), proc: &cobrowseProc{debugPort: 1, exited: make(chan struct{})}}
-	s.console.add(ConsoleEntry{Text: secret}, 1)
+	m := newCobrowseSessionManager(dir, 1)
+	s := &cobrowseSession{id: "cb-0123456789abcdef", state: SessionRunning, regDir: filepath.Join(dir, "registry"), profile: filepath.Join(dir, "p"), proc: &cobrowseProc{debugPort: f.port, browserID: "B1", exited: make(chan struct{})}}
+	m.sessions[s.id] = s
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); s.watchConsole(f.port, stop) }()
+	end := sync.OnceFunc(func() { close(stop); <-done })
+	t.Cleanup(end)
+
+	push := f.pushChan("a" + consolePush)
+	push <- consoleCall(secret, time.Now())
+	waitConsole(t, s, secret)
+	page, err := m.ConsoleRead(s.id, 0, 0)
+	if err != nil || len(page.Entries) != 1 || page.Entries[0].Text != secret {
+		t.Fatalf("console_read = %+v, %v", page, err)
+	}
 	st, _ := s.statusBase()
 	if st.ConsoleCapture != ConsoleCaptureV1 {
 		t.Fatalf("console_capture = %q", st.ConsoleCapture)
@@ -114,11 +137,20 @@ func TestConsoleStaysOutOfStatusAndRecord(t *testing.T) {
 	if err != nil || strings.Contains(string(raw), secret) {
 		t.Fatalf("status leaks the console: %v", err)
 	}
-	s.persistRecord()
-	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
-		if b, err := os.ReadFile(p); err == nil && strings.Contains(string(b), secret) {
-			t.Errorf("%s holds console text", p)
+	if adoptionSupported {
+		s.persistRecord()
+		rec, err := os.ReadFile(recordFile(s.regDir, s.id))
+		if err != nil {
+			t.Fatalf("no record was written: %v; log: %s", err, logged.String())
 		}
-		return nil
-	})
+		if strings.Contains(string(rec), secret) {
+			t.Error("the registry record holds console text")
+		}
+	}
+	end()
+	s.stopChooserWatch()
+	log.SetOutput(prev)
+	if strings.Contains(logged.String(), secret) {
+		t.Error("the log holds console text")
+	}
 }

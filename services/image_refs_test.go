@@ -128,15 +128,20 @@ func TestOwnSidecarImagesArePinnedByDigest(t *testing.T) {
 // as `server-cuda` float, and compose pulls only a missing image, so a node that
 // already holds an old build keeps it and cannot load a model family released
 // after that build. Each pin keeps a build tag for readability.
-var thirdPartyDigestPinnedComposeFiles = []string{
-	"compose/llamacpp.yml",
-	"compose/llamacpp.darwin.yml",
+//
+// The value is the accepted ref shape for that file.
+var thirdPartyDigestPinnedComposeFiles = map[string]*regexp.Regexp{
+	"compose/llamacpp.yml":        llamaCppPinnedImageRef,
+	"compose/llamacpp.darwin.yml": llamaCppPinnedImageRef,
+	"compose/llamampere.yml":      llamAmperePinnedImageRef,
 }
+
+var llamAmperePinnedImageRef = regexp.MustCompile(`^ghcr\.io/jakeatx/llamampere:server-cuda12-v[0-9]+(\.[0-9]+)+@sha256:[0-9a-f]{64}$`)
 
 var llamaCppPinnedImageRef = regexp.MustCompile(`^ghcr\.io/ggml-org/llama\.cpp:server(-cuda)?-b[0-9]+@sha256:[0-9a-f]{64}$`)
 
 func TestThirdPartyEngineImagesArePinnedByDigest(t *testing.T) {
-	for _, path := range thirdPartyDigestPinnedComposeFiles {
+	for path, want := range thirdPartyDigestPinnedComposeFiles {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -153,8 +158,8 @@ func TestThirdPartyEngineImagesArePinnedByDigest(t *testing.T) {
 			t.Fatalf("%s: no services", path)
 		}
 		for name, svc := range doc.Services {
-			if !llamaCppPinnedImageRef.MatchString(svc.Image) {
-				t.Errorf("%s service %q image %q must be ghcr.io/ggml-org/llama.cpp:<server|server-cuda>-b<build>@sha256:<digest>", path, name, svc.Image)
+			if !want.MatchString(svc.Image) {
+				t.Errorf("%s service %q image %q must match %s", path, name, svc.Image, want)
 			}
 		}
 	}
@@ -165,7 +170,7 @@ func TestThirdPartyEngineImagesArePinnedByDigest(t *testing.T) {
 func TestLlamaCppImagesShareOneBuild(t *testing.T) {
 	build := regexp.MustCompile(`-b([0-9]+)@sha256:`)
 	var builds []string
-	for _, path := range thirdPartyDigestPinnedComposeFiles {
+	for _, path := range []string{"compose/llamacpp.yml", "compose/llamacpp.darwin.yml"} {
 		svcs := composeServices(t, path)
 		image, _ := svcs["llamacpp"]["image"].(string)
 		m := build.FindStringSubmatch(image)

@@ -221,6 +221,10 @@ type PeerInfo struct {
 	// Protocol is the WireGuard session protocol ("wg-v1" or the hybrid
 	// post-quantum "wg-v1-ts-pqh-v1"); empty when unknown.
 	Protocol string `json:"protocol,omitempty"`
+	// ExitNode is true when this machine currently routes through the peer;
+	// ExitNodeOption is true when the peer offers an approved exit route.
+	ExitNode       bool `json:"exitNode,omitempty"`
+	ExitNodeOption bool `json:"exitNodeOption,omitempty"`
 }
 
 // Render renders the peer panel

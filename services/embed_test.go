@@ -423,6 +423,7 @@ var bindHatchEngineHostPorts = map[string]struct {
 	"vllm":          {EnvVLLMBind, "${" + EnvVLLMHostPort + "}"},
 	"llamacpp":      {EnvLlamacppBind, "${" + EnvLlamacppHostPort + "}"},
 	"bonsai":        {EnvBonsaiBind, "${" + EnvBonsaiHostPort + "}"},
+	"llamampere":    {EnvLlamAmpereBind, "${" + EnvLlamAmpereHostPort + "}"},
 	"unlimited-ocr": {EnvUnlimitedOCRBind, "${" + EnvUnlimitedOCRHostPort + "}"},
 	// citadel-cli#2298: the granite-docling document_parse engine.
 	"granite-docling": {EnvGraniteDoclingBind, "${" + EnvGraniteDoclingHostPort + "}"},

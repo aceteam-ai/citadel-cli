@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package cmd
 
@@ -11,3 +11,4 @@ func ciProvisionState() cirunner.ProvisionState {
 func serveCIRunner(ciServeOptions) error         { return cirunner.ErrUnsupportedPlatform }
 func applyCIFirewall(string) error               { return cirunner.ErrUnsupportedPlatform }
 func provisionCIRunner(ciProvisionOptions) error { return cirunner.ErrUnsupportedPlatform }
+func unprovisionCIRunner() error                 { return cirunner.ErrUnsupportedPlatform }

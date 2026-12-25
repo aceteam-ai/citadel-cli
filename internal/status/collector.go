@@ -49,6 +49,7 @@ type Collector struct {
 	reservations     func() []GPUReservation           // live job-scoped GPU reservations (citadel #832), optional
 	gpuArbitration   func() []GPUServiceState          // per-service GPU priority/reservation/preemption state, optional
 	laneActivity     func() []LaneActivity             // live bounded-execution-lane activity (citadel #908), optional
+	heavyRuns        func() *HeavyRunActivity          // heavy slot and recent heavy runs (citadel-cli#2181), optional
 	pairingDisplay   func() *PairingDisplayCapability  // live pairing-display capability probe (citadel #659), optional
 	cacheReport      func() *CacheReport               // live cache-index attribution (citadel #682 P3), optional
 	browseRecovery   func() bool                       // live scoped co-browse job-recovery support, optional
@@ -58,6 +59,7 @@ type Collector struct {
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	radiologyHealth  func() *RadiologyHealth           // radiology module Orthanc health (citadel-cli#1304), optional
 	integrations     func() []IntegrationHealth        // declared integration health (citadel-cli#1598), optional
 	ciStatus         func() *CIStatus                  // CI runner role (citadel-cli#1536), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
@@ -135,6 +137,10 @@ type CollectorConfig struct {
 	// dispatcher can see a saturated-but-healthy node. Optional: nil when no
 	// worker runner is wired (pure status node) or a legacy build.
 	LaneActivity func() []LaneActivity
+	// HeavyRuns, when set, returns the host's heavy slot count and recent
+	// heavy runs (citadel-cli#2181), attached as NodeStatus.HeavyRuns.
+	// Optional: nil leaves the field omitted.
+	HeavyRuns func() *HeavyRunActivity
 	// PairingDisplay, when set, returns the node's live pairing-display
 	// capability (citadel #659 P0), attached to each heartbeat as
 	// NodeStatus.PairingDisplay. The provider itself decides presence --
@@ -184,6 +190,10 @@ type CollectorConfig struct {
 	// Optional: nil on any node without the nvr module installed, with
 	// self-heal disabled, or a legacy build leaves NodeStatus.NVR omitted.
 	NVRHealth func() *NVRHealth
+	// RadiologyHealth, when set, returns the cached authenticated Orthanc probe
+	// (citadel-cli#1304), attached to NodeStatus.Radiology. It must not probe:
+	// RadiologyMonitor.Snapshot is a memory read. Nil leaves the field omitted.
+	RadiologyHealth func() *RadiologyHealth
 	// Integrations, when set, returns the declared integration health block
 	// (citadel-cli#1598), attached to NodeStatus.Integrations. Injected from cmd
 	// (projected from status.IntegrationMonitor.Snapshot) so internal/status stays
@@ -237,6 +247,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		reservations:     cfg.Reservations,
 		gpuArbitration:   cfg.GPUArbitration,
 		laneActivity:     cfg.LaneActivity,
+		heavyRuns:        cfg.HeavyRuns,
 		pairingDisplay:   cfg.PairingDisplay,
 		cacheReport:      cfg.CacheReport,
 		jobTypes:         cfg.JobTypes,
@@ -247,6 +258,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
+		radiologyHealth:  cfg.RadiologyHealth,
 		integrations:     cfg.Integrations,
 		ciStatus:         cfg.CIStatus,
 		memoryCgroups:    memoryCgroups,
@@ -702,6 +714,9 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	if c.laneActivity != nil {
 		status.Lanes = c.laneActivity()
 	}
+	if c.heavyRuns != nil {
+		status.HeavyRuns = c.heavyRuns()
+	}
 
 	// Attach the pairing-display capability probe (citadel-cli#659 P0): can
 	// this node render a platform-pushed node:exec pairing code right now?
@@ -723,6 +738,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// NodeStatus.NVR omitted exactly as before this change.
 	if c.nvrHealth != nil {
 		status.NVR = c.nvrHealth()
+	}
+
+	// Attach the radiology module's cached Orthanc health (citadel-cli#1304).
+	// Additive: a nil provider leaves NodeStatus.Radiology omitted.
+	if c.radiologyHealth != nil {
+		status.Radiology = c.radiologyHealth()
 	}
 
 	// Attach declared integration health (citadel-cli#1598). Additive: a nil
@@ -1062,7 +1083,7 @@ func InferServiceType(serviceName string) string {
 	name := strings.ToLower(serviceName)
 
 	// LLM services
-	llmKeywords := []string{"vllm", "ollama", "llamacpp", "llama.cpp", "llm", "inference"}
+	llmKeywords := []string{"vllm", "ollama", "llamacpp", "llama.cpp", "llamampere", "llm", "inference"}
 	for _, keyword := range llmKeywords {
 		if strings.Contains(name, keyword) {
 			return ServiceTypeLLM
@@ -1162,6 +1183,7 @@ func InferServicePort(serviceName string) int {
 		"vllm":          services.VLLMHostPort,
 		"ollama":        11434,
 		"llamacpp":      services.LlamacppHostPort,
+		"llamampere":    services.LlamAmpereHostPort,
 		"postgres":      5432,
 		"mysql":         3306,
 		"redis":         6379,

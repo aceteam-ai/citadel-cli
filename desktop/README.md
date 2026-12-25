@@ -9,15 +9,21 @@ path requires no AceTeam sign-in. A second app launch focuses the existing
 window. Closing the app closes the setup child's stdin so the local setup
 server and its enrollment helper stop. If the child exits unexpectedly, the
 app starts it again and uses a fresh URL. If WebView2 cannot open, a native
-message includes the WebView2 download link and the app exits. The Citadel
-Start menu entry opens browser-based setup separately.
+message includes the WebView2 download link and the app exits. The "Citadel
+browser setup" Start menu entry opens browser-based setup separately.
+
+`citadel-desktop.exe --quit` asks a running app to exit through the
+single-instance channel, then returns. It opens no window when no app is
+running, and gives up after 10 seconds when the running app does not answer.
+The installer and uninstaller use it before they replace or remove files.
 
 The Windows shell accepts top-level navigation only to its bundled splash or
 the active setup server's exact loopback origin. Other web links open in the
 system browser, and popup windows are refused. Its remote page has no Tauri
 IPC capability. The Windows build uses `tauri.windows.conf.json` to omit the
 macOS sidecar bundle; the CLI must be installed next to the desktop executable.
-Packaging them together belongs to the installer slice.
+`windows/installer.nsi` packages them together in the amd64 per-user setup; see
+[Windows code signing](../docs/windows-code-signing.md) for the release stages.
 
 One Tauri codebase for the Citadel node app. The first build target is macOS. Windows and Linux use this same shell after #570 lands; their packaging and node-service details are tracked by #619 and #618.
 

@@ -298,3 +298,33 @@ func TestTranscriptPiLookupIsBounded(t *testing.T) {
 		t.Fatalf("an over-full folder was not refused: %v", err)
 	}
 }
+
+// TestTranscriptPiLookupTotalIsBounded pins the bound on names read across
+// every per-directory folder: past it the lookup fails closed even when no
+// single folder is over its own bound, and even when the session is present.
+func TestTranscriptPiLookupTotalIsBounded(t *testing.T) {
+	if maxPiDirNames != 16384 || maxPiTotalNames != 65536 {
+		t.Fatalf("pi lookup bounds changed: %d per folder, %d in total", maxPiDirNames, maxPiTotalNames)
+	}
+	defer func(d, n int) { maxPiDirNames, maxPiTotalNames = d, n }(maxPiDirNames, maxPiTotalNames)
+	maxPiDirNames, maxPiTotalNames = 10, 12
+	home := t.TempDir()
+	put(t, home, piDir+piName(testID), piSource(piUser(1, "mine")).String())
+	for i := 0; i < 5; i++ {
+		put(t, home, piDir+fmt.Sprintf("junk-%02d", i), "")
+	}
+	// Six names in one folder are under both bounds.
+	f, err := OpenSession(home, os.Getuid(), "pi", testID)
+	if err != nil {
+		t.Fatalf("under the bound: %v", err)
+	}
+	_ = f.Close()
+	// Seven more in a second folder: each folder is under its own bound, the
+	// total is over.
+	for i := 0; i < 7; i++ {
+		put(t, home, piOtherDir+fmt.Sprintf("junk-%02d", i), "")
+	}
+	if _, err := OpenSession(home, os.Getuid(), "pi", testID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("over the total bound was not refused: %v", err)
+	}
+}
