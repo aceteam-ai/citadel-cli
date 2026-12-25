@@ -279,6 +279,7 @@ func TestFFmpegAbortKillsLiveChildWhenScopeCleanupFails(t *testing.T) {
 }
 
 func TestRealFFmpegLeavesOnlyReportedOutput(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestRealFFmpegLeavesOnlyReportedOutput")
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is unavailable")
 	}
@@ -329,6 +330,7 @@ func TestRealFFmpegLeavesOnlyReportedOutput(t *testing.T) {
 }
 
 func TestChromiumShutdownKillsSetsidDescendantThroughScope(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestChromiumShutdownKillsSetsidDescendantThroughScope")
 	setsid, err := exec.LookPath("setsid")
 	if err != nil {
 		t.Skip("setsid is unavailable")
