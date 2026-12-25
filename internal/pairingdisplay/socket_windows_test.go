@@ -39,7 +39,11 @@ func TestManager_PipeDACLIsOwnerAndAdministratorsOnly(t *testing.T) {
 	if !strings.Contains(sddl, "D:P") {
 		t.Fatalf("pipe DACL is not protected: %s", sddl)
 	}
-	if !strings.Contains(sddl, self.String()) || !strings.Contains(sddl, ";BA)") {
+	selfSDDL := self.String()
+	if selfSDDL == localSystemSID {
+		selfSDDL = "SY"
+	}
+	if !strings.Contains(sddl, selfSDDL) || !strings.Contains(sddl, ";BA)") {
 		t.Fatalf("pipe DACL does not grant the owner and Administrators: %s", sddl)
 	}
 	for _, broad := range []string{";WD)", ";BU)", ";AU)", ";IU)"} {

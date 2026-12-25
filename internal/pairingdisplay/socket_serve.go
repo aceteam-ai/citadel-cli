@@ -30,6 +30,7 @@ func (m *Manager) serveSocket(ln net.Listener) {
 // may take, so a slow/hung client can never wedge the accept loop's calling
 // goroutine indefinitely.
 const socketWriteTimeout = 5 * time.Second
+const maxPendingResponseBytes = 8 << 10
 
 func (m *Manager) handleSocketConn(conn net.Conn) {
 	defer conn.Close()
@@ -71,9 +72,12 @@ func readPendingResponse(conn net.Conn, timeout time.Duration) (PendingCodeInfo,
 	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return info, fmt.Errorf("set read deadline: %w", err)
 	}
-	raw, err := io.ReadAll(conn)
+	raw, err := io.ReadAll(io.LimitReader(conn, maxPendingResponseBytes+1))
 	if err != nil {
 		return info, fmt.Errorf("read pairing-code response: %w", err)
+	}
+	if len(raw) > maxPendingResponseBytes {
+		return info, fmt.Errorf("pairing-code response is too large")
 	}
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return info, fmt.Errorf("decode pairing-code response: %w", err)

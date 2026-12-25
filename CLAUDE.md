@@ -2330,7 +2330,8 @@ attribute), so `socket_windows.go` (citadel #962) serves the same protocol
 over a named pipe: `pipeNameForStateDir` derives the name from the node config
 dir, `pipeSDDL` owns the protected DACL (the worker's account plus elevated
 Administrators; a non-elevated admin who is not the owner is refused), and
-`pipeServerAllowed` decides which serving account the client trusts. go-winio
+`checkPipeServer` reads the connected pipe handle's owner SID, and
+`pipeServerAllowed` decides which owners the client trusts. go-winio
 supplies first-instance creation (a name another account already holds makes
 the worker fail to listen rather than share it) and remote-client rejection;
 the client dials at the Identification impersonation level. The DACL is SDDL

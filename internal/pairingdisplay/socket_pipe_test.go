@@ -65,6 +65,7 @@ func TestPipeServerAllowed(t *testing.T) {
 		{"same account", client, client, "", true},
 		{"same account, case differs", strings.ToLower(client), client, "", true},
 		{"LocalSystem service", localSystemSID, client, "", true},
+		{"Administrators owner", administratorsSID, client, "", true},
 		{"node dir owner", owner, client, owner, true},
 		{"other account", other, client, owner, false},
 		{"other account, dir owner unknown", other, client, "", false},

@@ -18,7 +18,7 @@
 //     reachable over SMB from another machine.
 //   - The client dials at the Identification impersonation level, so the
 //     server can never act as an elevated client, and it refuses a server
-//     whose process runs as an account other than its own, LocalSystem or
+//     whose pipe owner is not its own account, LocalSystem, Administrators or
 //     the node config dir's owner (pipeServerAllowed). A squatter therefore
 //     cannot hand the operator a code of its choosing.
 //
@@ -114,7 +114,7 @@ func RequestPendingCode(stateDir string, timeout time.Duration) (PendingCodeInfo
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	conn, err := winio.DialPipeAccessImpLevel(ctx, path,
-		windows.GENERIC_READ|windows.GENERIC_WRITE, winio.PipeImpLevelIdentification)
+		windows.GENERIC_READ, winio.PipeImpLevelIdentification)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 			return info, nil
@@ -132,47 +132,30 @@ func RequestPendingCode(stateDir string, timeout time.Duration) (PendingCodeInfo
 	return readPendingResponse(conn, timeout)
 }
 
-// checkPipeServer refuses a pipe served by a process whose account
+// checkPipeServer refuses a pipe whose kernel-enforced owner SID
 // pipeServerAllowed does not accept. It runs before any byte is read.
 func checkPipeServer(conn any, stateDir string) error {
 	f, ok := conn.(interface{ Fd() uintptr })
 	if !ok {
 		return errors.New("pairing-code pipe: not a named pipe")
 	}
-	var pid uint32
-	if err := windows.GetNamedPipeServerProcessId(windows.Handle(f.Fd()), &pid); err != nil {
-		return fmt.Errorf("pairing-code pipe: identify the serving process: %w", err)
-	}
-	serverSID, err := processUserSID(pid)
+	sd, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
-		return fmt.Errorf("pairing-code pipe: identify the serving account: %w", err)
+		return fmt.Errorf("pairing-code pipe: identify the pipe owner: %w", err)
 	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return errors.New("pairing-code pipe: owner SID unavailable")
+	}
+	serverSID := owner.String()
 	clientSID, err := currentUserSID()
 	if err != nil {
 		return err
 	}
 	if !pipeServerAllowed(serverSID, clientSID.String(), dirOwnerSID(stateDir)) {
-		return fmt.Errorf("pairing-code pipe is served by account %s, which is not this account, LocalSystem or the node config dir's owner; refusing to trust it", serverSID)
+		return fmt.Errorf("pairing-code pipe owner %s is not trusted; refusing to read it", serverSID)
 	}
 	return nil
-}
-
-func processUserSID(pid uint32) (string, error) {
-	ph, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return "", err
-	}
-	defer windows.CloseHandle(ph)
-	var tok windows.Token
-	if err := windows.OpenProcessToken(ph, windows.TOKEN_QUERY, &tok); err != nil {
-		return "", err
-	}
-	defer tok.Close()
-	user, err := tok.GetTokenUser()
-	if err != nil {
-		return "", err
-	}
-	return user.User.Sid.String(), nil
 }
 
 // dirOwnerSID returns the owner SID of stateDir, or "" when it cannot be

@@ -41,6 +41,7 @@ func pipeSDDL(ownerSID string) string {
 // localSystemSID is the well-known SID of the LocalSystem account, the
 // account a Windows service install of the worker runs as.
 const localSystemSID = "S-1-5-18"
+const administratorsSID = "S-1-5-32-544"
 
 // pipeServerAllowed decides whether the client may trust the process
 // serving the pipe: it must run as the client's own account, as
@@ -53,5 +54,6 @@ func pipeServerAllowed(serverSID, clientSID, stateDirOwnerSID string) bool {
 	}
 	return strings.EqualFold(serverSID, clientSID) ||
 		strings.EqualFold(serverSID, localSystemSID) ||
+		strings.EqualFold(serverSID, administratorsSID) ||
 		(stateDirOwnerSID != "" && strings.EqualFold(serverSID, stateDirOwnerSID))
 }
