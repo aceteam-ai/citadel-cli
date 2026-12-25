@@ -505,7 +505,12 @@ func TestAtomicStateSavesNeverExposePartialJSON(t *testing.T) {
 				return
 			default:
 			}
-			data, err := os.ReadFile(GetStateFilePath())
+			reader, err := openStateForRead(GetStateFilePath())
+			var data []byte
+			if err == nil {
+				data, err = io.ReadAll(reader)
+				_ = reader.Close()
+			}
 			if err != nil || !json.Valid(data) {
 				errs <- fmt.Errorf("reader saw a partial state: %v", err)
 				return

@@ -36,16 +36,16 @@ const windowsAdministratorsSID = "S-1-5-32-544"
 // stateOwnerReplacementAllowed decides whether a Windows state replacement may
 // be published with a different owner than the file it replaces. Only the same
 // account seen through a different elevation is accepted: both owners must be
-// the current token user or BUILTIN\Administrators. Any other principal is
-// refused, so a service account cannot take over a user's state.
-func stateOwnerReplacementAllowed(existing, replacement, tokenUser string) bool {
+// the current token user or BUILTIN\Administrators, and the token must carry
+// the Administrators group. A service account cannot take over an admin state.
+func stateOwnerReplacementAllowed(existing, replacement, tokenUser string, tokenIsAdmin bool) bool {
 	if existing == "" || replacement == "" {
 		return false
 	}
 	if existing == replacement {
 		return true
 	}
-	if tokenUser == "" {
+	if tokenUser == "" || tokenUser == "S-1-5-18" || !tokenIsAdmin {
 		return false
 	}
 	sameAccount := func(sid string) bool { return sid == tokenUser || sid == windowsAdministratorsSID }

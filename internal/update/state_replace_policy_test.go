@@ -15,22 +15,27 @@ func TestStateOwnerReplacementAllowed(t *testing.T) {
 	cases := []struct {
 		name                         string
 		existing, replacement, token string
-		want                         bool
+		admin, want                  bool
 	}{
-		{"same owner", user, user, user, true},
-		{"same owner without token", user, user, "", true},
-		{"created elevated, written plain", admins, user, user, true},
-		{"created plain, written elevated", user, admins, user, true},
-		{"another user's state", other, user, user, false},
-		{"another user's replacement", user, other, user, false},
-		{"service writes user's state", user, admins, system, false},
-		{"service owns state", system, user, user, false},
-		{"admins pair without token", admins, user, "", false},
-		{"empty existing", "", user, user, false},
-		{"empty replacement", user, "", user, false},
+		{"same owner", user, user, user, false, true},
+		{"same owner without token", user, user, "", false, true},
+		{"created elevated, written plain", admins, user, user, true, true},
+		{"created plain, written elevated", user, admins, user, true, true},
+		{"non-admin cannot take admin state", admins, user, user, false, false},
+		{"non-admin cannot transfer state to admins", user, admins, user, false, false},
+		{"another user's state", other, user, user, true, false},
+		{"another user's replacement", user, other, user, true, false},
+		{"service writes user's state", user, admins, system, true, false},
+		{"LocalService cannot take admin state", admins, "S-1-5-19", "S-1-5-19", false, false},
+		{"NetworkService cannot take admin state", admins, "S-1-5-20", "S-1-5-20", false, false},
+		{"SYSTEM cannot use admin fallback", admins, system, system, true, false},
+		{"service owns state", system, user, user, true, false},
+		{"admins pair without token", admins, user, "", true, false},
+		{"empty existing", "", user, user, true, false},
+		{"empty replacement", user, "", user, true, false},
 	}
 	for _, tc := range cases {
-		if got := stateOwnerReplacementAllowed(tc.existing, tc.replacement, tc.token); got != tc.want {
+		if got := stateOwnerReplacementAllowed(tc.existing, tc.replacement, tc.token, tc.admin); got != tc.want {
 			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
 		}
 	}

@@ -6097,6 +6097,11 @@ updater's refusal notice is emitted only when the observed condition changes.
 See `docs/update-install-capability.md` for the wire contract and remaining
 service/installer and native acceptance scope.
 
+`update.keepStateOwner` owns Windows update-state replacement ownership. Its
+fallback permits a user-owned file to replace an Administrators-owned state
+only when the current token carries the Administrators group; a plain user or
+service token cannot take over that state.
+
 **Lesson that bit the live node: every `internal/update` test MUST sandbox HOME.**
 The update state file resolves from HOME (`getUserHomeDir`), and the shipped
 `citadel.service` is a systemd USER unit (HOME=the operator's home), so that file is the

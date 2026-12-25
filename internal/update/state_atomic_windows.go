@@ -155,7 +155,7 @@ func keepStateOwner(file *os.File, path string) error {
 			return nil
 		}
 	}
-	if stateOwnerReplacementAllowed(existing.String(), have.String(), tokenUserSID()) {
+	if stateOwnerReplacementAllowed(existing.String(), have.String(), tokenUserSID(), tokenHasAdministratorsGroup()) {
 		return nil
 	}
 	return stateOwnerError(existing.String(), have.String())
@@ -207,4 +207,29 @@ func tokenUserSID() string {
 		return ""
 	}
 	return user.User.Sid.String()
+}
+
+// tokenHasAdministratorsGroup permits the owner fallback for elevated admins
+// and UAC filtered admin tokens, but never for unrelated service identities.
+func tokenHasAdministratorsGroup() bool {
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return false
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil || user == nil || user.User.Sid == nil || user.User.Sid.String() == "S-1-5-18" {
+		return false
+	}
+	groups, err := token.GetTokenGroups()
+	if err != nil || groups == nil {
+		return false
+	}
+	for _, group := range groups.AllGroups() {
+		if group.Sid != nil && group.Sid.String() == windowsAdministratorsSID &&
+			group.Attributes&(windows.SE_GROUP_ENABLED|windows.SE_GROUP_USE_FOR_DENY_ONLY) != 0 {
+			return true
+		}
+	}
+	return false
 }
