@@ -6906,6 +6906,19 @@ own the Run value (local drive paths only, no UNC); only `citadel worker
 autostart enable` writes it, and `cmd.enableUserAutostart` refuses an exe this
 user does not own (`update.ExecutableOwnership`).
 
+`cmd.checkNoMachineService` keeps the per-user worker from starting while an
+administrator-installed service is active on the PC, or when that cannot be
+read (#2136). `runWorkLauncher` owns the refusal, so sign-in, the page and the
+desktop tray all get it; `startSetupWorker` checks first to refuse before any
+step. `citadel worker state` (`cmd.collectWorkerState`) is the JSON the desktop
+tray polls. It must stay read-only and make no outbound call:
+`isWorkerStateCommand` skips the startup work in `PersistentPreRun`, and the
+connection comes from the running worker over the owner-only session control
+endpoint, never a new route. `can_resume` applies the setup page's posture rule.
+An app-hosted setup also writes its enrollment stage to the app's private stdout
+pipe after the handshake (`reportSetupProgress`; stage names only, no code or
+link). Tests: `cmd/worker_state_test.go`.
+
 ### Per-user worker on macOS: a LaunchAgent (citadel-cli#1903 M3)
 
 launchd is the supervisor, so none of the Windows `--background` supervisor is

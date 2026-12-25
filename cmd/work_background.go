@@ -213,6 +213,10 @@ func runWorkLauncher() int {
 		fmt.Printf("The background worker is already running (supervisor PID %d). Stop it with 'citadel worker stop'.\n", pid)
 		return 0
 	}
+	if err := checkNoMachineService(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
 	exe, err := citadelExecutable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: resolve the citadel executable: %v\n", err)
