@@ -60,11 +60,19 @@ function Start-App([string[]]$Arguments = @()) {
   return $process
 }
 
-# MainWindowHandle is zero while the process has no visible window.
-function Test-Window($process) {
-  $process.Refresh()
-  return $process.MainWindowHandle -ne 0
+# The app window by its title. MainWindowHandle is no use here: the
+# single-instance plugin keeps a visible helper window of its own.
+Add-Type -Namespace CitadelTest -Name User32 -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr cls, string title);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+'@
+function Get-AppWindow {
+  $window = [CitadelTest.User32]::FindWindowW([IntPtr]::Zero, 'Citadel')
+  Assert ($window -ne [IntPtr]::Zero) 'the app has no window'
+  return $window
 }
+function Test-Window { [CitadelTest.User32]::IsWindowVisible((Get-AppWindow)) }
 
 & $MakeNsis '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$(Resolve-Path $Cli)" "-DDESKTOP_EXE=$(Resolve-Path $App)" '-DVERSION=0.0.0' 'windows/installer.nsi'
 Assert ($LASTEXITCODE -eq 0) 'setup build failed'
@@ -91,15 +99,16 @@ Assert (!$state.enrolled -and !$state.worker.running -and !$state.can_resume -an
 
 # A sign-in start stays in the tray until a second launch opens the window.
 $running = Start-App -Arguments '--hidden'
-Assert (!(Test-Window $running)) 'a sign-in start opened a window'
+Assert (!(Test-Window)) 'a sign-in start opened a window'
 Start-Process -FilePath $appPath -ArgumentList '--hidden' -Wait
-Assert (!(Test-Window $running)) 'a second sign-in start opened the window'
+Assert (!(Test-Window)) 'a second sign-in start opened the window'
 Start-Process -FilePath $appPath -Wait
-Wait-Until 'a second launch did not open the window' { Test-Window $running }
+Wait-Until 'a second launch did not open the window' { Test-Window }
 
 # Closing the window keeps the app and its setup child running in the tray.
-Assert ($running.CloseMainWindow()) 'the window did not take a close request'
-Wait-Until 'closing did not hide the window' { !(Test-Window $running) }
+$wmClose = 0x10
+Assert ([CitadelTest.User32]::PostMessageW((Get-AppWindow), $wmClose, [IntPtr]::Zero, [IntPtr]::Zero)) 'the window did not take a close request'
+Wait-Until 'closing did not hide the window' { !(Test-Window) }
 Start-Sleep -Seconds 3
 Assert (!$running.HasExited) 'closing the window ended the app'
 Assert (@(Get-Installed $cliPath | Where-Object { $_.CommandLine -match '--app-hosted' }).Count -eq 1) 'closing the window stopped local setup'
