@@ -42,13 +42,15 @@ function Wait-Until($message, [scriptblock]$check) {
   throw $message
 }
 
-function Start-App {
+function Start-App([string[]]$Arguments = @()) {
   # Hosted jobs run as an administrator; model a per-user install owner.
   foreach ($file in $cliPath, $appPath) {
     & icacls.exe $file /setowner (whoami).Trim() | Out-Null
     Assert ($LASTEXITCODE -eq 0) 'could not set CI installer owner'
   }
-  $process = Start-Process -FilePath $appPath -PassThru
+  $start = @{ FilePath = $appPath; PassThru = $true }
+  if ($Arguments.Count) { $start.ArgumentList = $Arguments }
+  $process = Start-Process @start
   Wait-Until 'the app did not start its setup child' {
     Assert (!$process.HasExited) "the app exited with $($process.ExitCode)"
     @(Get-Installed $cliPath | Where-Object {
@@ -56,6 +58,12 @@ function Start-App {
   }
   Wait-Until 'the app opened no WebView2 window' { Test-Path $webData }
   return $process
+}
+
+# MainWindowHandle is zero while the process has no visible window.
+function Test-Window($process) {
+  $process.Refresh()
+  return $process.MainWindowHandle -ne 0
 }
 
 & $MakeNsis '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$(Resolve-Path $Cli)" "-DDESKTOP_EXE=$(Resolve-Path $App)" '-DVERSION=0.0.0' 'windows/installer.nsi'
@@ -76,8 +84,27 @@ $quit = Start-Process -FilePath $appPath -ArgumentList '--quit' -PassThru
 Assert ($quit.WaitForExit(30000) -and $quit.ExitCode -eq 0) 'quit request without a running app failed'
 Assert (!(Test-Path $webData)) 'quit request opened a window'
 
+# The state the tray polls, on a PC with no AceTeam account.
+$state = & $cliPath worker state | ConvertFrom-Json
+Assert ($LASTEXITCODE -eq 0) 'worker state failed'
+Assert (!$state.enrolled -and !$state.worker.running -and !$state.can_resume -and !$state.machine_service) "unexpected worker state: $($state | ConvertTo-Json -Compress)"
+
+# A sign-in start stays in the tray until a second launch opens the window.
+$running = Start-App -Arguments '--hidden'
+Assert (!(Test-Window $running)) 'a sign-in start opened a window'
+Start-Process -FilePath $appPath -ArgumentList '--hidden' -Wait
+Assert (!(Test-Window $running)) 'a second sign-in start opened the window'
+Start-Process -FilePath $appPath -Wait
+Wait-Until 'a second launch did not open the window' { Test-Window $running }
+
+# Closing the window keeps the app and its setup child running in the tray.
+Assert ($running.CloseMainWindow()) 'the window did not take a close request'
+Wait-Until 'closing did not hide the window' { !(Test-Window $running) }
+Start-Sleep -Seconds 3
+Assert (!$running.HasExited) 'closing the window ended the app'
+Assert (@(Get-Installed $cliPath | Where-Object { $_.CommandLine -match '--app-hosted' }).Count -eq 1) 'closing the window stopped local setup'
+
 # Installing over a running app closes it and its setup child.
-$running = Start-App
 Assert ((Invoke-Setup $setup) -eq 0) 'setup over the running app failed'
 Assert ($running.HasExited -and $running.ExitCode -eq 0) 'setup did not close the app cleanly'
 Assert ((Get-Installed $cliPath).Count -eq 0) 'setup left the setup child running'
