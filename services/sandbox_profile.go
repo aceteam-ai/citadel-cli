@@ -50,11 +50,11 @@
 //
 // Residual (citadel-cli#1293): a container on an internal bridge can still reach
 // the bridge's own gateway IP, i.e. host services bound to 0.0.0.0. Compose
-// cannot block that. Mitigation for the node's own engines: the dispatch guard
-// (jobs.EnsureSandboxedModuleAvailable) refuses while any manifest engine is
-// published on all interfaces (services/bind.go resolution), or when that cannot
-// be read, and `citadel doctor` says so. Still open: host listeners citadel does
-// not manage (a native engine, sshd) are not covered without a host firewall
+// cannot block that. The dispatch guard (jobs.EnsureSandboxedModuleAvailable)
+// checks every manifest compose file and every running container in the selected
+// runtime, refusing exposure or an unknown result. `citadel doctor` warns about
+// embedded engines. Still open: host listeners outside that runtime (a native
+// engine or another host process) are not covered without a host firewall
 // rule, and the isolation proof has run on rootful Docker only, not on rootless
 // Podman. Until both close, no consumer may run untrusted input on this profile.
 //

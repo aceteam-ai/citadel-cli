@@ -59,7 +59,7 @@ func TestEnsureSandboxedModuleRefusesHostExposure(t *testing.T) {
 	t.Run("exposure unknown -> refusal", func(t *testing.T) {
 		d := fakeDeps(nil, nil, true)
 		d.hostExposure = func() ([]string, error) { return nil, errors.New("manifest unreadable") }
-		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) {
+		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) || !strings.Contains(err.Error(), "cannot verify host exposure") {
 			t.Fatalf("err = %v, want refusal", err)
 		}
 	})
@@ -135,6 +135,24 @@ func TestProbeSandboxedRuntime(t *testing.T) {
 		}
 		if st.Reason != "" {
 			t.Errorf("available status must have no reason, got %q", st.Reason)
+		}
+	})
+
+	t.Run("live exposure -> heartbeat unavailable", func(t *testing.T) {
+		d := fakeDeps(nil, nil, true)
+		d.hostExposure = func() ([]string, error) { return []string{"running container"}, nil }
+		st := probeSandboxedRuntime(ctx, d)
+		if st.Available || !strings.Contains(st.Reason, "host exposure detected") {
+			t.Fatalf("status = %+v", st)
+		}
+	})
+
+	t.Run("inspection error -> heartbeat unavailable", func(t *testing.T) {
+		d := fakeDeps(nil, nil, true)
+		d.hostExposure = func() ([]string, error) { return nil, errors.New("inspect failed") }
+		st := probeSandboxedRuntime(ctx, d)
+		if st.Available || !strings.Contains(st.Reason, "cannot verify host exposure") {
+			t.Fatalf("status = %+v", st)
 		}
 	})
 }

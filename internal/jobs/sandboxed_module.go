@@ -40,8 +40,8 @@ import (
 // node-permission sentinels so the control plane renders a consistent reason.
 var ErrSandboxedModuleUnavailable = errors.New(`{"reason":"sandboxed_module_unavailable","message":"This node cannot run the required sandboxed helper module. Either no container runtime can enforce the sandbox cgroup limits (rootless Podman needs cpu/memory/pids controller delegation; run 'citadel doctor'), the runtime is not reachable, or the module image is not present locally. A sandboxed module runs with no network and cannot pull its own image -- pre-pull it on the node, then retry."}`)
 
-// sandboxHostExposedError is the dispatch refusal for a node whose own engines
-// are published on all interfaces (citadel-cli#1293). A container on the
+// sandboxHostExposedError is the dispatch refusal for a node with a service or
+// running container published beyond loopback (citadel-cli#1293). A container on the
 // sandbox's internal bridge can still reach the bridge gateway, which is this
 // host, so a host service bound to 0.0.0.0 is reachable from the untrusted
 // parser. It is the same terminal refusal as ErrSandboxedModuleUnavailable
@@ -51,10 +51,20 @@ type sandboxHostExposedError struct {
 	services []string
 }
 
+type sandboxHostExposureUnknownError struct{}
+
+func (e *sandboxHostExposureUnknownError) Error() string {
+	return `{"reason":"sandboxed_module_unavailable","message":"This node cannot verify host exposure from its manifest and running containers. Check the node manifest, compose files, and container runtime inspection, then retry."}`
+}
+
+func (e *sandboxHostExposureUnknownError) Is(target error) bool {
+	return target == ErrSandboxedModuleUnavailable
+}
+
 func (e *sandboxHostExposedError) Error() string {
-	msg := "This node publishes an engine on all network interfaces (" + strings.Join(e.services, ", ") +
-		"). A sandboxed helper module can reach the host through its network gateway, so it would reach that engine. " +
-		"Set `bind: loopback` on those services in citadel.yaml (see 'citadel doctor'), restart them, then retry."
+	msg := "This node has a service or running container published beyond loopback (" + strings.Join(e.services, ", ") +
+		"). A sandboxed helper module can reach the host through its network gateway. " +
+		"Set `bind: loopback` where applicable, restart the affected containers, verify their host bindings, then retry."
 	body, _ := json.Marshal(map[string]string{"reason": "sandboxed_module_unavailable", "message": msg})
 	return string(body)
 }
@@ -63,9 +73,8 @@ func (e *sandboxHostExposedError) Is(target error) bool {
 	return target == ErrSandboxedModuleUnavailable
 }
 
-// SandboxHostExposureFunc lists this node's own services that are published on
-// all interfaces (empty when every one is loopback-only). An error means the
-// answer is unknown.
+// SandboxHostExposureFunc lists configured services or running containers with
+// a non-loopback host listener. An error means the answer is unknown.
 type SandboxHostExposureFunc func() ([]string, error)
 
 var (
@@ -74,8 +83,8 @@ var (
 )
 
 // SetSandboxHostExposureSource installs the host-exposure check the dispatch
-// guard consults. cmd wires it from the node manifest's bind resolution
-// (services/bind.go). With no source installed the guard refuses: an unknown
+// guard consults. cmd wires strict manifest and live container checks.
+// With no source installed the guard refuses: an unknown
 // exposure is treated as exposed.
 func SetSandboxHostExposureSource(f SandboxHostExposureFunc) {
 	sandboxHostExposureMu.Lock()
@@ -94,8 +103,8 @@ func currentSandboxHostExposure() ([]string, error) {
 }
 
 // SandboxedRuntimeStatus is the generic (per-NODE, not per-module) availability
-// of the sandboxed runtime, reported on the heartbeat so a dispatcher routes
-// sandboxed work only to capable nodes.
+// of the sandboxed runtime and host exposure, reported on the heartbeat so a
+// dispatcher routes sandboxed work only to capable nodes.
 type SandboxedRuntimeStatus struct {
 	// Available is true when a container runtime is selected, reachable, and can
 	// enforce the profile's cgroup limits.
@@ -157,12 +166,21 @@ func probeSandboxedRuntime(ctx context.Context, d sandboxRuntimeDeps) SandboxedR
 	if err := d.engineReady(ctx, rt); err != nil {
 		return SandboxedRuntimeStatus{Reason: "container runtime not reachable: " + err.Error()}
 	}
+	if d.hostExposure == nil {
+		return SandboxedRuntimeStatus{Reason: "host exposure check is unavailable"}
+	}
+	exposed, err := d.hostExposure()
+	if err != nil {
+		return SandboxedRuntimeStatus{Reason: "cannot verify host exposure: check the manifest, compose files, and selected runtime inspection"}
+	}
+	if len(exposed) > 0 {
+		return SandboxedRuntimeStatus{Reason: "host exposure detected: " + strings.Join(exposed, ", ")}
+	}
 	return SandboxedRuntimeStatus{Available: true}
 }
 
 // ProbeSandboxedRuntime reports whether this node can run ANY sandboxed module:
-// a container runtime is selected, reachable, and able to enforce the profile's
-// cgroup limits. It is the single generic signal the heartbeat advertises
+// the runtime is ready and host exposure can be ruled out. It is the signal the heartbeat advertises
 // (cmd projects it into status.SandboxedModuleCapability) and the first half of
 // the per-module dispatch guard below.
 func ProbeSandboxedRuntime(ctx context.Context) SandboxedRuntimeStatus {
@@ -172,8 +190,8 @@ func ProbeSandboxedRuntime(ctx context.Context) SandboxedRuntimeStatus {
 // EnsureSandboxedModuleAvailable is the dispatch-time guard a handler calls
 // before running a job on a sandboxed module. It returns
 // ErrSandboxedModuleUnavailable (terminal, no retry) when the runtime is
-// unavailable, the module's image is not present locally, OR one of this node's
-// own engines is published on all interfaces (or that cannot be determined),
+// unavailable, the module's image is not present locally, OR a configured
+// service or running container is published beyond loopback (or that cannot be determined),
 // since the module could reach it through the bridge gateway
 // (citadel-cli#1293). On success the
 // caller may render + start the profile via the runtime seam.
@@ -186,21 +204,17 @@ func ensureSandboxedModuleAvailable(ctx context.Context, spec services.Sandboxed
 		return err
 	}
 	if st := probeSandboxedRuntime(ctx, d); !st.Available {
+		if strings.HasPrefix(st.Reason, "cannot verify host exposure:") || st.Reason == "host exposure check is unavailable" {
+			return &sandboxHostExposureUnknownError{}
+		}
+		if strings.HasPrefix(st.Reason, "host exposure detected:") {
+			return &sandboxHostExposedError{services: strings.Split(strings.TrimPrefix(st.Reason, "host exposure detected: "), ", ")}
+		}
 		return ErrSandboxedModuleUnavailable
 	}
 	rt := d.selectRuntime()
 	if !d.imagePresent(ctx, rt, spec.Image) {
 		return ErrSandboxedModuleUnavailable
-	}
-	if d.hostExposure == nil {
-		return ErrSandboxedModuleUnavailable
-	}
-	exposed, err := d.hostExposure()
-	if err != nil {
-		return ErrSandboxedModuleUnavailable
-	}
-	if len(exposed) > 0 {
-		return &sandboxHostExposedError{services: exposed}
 	}
 	return nil
 }
