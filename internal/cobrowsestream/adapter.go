@@ -76,6 +76,12 @@ func (s managerSession) DecideHeldEffect(id, effectID string, allow bool) string
 	return platform.EffectDecisionFailureReason(s.m.HumanDecideEffect(id, effectID, allow))
 }
 
+// HeldEffectApprovals implements EffectApprovalSession for every manager
+// wrapper. The manager answers only while a viewer is attached.
+func (s managerSession) HeldEffectApprovals(id string) ([]effectguard.Approval, bool) {
+	return s.m.HeldEffectApprovals(id)
+}
+
 // HeldEffects exposes the attached-viewer projection, never paused request
 // bytes. The manager returns no preview after detachment or guard loss.
 func (s managerSession) HeldEffects(id string) HeldEffectMessage {
