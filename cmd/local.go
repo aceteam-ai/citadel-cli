@@ -26,7 +26,8 @@ var localCmd = &cobra.Command{
 harness) drive a browser on this computer. You watch in a local viewer, approve
 the agent's actions, and take over to log in yourself; the agent never sees
 what you type. No AceTeam account, Docker or admin rights are needed, and local
-mode makes no network calls unless you request a model or engine download.`,
+mode checks for signed updates once a day while setup is open, unless you turn
+checks off. Models and engines download only when you request them.`,
 }
 
 var localMCPCmd = &cobra.Command{

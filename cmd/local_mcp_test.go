@@ -236,6 +236,10 @@ func firstText(content []any) string {
 
 func TestLocalMCPStdioMakesNoOutboundCalls(t *testing.T) {
 	ownerDir := t.TempDir()
+	stateDir := t.TempDir()
+	oldStateDir := localStateDir
+	localStateDir = func() string { return stateDir }
+	defer func() { localStateDir = oldStateDir }()
 	rt := newLocalCobrowseRuntime(localCobrowseOptions{ownerDir: func() string { return ownerDir }, browser: newCmdFakeBrowser(), policy: allowAllURLs})
 	defer rt.close()
 	tr := &recordingTransport{}
@@ -256,6 +260,9 @@ func TestLocalMCPStdioMakesNoOutboundCalls(t *testing.T) {
 	)
 	if n := tr.calls.Load(); n != 0 {
 		t.Fatalf("local mode attempted %d outbound HTTP request(s)", n)
+	}
+	if _, err := os.Stat(localUpdateStatePath()); !os.IsNotExist(err) {
+		t.Fatalf("local MCP touched the update check state: %v", err)
 	}
 
 	init := first["1"]["result"].(map[string]any)

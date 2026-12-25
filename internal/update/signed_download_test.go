@@ -173,6 +173,25 @@ func TestDownloadAndVerifySignedRoundtrip(t *testing.T) {
 	}
 }
 
+func TestVerifyReleaseSignatureWithoutArchiveDownload(t *testing.T) {
+	f := newFakeReleaseServer(t)
+	s := newTestSigner(t)
+	archive := testArchive(t, []byte("signed binary payload"))
+	sums := checksumsFor("v2.300.0", archive)
+	f.publish("v2.300.0", archive, sums, s.sign(t, sums))
+	client := f.client("v2.299.0")
+	client.trustedKeys = s.keys
+	if err := client.VerifyReleaseSignature(&Release{TagName: "v2.300.0"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.archiveHits("v2.300.0"); got != 0 {
+		t.Fatalf("signature check downloaded archive %d time(s)", got)
+	}
+	if err := client.VerifyReleaseSignature(&Release{TagName: "not a tag"}); !errors.Is(err, ErrReleaseSignature) {
+		t.Fatalf("invalid tag = %v", err)
+	}
+}
+
 func TestDownloadAndVerifyRefusesMissingSignatureBeforeArchive(t *testing.T) {
 	f := newFakeReleaseServer(t)
 	archive := testArchive(t, []byte("unsigned"))

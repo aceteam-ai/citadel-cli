@@ -55,13 +55,13 @@ const privacy=()=>element("checks").children[1].textContent;
   assert.equal(element("disconnect").hidden,true);
   assert.equal(element("enroll-start").hidden,false);
   assert.equal(privacy(),"Network: OK. Local mode needs no account or telemetry.");
-  assert.equal(element("setup-updates-state").textContent,"Update automatically: On. A running worker installs signed updates when idle.");
+  assert.equal(element("setup-updates-state").textContent,"Signed update checks: On. Citadel checks once a day while setup is open.");
   assert.doesNotMatch(privacy(),/background updates off|shell's environment/);
   assert.doesNotMatch(privacy(),/Citadel makes no calls of its own/);
   assert.equal(element("checks").children[0].textContent,"Browser: OK. A supported browser is available.");
   autoUpdate={available:true,enabled:false};
   await timers.get(5000)();
-  assert.equal(element("setup-updates-state").textContent,"Update automatically: Off.");
+  assert.equal(element("setup-updates-state").textContent,"Signed update checks: Off.");
   await element("full-check").onclick();
   assert.equal(privacy(),"Network: OK. Local mode needs no account or telemetry.");
   for(const unknown of [{available:false,enabled:true},{available:true},undefined]) {

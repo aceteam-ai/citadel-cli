@@ -219,9 +219,10 @@ type SetupConfig struct {
 
 // SetupUpdateState contains preference status only, never update paths or keys.
 type SetupUpdateState struct {
-	Available bool   `json:"available"`
-	Enabled   bool   `json:"enabled"`
-	Message   string `json:"message"`
+	Available       bool   `json:"available"`
+	Enabled         bool   `json:"enabled"`
+	Message         string `json:"message"`
+	UpdateAvailable string `json:"update_available,omitempty"`
 }
 
 // SetupStep is one step of a setup action and how it went. Status is "ok",

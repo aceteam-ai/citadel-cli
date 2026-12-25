@@ -592,6 +592,16 @@ func (c *Client) signedArchiveChecksum(release *Release) (string, error) {
 	return expected, nil
 }
 
+// VerifyReleaseSignature checks the signed release manifest and this
+// platform's archive entry without downloading the archive.
+func (c *Client) VerifyReleaseSignature(release *Release) error {
+	if release == nil || !releasesig.ValidTag(release.TagName) {
+		return fmt.Errorf("%w: invalid release tag", ErrReleaseSignature)
+	}
+	_, err := c.signedArchiveChecksum(release)
+	return err
+}
+
 // fetchBounded GETs url and returns at most max bytes of the body. A body
 // larger than max is an error rather than being silently truncated.
 func (c *Client) fetchBounded(url string, max int64) ([]byte, int, error) {

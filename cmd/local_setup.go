@@ -5,9 +5,8 @@
 // guard and every secret; this file owns what the page shows and does: the
 // doctor results, the agent apps (cmd.harnesses) and the Connect action, which
 // is mergeHarnessConfig, the same merge and backup as `local config --write`.
-// The consent is the click on the page. The only outbound call is the optional
-// "Connect this PC to AceTeam" enrollment (setupEnroller, local_setup_enroll.go),
-// and only after that button is clicked.
+// The setup owner may check for a signed release once a day when enabled.
+// Enrollment remains an explicit Connect action.
 package cmd
 
 import (
@@ -201,9 +200,10 @@ type localSetupDeps struct {
 	connection  func() localviewer.SetupConnection
 	workerState func() *localviewer.SetupWorker
 	// reveal is Show in folder; nil hides it.
-	reveal    *setupRevealDeps
-	appHosted bool
-	focusApp  func() error
+	reveal      *setupRevealDeps
+	appHosted   bool
+	focusApp    func() error
+	updateCheck func(context.Context)
 }
 
 // errDesktopAppUnavailable means no bundled desktop app binary is known (a
@@ -235,13 +235,14 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 		return localSetupDeps{}, fmt.Errorf("find the citadel executable: %w", err)
 	}
 	return localSetupDeps{
-		stateDir: localStateDir,
-		env:      systemHarnessEnv,
-		exe:      exe,
-		openURL:  platform.OpenURL,
-		focusApp: func() error { return focusInstalledDesktopApp(exe) },
-		now:      time.Now,
-		updates:  productionSetupUpdateDeps(),
+		stateDir:    localStateDir,
+		env:         systemHarnessEnv,
+		exe:         exe,
+		openURL:     platform.OpenURL,
+		focusApp:    func() error { return focusInstalledDesktopApp(exe) },
+		now:         time.Now,
+		updates:     productionSetupUpdateDeps(),
+		updateCheck: runLocalUpdateChecks,
 		// The node config dir (where the grant is saved) is resolved per
 		// click by productionEnrollOptions; the page's own token stays in
 		// stateDir's private SetupDirName.
@@ -448,6 +449,11 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 		return err
 	}
 	defer srv.Close()
+	if d.updateCheck != nil {
+		checkCtx, stopChecks := context.WithCancel(ctx)
+		defer stopChecks()
+		go d.updateCheck(checkCtx)
+	}
 	if enroller != nil {
 		defer enroller.Shutdown(setupEnrollShutdownWait)
 	}
