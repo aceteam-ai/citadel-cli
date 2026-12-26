@@ -56,8 +56,10 @@ func (m *CobrowseSessionManager) filesPermitted() bool {
 }
 
 // HumanFileAttachSupported reports whether this manager can offer the viewer a
-// file attach: it must have a Files permission source and must not track pages
-// (local mode's tracked chooser and owner-attach path are separate slices).
+// stream file_attach input: it must have a Files permission source and must not
+// track pages. A page-tracking manager never gets it: local mode attaches only
+// through OwnerAttachStagedFile (the local viewer's HTTP action and an approved
+// agent attach), never through the stream.
 func (m *CobrowseSessionManager) HumanFileAttachSupported() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -370,6 +372,12 @@ func AttachFailureReason(err error) string {
 		return "no_pending_chooser"
 	case errors.Is(err, ErrChooserMismatch):
 		return "chooser_mismatch"
+	case errors.Is(err, ErrChooserCrossSite):
+		return "cross_site"
+	case errors.Is(err, ErrDriverChanged):
+		return "driver_changed"
+	case errors.Is(err, ErrStagedFileChanged):
+		return "staged_file_changed"
 	case errors.Is(err, ErrStagedNameInvalid):
 		return "invalid_staged_name"
 	case errors.Is(err, ErrStagedPathRefused):

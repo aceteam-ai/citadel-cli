@@ -66,8 +66,8 @@ type FileChooserPending struct {
 	// FrameID) and cleared only once the frame tree proves the chooser's
 	// frame is the top page's own frame or shares its origin, so an unknown
 	// origin, a missing frame-tree reply, or a frame the tree did not report
-	// all stay cross-site. S4 must refuse on cross_site, an empty FrameURL,
-	// and a TargetID that differs from the active target.
+	// all stay cross-site. OwnerAttachStagedFile refuses on cross_site, an
+	// empty FrameURL or LoaderID, and a TargetID that is not the active target.
 	CrossSite bool `json:"cross_site,omitempty"`
 }
 

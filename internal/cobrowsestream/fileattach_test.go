@@ -360,6 +360,18 @@ func TestOnlyTheStreamAdapterCallsHumanAttach(t *testing.T) {
 			return err
 		}
 		src := string(b)
+		slash := filepath.ToSlash(p)
+		// Local mode's owner attach (citadel-cli#1739) is a different entry,
+		// for the local viewer's HTTP action and an approved agent attach. The
+		// stream, jobs and the worker never reach it.
+		if strings.Contains(src, "OwnerAttachStagedFile(") {
+			for _, banned := range []string{"/internal/cobrowsestream/", "/internal/jobs/", "/internal/worker/"} {
+				if strings.Contains(slash, banned) {
+					t.Errorf("%s reaches the local owner attach", slash)
+				}
+			}
+			src = strings.ReplaceAll(src, "OwnerAttachStagedFile(", "")
+		}
 		if strings.Contains(src, "HumanAttachStagedFile(") || strings.Contains(src, "HumanFileAttachOffer(") {
 			callers = append(callers, filepath.ToSlash(p))
 		}
