@@ -37,11 +37,17 @@ var (
 		regexp.MustCompile(`^\d{13,19}`),
 	}
 	phoneRes = func() []*regexp.Regexp {
-		out := make([]*regexp.Regexp, 0, 9)
+		out := make([]*regexp.Regexp, 0, 15)
 		// Try each group count separately. A trailing year or ZIP must not
 		// make a valid shorter phone fail shape or boundary checks.
 		for groups := 2; groups <= 6; groups++ {
 			out = append(out, regexp.MustCompile(`^\+\d{1,3}(?:[ .-]\(?\d{1,4}\)?){`+strconv.Itoa(groups)+`}`))
+		}
+		// The first national group may immediately follow the country code
+		// in parentheses, and later groups may be compact. Retry group counts
+		// so a following number cannot invalidate a shorter phone candidate.
+		for groups := 2; groups <= 6; groups++ {
+			out = append(out, regexp.MustCompile(`^\+\d{1,3}\(\d{1,4}\)(?:[ .-]?\d{1,4}){`+strconv.Itoa(groups)+`}`))
 		}
 		for _, shape := range []string{`^\(\d{2,3}\)[ .-]?\d{3,4}[ .-]?\d{3,4}`, `^\d{2}(?:[ .-]\d{2}){4}`, `^\d{3}[ .-]\d{3}[ .-]\d{4}`, `^\d{10,11}`} {
 			out = append(out, regexp.MustCompile(shape))

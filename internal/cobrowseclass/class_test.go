@@ -114,6 +114,10 @@ func TestDetectValue(t *testing.T) {
 		{"short number", "order 12345", []string{}},
 		{"email", "write to someone@example.com today", []string{DetectEmail}},
 		{"phone plus", "+44 20 7946 0958", []string{DetectPhone}},
+		{"compact international phone grouped", "+44(020) 7946 0958", []string{DetectPhone}},
+		{"compact international phone plain", "+44(020)79460958", []string{DetectPhone}},
+		{"compact international phone mixed separators", "+1(555)123-4567", []string{DetectPhone}},
+		{"compact international phone fifteen digits", "+123(4567) 1234 5678", []string{DetectPhone}},
 		{"phone dashes", "555-123-4567", []string{DetectPhone}},
 		{"phone parens", "(555) 123-4567", []string{DetectPhone}},
 		{"card grouped", "4111 1111 1111 1111", []string{DetectCard}},
@@ -148,6 +152,9 @@ func TestDetectValue(t *testing.T) {
 				t.Fatalf("DetectValue(%q) = %v, want %v", c.v, got, c.want)
 			}
 		})
+	}
+	if got := ValueClass("+44(020)79460958"); got != ClassPersonal {
+		t.Errorf("compact international phone value class = %q, want personal", got)
 	}
 }
 
@@ -299,8 +306,8 @@ func TestStricter(t *testing.T) {
 		{ClassSignIn, ClassUpload, ClassSignIn},
 		{ClassCommit, ClassSignIn, ClassCommit},
 		{ClassFill, ClassFill, ClassFill},
-		{Class("future"), ClassFill, ClassCommit},
-		{ClassNavigate, Class(""), ClassCommit},
+		{Class("future"), ClassFill, Class("future")},
+		{ClassNavigate, Class(""), Class("")},
 	}
 	for _, c := range cases {
 		if got := Stricter(c.a, c.b); got != c.want {
@@ -315,6 +322,9 @@ func TestStricter(t *testing.T) {
 	}
 	if len(TargetClasses()) != len(strictness) {
 		t.Errorf("TargetClasses lists %d classes, strictness has %d", len(TargetClasses()), len(strictness))
+	}
+	if got := Stricter(Class("future"), ClassCommit); Permitted(got, []Class{ClassCommit}) {
+		t.Errorf("unknown class merged with commit must remain refused, got %q", got)
 	}
 }
 

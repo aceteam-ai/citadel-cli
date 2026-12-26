@@ -18,7 +18,7 @@ import (
 
 // RuleVersion identifies the rules in this package. It travels with every
 // refusal so a later reader knows which rules decided it.
-const RuleVersion = "target-class-2"
+const RuleVersion = "target-class-3"
 
 // Class is how a remote co-browse action is treated.
 type Class string
@@ -61,14 +61,16 @@ func Known(c Class) bool {
 }
 
 // Stricter returns the stricter of two classes, which is how a disagreement
-// between the server and the node resolves. An unknown class always wins, as
-// commit: nothing this node does not understand is treated as harmless.
+// between the server and the node resolves. An unknown class stays unknown so
+// Permitted refuses it even if commit is on the allow list.
 func Stricter(a, b Class) Class {
 	ra, oka := strictness[a]
 	rb, okb := strictness[b]
 	switch {
-	case !oka || !okb:
-		return ClassCommit
+	case !oka:
+		return a
+	case !okb:
+		return b
 	case ra >= rb:
 		return a
 	default:
