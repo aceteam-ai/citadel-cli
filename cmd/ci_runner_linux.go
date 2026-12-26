@@ -47,6 +47,12 @@ func init() {
 
 func unprovisionCIRunner() error { return cirunner.ErrUnsupportedPlatform }
 
+// ciRuntimeHooks: a Linux node resets its job account in place and has no
+// runtime image to re-import or remove.
+func ciRuntimeHooks() (func(context.Context, string) error, func(context.Context) error) {
+	return nil, nil
+}
+
 // ciProvisionState is the worker's static view of the one-time root step.
 func ciProvisionState() cirunner.ProvisionState {
 	missing := func(detail string) cirunner.ProvisionState {

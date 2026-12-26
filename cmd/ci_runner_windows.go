@@ -4,11 +4,16 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
@@ -66,11 +71,123 @@ func ciWSLInstallDir() (string, error) {
 	return filepath.Join(base, "Citadel", "CI", "wsl2"), nil
 }
 
+// ciWSLImageDir holds the retained signed image the distro is re-imported
+// from. It is beside, never inside, the import directory.
+func ciWSLImageDir() (string, error) {
+	dir, err := ciWSLInstallDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(dir), "image"), nil
+}
+
+const ciWSLProvisionCommand = "citadel ci-runner provision --rootfs <signed-tar> --checksums <checksums.txt> --signature <checksums.txt.sig> --release-tag <tag>"
+
+var (
+	ciWSLHostOnce sync.Once
+	ciWSLHostVal  *cirunner.WSLHost
+	ciWSLHostErr  error
+)
+
+// ciWSLHost is the worker's one owner of the CI distro lifecycle, so the
+// supervisor it launched is known to every caller in this process.
+func ciWSLHost() (*cirunner.WSLHost, error) {
+	ciWSLHostOnce.Do(func() {
+		install, err := ciWSLInstallDir()
+		if err != nil {
+			ciWSLHostErr = err
+			return
+		}
+		image, err := ciWSLImageDir()
+		if err != nil {
+			ciWSLHostErr = err
+			return
+		}
+		ciWSLHostVal = &cirunner.WSLHost{
+			Runner: hostWSL{}, InstallDir: install, ImageDir: image,
+			StartSupervisor: startCIWSLSupervisor, MinRestart: 2 * time.Minute,
+		}
+	})
+	return ciWSLHostVal, ciWSLHostErr
+}
+
+// ciWSLSupervisorArgs runs the supervisor inside the distro as its root. The
+// signed rootfs carries the accounts the Linux provision step creates, so the
+// supervisor runs exactly as on a Linux node; its only handoff peer is root
+// through the rpc-stdin bridge.
+func ciWSLSupervisorArgs() []string {
+	return []string{"-d", cirunner.CIDistro, "-u", "root", "--exec", "/usr/local/bin/citadel", "ci-runner", "serve"}
+}
+
+type ciWSLSupervisorProc struct {
+	job  windows.Handle
+	done chan struct{}
+	once sync.Once
+}
+
+func (p *ciWSLSupervisorProc) Alive() bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (p *ciWSLSupervisorProc) Stop() {
+	p.once.Do(func() {
+		_ = windows.TerminateJobObject(p.job, 1)
+		select {
+		case <-p.done:
+		case <-time.After(5 * time.Second):
+		}
+		_ = windows.CloseHandle(p.job)
+	})
+}
+
+// startCIWSLSupervisor launches the supervisor in a kill-on-close job, so the
+// launcher dies with the worker. Its output is discarded: it can carry job
+// names, and the supervisor's own status is read over the handoff.
+func startCIWSLSupervisor() (cirunner.WSLSupervisor, error) {
+	command := exec.Command("wsl.exe", ciWSLSupervisorArgs()...)
+	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	command.Stdin = nil
+	command.Stdout = io.Discard
+	command.Stderr = io.Discard
+	job, err := platform.StartInKillOnCloseJob(command)
+	if err != nil {
+		return nil, err
+	}
+	p := &ciWSLSupervisorProc{job: job, done: make(chan struct{})}
+	go func() {
+		_ = command.Wait()
+		close(p.done)
+	}()
+	return p, nil
+}
+
+// ciRuntimeHooks gives the controller the distro lifecycle: a fresh import on
+// supervisor start, failed reset and disable, and unregister on removal.
+func ciRuntimeHooks() (func(context.Context, string) error, func(context.Context) error) {
+	h, err := ciWSLHost()
+	if err != nil {
+		return nil, nil
+	}
+	return h.Reimage, h.Remove
+}
+
 func ciProvisionState() cirunner.ProvisionState {
-	command := "citadel ci-runner provision --rootfs <signed-tar> --checksums <checksums.txt> --signature <checksums.txt.sig> --release-tag <tag>"
+	command := ciWSLProvisionCommand
 	dir, err := ciWSLInstallDir()
 	if err != nil {
 		return cirunner.ProvisionState{Status: cirunner.ProvisionUnsupported, Detail: err.Error()}
+	}
+	h, err := ciWSLHost()
+	if err != nil {
+		return cirunner.ProvisionState{Status: cirunner.ProvisionUnsupported, Detail: err.Error()}
+	}
+	if st, done := h.HostState(command); done {
+		return st
 	}
 	if _, err := exec.LookPath("wsl.exe"); err != nil {
 		return cirunner.ProvisionState{Status: cirunner.ProvisionMissing, Command: command, Detail: "WSL2 is missing; install WSL2 and reboot"}
@@ -101,7 +218,20 @@ func provisionCIRunner(opts ciProvisionOptions) error {
 	if _, err := exec.LookPath("wsl.exe"); err != nil {
 		return fmt.Errorf("install WSL2 and reboot before provisioning: %w", err)
 	}
-	return cirunner.ProvisionWSL(hostWSL{}, cirunner.WSLProvision{Rootfs: opts.Rootfs, Checksums: opts.Checksums, Signature: opts.Signature, ReleaseTag: opts.ReleaseTag, InstallDir: dir})
+	p := cirunner.WSLProvision{Rootfs: opts.Rootfs, Checksums: opts.Checksums, Signature: opts.Signature, ReleaseTag: opts.ReleaseTag, InstallDir: dir}
+	if err := cirunner.ProvisionWSL(hostWSL{}, p); err != nil {
+		return err
+	}
+	// Keep the signed release files: the worker re-imports from them at every
+	// supervisor start, failed reset and disable.
+	h, err := ciWSLHost()
+	if err != nil {
+		return err
+	}
+	if err := h.RetainImage(p); err != nil {
+		return fmt.Errorf("the CI distro was imported, but its image could not be kept for re-imports: %w", err)
+	}
+	return nil
 }
 
 func unprovisionCIRunner() error {
@@ -109,7 +239,14 @@ func unprovisionCIRunner() error {
 	if err != nil {
 		return err
 	}
-	return cirunner.UnprovisionWSL(hostWSL{}, dir)
+	if err := cirunner.UnprovisionWSL(hostWSL{}, dir); err != nil {
+		return err
+	}
+	h, err := ciWSLHost()
+	if err != nil {
+		return err
+	}
+	return h.ForgetImage()
 }
 
 func serveCIRunner(ciServeOptions) error { return cirunner.ErrUnsupportedPlatform }

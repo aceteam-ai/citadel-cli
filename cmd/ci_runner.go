@@ -61,7 +61,9 @@ A Linux node needs a one-time root step before the role can run:
 
 On Windows, provision a dedicated WSL2 distribution from a release-signed
 rootfs tarball with --rootfs, --checksums, --signature and --release-tag.
-The Windows CI module is enabled in a later slice.
+The worker keeps those signed files and re-imports the distro from them at
+every supervisor start, after a failed reset and on disable; removing the
+module unregisters the distro. 'citadel ci-runner unprovision' removes both.
 
 Enabling and disabling afterwards need no root.`,
 }

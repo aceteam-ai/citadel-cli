@@ -115,7 +115,17 @@ type ControllerConfig struct {
 	// Temperatures samples the sensors the thermal guard reads. It is called
 	// once per pass, only when the policy has a thermal guard, and need only
 	// sample the sensors whose max is set. Nil reads as no sensor at all.
-	Temperatures  func(ThermalGuard) ThermalReading
+	Temperatures func(ThermalGuard) ThermalReading
+	// Reimage, when set, replaces the whole slot runtime with a fresh copy of
+	// its signed image and starts the supervisor in it (a WSL2 distro on
+	// Windows). The controller calls it when the supervisor is down (its
+	// start), when the supervisor reports a failed job account reset, and on
+	// every transition to disabled. Nil keeps the in-place reset only (Linux).
+	Reimage func(ctx context.Context, reason string) error
+	// Remove, when set, deletes the slot runtime once the module is absent and
+	// no slot is left. It must spawn nothing when there is nothing to remove,
+	// since it also runs on nodes that never had the module.
+	Remove        func(ctx context.Context) error
 	OS            string
 	Arch          string
 	Interval      time.Duration
@@ -155,6 +165,52 @@ type Controller struct {
 	tickMu            sync.Mutex
 	disabledResetDone bool
 	thermal           thermalState
+	// removed records a successful Remove for the current absence.
+	removed bool
+	// nextReimage holds back a Reimage after one failed.
+	reimageBackoff time.Duration
+	nextReimage    time.Time
+}
+
+// ErrNoImage is returned by a Reimage hook that has no retained image to
+// import; the provisioning state then tells the operator what to run.
+var ErrNoImage = errors.New("no retained runtime image")
+
+// reimage runs the Reimage hook with its own backoff.
+func (c *Controller) reimage(ctx context.Context, reason string) error {
+	if c.cfg.Reimage == nil {
+		return nil
+	}
+	if c.cfg.Now().Before(c.nextReimage) {
+		return errors.New("waiting to retry the runtime re-import")
+	}
+	if err := c.cfg.Reimage(ctx, reason); err != nil {
+		switch {
+		case c.reimageBackoff == 0:
+			c.reimageBackoff = 30 * time.Second
+		case c.reimageBackoff < 10*time.Minute:
+			c.reimageBackoff = min(c.reimageBackoff*2, 10*time.Minute)
+		}
+		c.nextReimage = c.cfg.Now().Add(c.reimageBackoff)
+		return err
+	}
+	c.reimageBackoff = 0
+	c.nextReimage = time.Time{}
+	c.cfg.Log("ci-runner: re-imported the slot runtime (%s)", reason)
+	return nil
+}
+
+// removeRuntime runs the Remove hook once per absence.
+func (c *Controller) removeRuntime(ctx context.Context) error {
+	if c.cfg.Remove == nil || c.removed {
+		return nil
+	}
+	if err := c.cfg.Remove(ctx); err != nil {
+		c.cfg.Log("ci-runner: remove the slot runtime: %v (retried next pass)", err)
+		return err
+	}
+	c.removed = true
+	return nil
 }
 
 // NewController validates cfg.
@@ -296,6 +352,7 @@ func (c *Controller) Tick(ctx context.Context) {
 		c.tickAbsent(ctx)
 		return
 	}
+	c.removed = false
 	pol := d.Policy
 	snap := &Snapshot{
 		Role: pol.Role, Enabled: pol.Enabled && !d.Stopped, Pools: pol.Pools,
@@ -337,6 +394,14 @@ func (c *Controller) Tick(ctx context.Context) {
 		c.disabledResetDone = false
 	}
 	snap.Provisioning = c.cfg.Provisioning()
+	if snap.Provisioning.Status == ProvisionSupervisorDown && c.cfg.Reimage != nil {
+		// A supervisor start always begins from a fresh import.
+		if err := c.reimage(ctx, "supervisor_start"); err == nil {
+			snap.Provisioning = c.cfg.Provisioning()
+		} else if !errors.Is(err, ErrNoImage) {
+			snap.LastError = "re-import the slot runtime: " + err.Error()
+		}
+	}
 	if snap.Provisioning.Status != ProvisionReady {
 		if snap.State == "" {
 			snap.State = StateUnprovisioned
@@ -374,6 +439,9 @@ func (c *Controller) Tick(ctx context.Context) {
 			if err := c.RetireAll(ctx); err != nil {
 				snap.LastError = "reset job account on disable: " + err.Error()
 				snap.State = StateError
+			} else if err := c.reimage(ctx, "disabled"); err != nil {
+				snap.LastError = "re-import the slot runtime on disable: " + err.Error()
+				snap.State = StateError
 			} else {
 				c.disabledResetDone = true
 			}
@@ -394,6 +462,13 @@ func (c *Controller) Tick(ctx context.Context) {
 	if !st.Ready {
 		snap.State = StateError
 		snap.LastError = "supervisor refuses slots: " + st.NotReadyReason
+		if c.cfg.Reimage != nil && strings.HasPrefix(st.NotReadyReason, ResetFailedReason) {
+			// The in-place reset could not prove the account clean: replace
+			// the whole runtime instead of trusting it again.
+			if err := c.reimage(ctx, "reset_failed"); err != nil {
+				snap.LastError += "; re-import the slot runtime: " + err.Error()
+			}
+		}
 		c.publish(c.withJobs(snap))
 		return
 	}
@@ -449,11 +524,15 @@ func (c *Controller) tickAbsent(ctx context.Context) {
 	// The module is gone. Retire anything a previous policy left running;
 	// once nothing is left, the heartbeat carries no ci block at all.
 	if c.cfg.Provisioning().Status != ProvisionReady {
+		// No supervisor answers, so no slot can be running a job: remove
+		// what a previous policy left behind.
+		_ = c.removeRuntime(ctx)
 		c.publish(nil)
 		return
 	}
 	resp, err := c.cfg.Supervisor.Call(ctx, Request{Op: OpStatus, SinceSeq: c.lastSeq})
 	if err != nil || resp.Status == nil {
+		_ = c.removeRuntime(ctx)
 		c.publish(nil)
 		return
 	}
@@ -465,6 +544,10 @@ func (c *Controller) tickAbsent(ctx context.Context) {
 				return
 			}
 			c.disabledResetDone = true
+		}
+		if err := c.removeRuntime(ctx); err != nil {
+			c.publish(c.withJobs(&Snapshot{State: StateError, LastError: "remove the slot runtime: " + err.Error(), Provisioning: ProvisionState{Status: ProvisionReady}}))
+			return
 		}
 		c.publish(nil)
 		return
