@@ -668,6 +668,11 @@ type fileFill struct {
 	fence func() error
 	// driverFence runs after that read, immediately before the dispatch.
 	driverFence func() error
+	// chooser, when set (the human attach), is the captured pending chooser.
+	// It is cleared only by pointer: after a successful dispatch, or when a
+	// frame URL read shows the frame moved. A transient lookup failure keeps it,
+	// and a same-node chooser re-opened during the dispatch is not dropped.
+	chooser *FileChooserPending
 }
 
 // fillFileInput resolves the target inside an isolated world of its frame,
@@ -689,6 +694,9 @@ func (s *cobrowseSession) fillFileInput(c cdpCaller, eff *ActionEffects, f fileF
 	}
 	// 2. The frame's URL from the browser, not from page script.
 	if err := checkFrameURL(c, frameID, f.expectedURL); err != nil {
+		if errors.Is(err, ErrTargetChanged) {
+			s.chooserFrameMoved(f.chooser)
+		}
 		return err
 	}
 	// 3. Resolve the target inside an isolated world of that frame, whose
@@ -755,13 +763,39 @@ func (s *cobrowseSession) fillFileInput(c cdpCaller, eff *ActionEffects, f fileF
 	if perr != nil {
 		return perr
 	}
-	err = setFilesIfPageIs(c, frameID, objectID, f.expectedURL, []string{browserPath}, f.driverFence, eff)
+	// Record whether the driver fence ran: inside setFilesIfPageIs an
+	// ErrTargetChanged before it is the frame URL check, after it is the fence.
+	fenceRan := false
+	driverFence := f.driverFence
+	if driverFence != nil {
+		driverFence = func() error {
+			fenceRan = true
+			return f.driverFence()
+		}
+	}
+	err = setFilesIfPageIs(c, frameID, objectID, f.expectedURL, []string{browserPath}, driverFence, eff)
 	if err != nil {
+		if !fenceRan && errors.Is(err, ErrTargetChanged) {
+			s.chooserFrameMoved(f.chooser)
+		}
 		// Never return the node's absolute path to the platform.
 		return redactPath(err, f.path, f.file.Name)
 	}
-	s.clearChooserFor(nodeID)
+	if f.chooser != nil {
+		s.clearChooserIf(f.chooser)
+	} else {
+		s.clearChooserFor(nodeID)
+	}
 	return nil
+}
+
+// chooserFrameMoved drops the captured chooser after a frame URL read showed
+// its frame is no longer where the chooser opened (only if it is still the
+// pending one). The agent path passes nil and keeps its own handling.
+func (s *cobrowseSession) chooserFrameMoved(chooser *FileChooserPending) {
+	if chooser != nil {
+		s.clearChooserIf(chooser)
+	}
 }
 
 // browserFilePathFor maps a staged host path to the path the session's browser
