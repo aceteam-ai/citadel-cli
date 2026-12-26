@@ -652,8 +652,12 @@ before that check: a guarded browser launches on about:blank, a restored
 profile's saved tabs are removed first (`clearSessionRestore`), and
 `startSession` sends the start URL once afterwards (`egressFirstNavigate`).
 Besides `BlockedAddr`, the guard refuses this machine's own addresses and
-on-link networks (`ownNet`, refreshed every 30s, fail-closed with no list):
-`browserurl.DefaultInterfacePrefixes` owns that list, the interface masks plus
+on-link networks (`egresspolicy.OwnNet`, refreshed every 30s, fail-closed with
+no list). `internal/egresspolicy` owns both lists, shared with the VM slot
+network (#2510), and `egresspolicy.Policy` is the pre-dial check (IPv4 only by
+default, plus DNS answer filtering) a forwarder runs on the address it dials;
+`browserurl.BlockedAddr` and `DefaultInterfacePrefixes` only delegate.
+`egresspolicy.DefaultInterfacePrefixes` owns the own-network list, the interface masks plus
 the directly connected (no-gateway) routes read by the per-OS
 `osOnLinkRoutes` (procfs, GetIpForwardTable2, the route sysctl), so a /128
 DHCPv6 or /32 address still covers its LAN, and the /64 around each global
@@ -1052,6 +1056,17 @@ without loss. A re-run with the same entry is a no-op. It writes through
 symlinks and keeps a timestamped backup. `runLocalDoctor` owns the
 first-run checks, and the windows CI job runs the built binary's
 `citadel local doctor`.
+
+`cmd.modelProviderApps` owns which agent apps `citadel local models connect`
+(#2148 S10) writes an OpenAI-compatible provider entry into, and its shape; it
+reuses `mergeHarnessConfig` (consent, backup, `--replace`). The entry comes
+only from the model host's published state (`localmodels.ReadHostState`), with
+the key path confined to the canonical private host-key file.
+`worklock.IsHeldFile` must report a live holder with the published PID before
+the command emits an endpoint or edits an app config.
+It needs no account or network call, and the key is referenced by file
+(opencode's `{file:...}`), never copied. The host's port is not yet stable
+across restarts, so the command says to re-run it.
 
 `harnessregistry.Parse` owns the harness registry (#2204): the embedded
 `registry.json` decodes strictly (size cap first, unknown, alternate-case and
@@ -2500,31 +2515,25 @@ calls, resolving the SAME machine-convergent `network.GetNodeConfigDir()`
 so a root `citadel work` and a non-root `citadel pairing-code` invocation
 agree on the socket path without new plumbing.
 
-**This mechanism is POSIX only (Linux + macOS), not cross-platform, and the
-split is a build tag, not a runtime check.** `internal/pairingdisplay/socket.go`
-holds only the platform-independent pieces (`PendingCodeInfo`,
-`ErrUnsupportedPlatform`); `socket_posix.go` (`//go:build !windows`) is the
-real listener; `socket_windows.go` (`//go:build windows`) is a stub whose
-`startSocketLocked`/`stopSocketLocked` are no-ops and whose
-`RequestPendingCode` always returns `ErrUnsupportedPlatform`. The reason is
-that the `0600` file mode is the ACTUAL access boundary (§10.4's
-actor-equivalence) — the CLI's TTY check is the design doc's own admitted
-"cosmetic" guard on top of it, and `--json` deliberately bypasses that
-cosmetic check for scripting — but `0600` is only a REAL, kernel-enforced
-boundary on POSIX. Go's `os.Chmod` on Windows merely toggles the read-only
-*attribute*; it sets no ACL, so a `0600` Unix socket there would be
-reachable by any local account. Rather than ship that as a false security
-guarantee (mirroring the pattern already established for the P0 console
-renderer — `render_linux.go` vs `render_other.go`'s `unsupported_os` stub,
-Windows/macOS desktop rendering being P3), Windows gets no socket at all.
-`cmd/pairing_code.go`'s `runPairingCode` therefore surfaces
-`ErrUnsupportedPlatform` as an explicit, non-nil error on Windows — including
-a `{"pending": false, "error": "..."}` JSON body under `--json`
-(`renderPairingCodeError`) — never a silent `Pending:false` that would look
-identical to "nothing is currently pending." A real Windows implementation
-needs a proper DACL (`golang.org/x/sys/windows`'s `SetNamedSecurityInfo`,
-reusing the ACL primitives in `internal/network/acl_windows.go` from
-citadel#789/#884) and is a tracked follow-up, not built here.
+**The access boundary differs per platform; the protocol does not.**
+`socket_serve.go` owns the transport-independent half (accept loop, one-shot
+JSON response, client decode and expiry check). On POSIX (`socket_posix.go`)
+the boundary is the socket file's `0600` mode (§10.4's actor-equivalence). On
+Windows that would be no boundary (`os.Chmod` only toggles the read-only
+attribute), so `socket_windows.go` (citadel #962) serves the same protocol
+over a named pipe: `pipeNameForStateDir` derives the name from the node config
+dir, `pipeSDDL` owns the protected DACL (the worker's account plus elevated
+Administrators; a non-elevated admin who is not the owner is refused), and
+`checkPipeServer` reads the connected pipe handle's owner SID, and
+`pipeServerAllowed` decides which owners the client trusts. go-winio
+supplies first-instance creation (a name another account already holds makes
+the worker fail to listen rather than share it) and remote-client rejection;
+the client dials at the Identification impersonation level. The DACL is SDDL
+through go-winio, as in `internal/localipc`, not `internal/network`'s ACL
+helpers, because this package is a leaf. The CLI's TTY check stays the design
+doc's admitted "cosmetic" guard on top, `--json` bypasses it, and failures
+still render a `{"pending": false, "error": "..."}` body
+(`renderPairingCodeError`).
 
 **`Manager.Show` now tracks a pending code's `code`/`requestedBy` in
 `pendingCode` UNCONDITIONALLY — including when console rendering fails —
@@ -2539,15 +2548,15 @@ before calling `Renderer.Clear` so a never-rendered code doesn't generate a
 spurious console-clear attempt.
 
 Verified cross-process, not just cross-`Manager`-instance:
-`internal/pairingdisplay/socket_posix_test.go`'s
+`internal/pairingdisplay/socket_test.go`'s
 `TestRequestPendingCode_ServesRealPendingCode` shows console delivery
-FAILING (`no_console`) and the pull-command socket still serving the code to
-an independently-dialing client — the P1 scenario, proven rather than
-assumed. `socket_windows_test.go`'s
-`TestRequestPendingCode_WindowsIsHonestlyUnsupported` pins the Windows side:
-a distinct, non-nil `ErrUnsupportedPlatform`, never a silent no-op (build-tag
-type-checked via `GOOS=windows go vet`, since this repo's CI does not run
-tests ON Windows — see the note under Windows E2E Test Infrastructure).
+FAILING (`no_console`) and the pull-command endpoint still serving the code
+to an independently-dialing client. Those tests are transport-independent and
+build on both platforms; `socket_posix_test.go` pins the file mode,
+`socket_windows_test.go` reads the live pipe DACL back from the kernel, and
+`socket_pipe_test.go` pins the naming and trust rules on every host. CI does
+not run tests ON Windows (see Windows E2E Test Infrastructure), so the
+Windows tests and the cross-account check need a real Windows machine.
 
 **Still deferred** (design doc §14): a Control Center TUI banner (P2), and
 non-Windows-adjacent desktop-session rendering (P3). The aceteam-side
@@ -6302,6 +6311,11 @@ than a failed update. `RecordApplyNotPermitted` owns refusal persistence, and th
 updater's refusal notice is emitted only when the observed condition changes.
 See `docs/update-install-capability.md` for the wire contract and remaining
 service/installer and native acceptance scope.
+
+`update.keepStateOwner` owns Windows update-state replacement ownership. Its
+fallback permits a user-owned file to replace an Administrators-owned state
+only when the current token carries the Administrators group; a plain user or
+service token cannot take over that state.
 
 **Lesson that bit the live node: every `internal/update` test MUST sandbox HOME.**
 The update state file resolves from HOME (`getUserHomeDir`), and the shipped

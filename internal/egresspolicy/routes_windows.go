@@ -1,6 +1,6 @@
 //go:build windows
 
-package browserurl
+package egresspolicy
 
 import (
 	"net/netip"

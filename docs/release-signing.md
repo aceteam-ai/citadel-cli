@@ -150,6 +150,12 @@ moving and cannot make an in-flight draft unsignable.
    a copy, but the signer requires equality with the successful workflow log.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
+   `scripts/release.sh --draft-status` is read-only: it lists each draft with
+   its stage (`unsigned`, `stage_a_done` or `signed`, from uploaded asset names)
+   and age, and exits 2 when an `unsigned` draft is two hours old or its age
+   cannot be read (`release_draft.draft_status`). The release operator's loop
+   runs it and alerts on exit 2; it runs on the release side so the alert still
+   fires when the Mac is down.
 4. Complete the separate Apple-only Stage A and the Windows stage described
    below. On the operator's offline-key release machine, with a clean
    checkout of fresh `origin/release/vX.Y.Z` and authenticated GitHub CLI, use the receipt digests

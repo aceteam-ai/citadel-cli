@@ -32,7 +32,9 @@ func TestStateReplacementPreservesOpenReaderAndRestrictiveMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := os.Open(path)
+	// The production lock-free reader. On Windows a plain os.Open handle lacks
+	// FILE_SHARE_DELETE and would refuse the replacement.
+	reader, err := openStateForRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +505,12 @@ func TestAtomicStateSavesNeverExposePartialJSON(t *testing.T) {
 				return
 			default:
 			}
-			data, err := os.ReadFile(GetStateFilePath())
+			reader, err := openStateForRead(GetStateFilePath())
+			var data []byte
+			if err == nil {
+				data, err = io.ReadAll(reader)
+				_ = reader.Close()
+			}
 			if err != nil || !json.Valid(data) {
 				errs <- fmt.Errorf("reader saw a partial state: %v", err)
 				return
