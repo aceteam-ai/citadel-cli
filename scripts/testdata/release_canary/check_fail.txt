@@ -1,0 +1,12 @@
+CANARYfixture version Citadel CLI version 2.299.0
+CANARYfixture worker {"role":"full","worker":{"consuming":false,"in_flight":0}}
+CANARYfixture mainpid 4242
+CANARYfixture ss present
+CANARYfixture listen LISTEN 0      4096       127.0.0.1:8181       0.0.0.0:*    users:(("citadel",pid=4242,fd=9))
+CANARYfixture listen LISTEN 0      4096               *:7860             *:*    users:(("citadel",pid=4242,fd=11))
+CANARYfixture listen LISTEN 0      4096    192.168.1.20:8080       0.0.0.0:*    users:(("citadel",pid=4242,fd=13))
+CANARYfixture peers {"source":"worker","peers":[{"hostname":"peer-a","ip":"100.64.0.8","online":true,"protocol":"wg-v1"}]}
+CANARYfixture log Starting worker
+CANARYfixture log Job abc123 failed (1s): ERROR secret-sentinel-value
+CANARYfixture log panic: runtime error: index out of range
+CANARYfixture logread 3

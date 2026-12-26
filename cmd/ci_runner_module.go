@@ -390,11 +390,15 @@ func startCIRunnerController(ctx context.Context, client *redisapi.Client, nodeI
 		Provisioning:     ciProvisionStateFn,
 		SessionsDeclared: ciSessionsDeclared,
 		Temperatures:     ciTemperatures,
-		Reimage:          reimage,
-		Remove:           remove,
-		OS:               osName,
-		Arch:             arch,
-		Log:              log,
+		// A Windows node is a person's desktop: slots run only while they
+		// are away (guards.owner_active.idle_minutes).
+		SharedDesktop: runtime.GOOS == "windows",
+		UserIdle:      cirunner.UserIdle,
+		Reimage:       reimage,
+		Remove:        remove,
+		OS:            osName,
+		Arch:          arch,
+		Log:           log,
 	})
 	if err != nil {
 		log("ci-runner: controller not started: %v", err)

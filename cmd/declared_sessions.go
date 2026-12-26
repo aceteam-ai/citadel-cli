@@ -130,7 +130,10 @@ func newDeclaredSessionsCommand(open declaredManagerFactory) *cobra.Command {
 					result, err = manager.Inventory(ctx)
 				case "status":
 					if len(names) == 0 {
-						result, err = manager.Report(ctx)
+						var report *declaredsession.Report
+						report, err = manager.Report(ctx)
+						// Container sessions are listed too, as in the heartbeat.
+						result = report.WithSessions(containerSessionReports(ctx, selected))
 						break
 					}
 					result, err = manager.Status(ctx, names[0])

@@ -23,7 +23,7 @@ import (
 
 // ErrWeakSecret is returned when a secret is too weak to encrypt data at rest.
 // It never carries the secret or its estimated strength.
-var ErrWeakSecret = errors.New("nodevault: this secret is too short to protect data stored on disk; use a passphrase of four or more random words")
+var ErrWeakSecret = errors.New("nodevault: this secret is too short or too predictable to protect data stored on disk; use a passphrase of four or more random words")
 
 // AtRestThresholdBits is the minimum estimated entropy for an at-rest secret:
 // the policy's E2E threshold, but never below DefaultE2EThresholdBits, so a

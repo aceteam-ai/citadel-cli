@@ -202,6 +202,12 @@ func TestCIStatusProjectionThermalPause(t *testing.T) {
 	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"thermal","reading":"cpu 88C","since":"2026-12-20T01:00:00Z"}]`) {
 		t.Fatalf("wire: %s", b)
 	}
+	// The idle guard reports only that the user is there: no time at all.
+	snap.PauseReasons = []cirunner.PauseReason{{Guard: cirunner.GuardOwnerActive, Reading: cirunner.OwnerReadingActive}}
+	b, _ = json.Marshal(ciStatusFrom(snap))
+	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"owner_active","reading":"active"}]`) {
+		t.Fatalf("owner_active wire: %s", b)
+	}
 }
 
 func TestHottestGPUCelsius(t *testing.T) {
