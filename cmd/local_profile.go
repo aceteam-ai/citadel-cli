@@ -101,7 +101,7 @@ func friendlyProfileError(err error) error {
 	case errors.Is(err, nodevault.ErrWrongPIN):
 		msg = "That passphrase is not right."
 	case errors.Is(err, nodevault.ErrWeakSecret):
-		msg = "That passphrase is too short to protect saved logins on disk. Use four or more random words."
+		msg = "That passphrase is too short or too predictable to protect saved logins on disk. Use four or more random words."
 	case errors.Is(err, nodevault.ErrNotConfigured):
 		msg = "No passphrase is set on this computer yet."
 	case errors.Is(err, nodevault.ErrAlreadyConfigured):
