@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -160,7 +161,11 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		mgr = platform.GetCobrowseSessionManager()
 	}
 	if actionID, present := job.Payload["action_id"]; present && job.Payload["action"] != CobrowseSessionActionResult {
-		if job.Payload["action"] != CobrowseSessionActionClick {
+		switch job.Payload["action"] {
+		case CobrowseSessionActionClick, CobrowseSessionActionNavigate, CobrowseSessionActionType,
+			CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll,
+			CobrowseSessionActionSetFileInput:
+		default:
 			return nil, fmt.Errorf("action_id is unsupported for this action")
 		}
 		return mgr.RunActionOnce(job.Payload["session_id"], actionID, job.Payload,
@@ -240,7 +245,7 @@ func endedStatusResult(id string, e platform.EndedSession) ([]byte, error) {
 }
 
 func decorateTargetResult(out []byte, st platform.CobrowseSessionStatus) ([]byte, error) {
-	if len(st.Features) == 0 {
+	if !slices.Contains(st.Features, "tabs") {
 		return out, nil
 	}
 	var result map[string]any
@@ -285,7 +290,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 
 	switch action {
 	case "capabilities":
-		features := []string{"viewport", "egress_guard", "cobrowse.form_schema.v1"}
+		features := []string{"viewport", platform.CobrowseActionReplayV1, "egress_guard", "cobrowse.form_schema.v1"}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}

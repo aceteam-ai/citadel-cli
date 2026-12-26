@@ -285,7 +285,7 @@ func TestTargetSetRemoteDispatchCapabilitiesAndStatusList(t *testing.T) {
 		t.Fatal(err)
 	}
 	features, ok := out["features"].([]any)
-	if !ok || len(features) != 9 || features[0] != "viewport" || features[1] != "egress_guard" || features[2] != "cobrowse.form_schema.v1" || features[3] != "tabs" || features[4] != platform.BatchFillV1 || features[5] != platform.SnapshotV1 || features[6] != platform.FindTextV1 || features[7] != platform.DevicePresetsV1 || features[8] != platform.ConsoleCaptureV1 {
+	if !ok || len(features) != 10 || features[0] != "viewport" || features[1] != platform.CobrowseActionReplayV1 || features[2] != "egress_guard" || features[3] != "cobrowse.form_schema.v1" || features[4] != "tabs" || features[5] != platform.BatchFillV1 || features[6] != platform.SnapshotV1 || features[7] != platform.FindTextV1 || features[8] != platform.DevicePresetsV1 || features[9] != platform.ConsoleCaptureV1 {
 		t.Fatalf("capability report: %+v", out)
 	}
 	out, err = dispatch(t, h, "status", "", nil)
@@ -295,6 +295,10 @@ func TestTargetSetRemoteDispatchCapabilitiesAndStatusList(t *testing.T) {
 	list := out["sessions"].([]any)
 	if len(list) != 1 || list[0].(map[string]any)["id"] != id {
 		t.Fatalf("session list: %+v", list)
+	}
+	statusFeatures, ok := list[0].(map[string]any)["features"].([]any)
+	if !ok || len(statusFeatures) != 4 || statusFeatures[0] != platform.CobrowseActionReplayV1 || statusFeatures[1] != "tabs" || statusFeatures[2] != platform.DevicePresetsV1 || statusFeatures[3] != platform.ConsoleCaptureV1 {
+		t.Fatalf("session features: %+v", statusFeatures)
 	}
 	assertPages(t, list[0].(map[string]any), "a", 1)
 }

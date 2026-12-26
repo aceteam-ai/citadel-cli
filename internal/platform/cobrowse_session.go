@@ -1514,11 +1514,12 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 	if s.networkCaptureLocked() != nil {
 		st.NetworkCapture = NetworkCaptureV1
 	}
+	st.Features = []string{CobrowseActionReplayV1}
 	if !s.tracking {
 		st.FileUploadPageFence = FileUploadPageFenceV1
 		st.InputEdit = InputEditV1
 	} else {
-		st.Features = []string{"tabs", DevicePresetsV1, ConsoleCaptureV1}
+		st.Features = append(st.Features, "tabs", DevicePresetsV1, ConsoleCaptureV1)
 	}
 	// Batch fill, snapshot, find and the site fence run on tracked and
 	// untracked sessions alike.
