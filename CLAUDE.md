@@ -3501,8 +3501,7 @@ area before the next JIT can be minted. A failed reset keeps the supervisor
 unready and a visible unreconciled slot. Pilot capacity is one job. The
 heartbeat `ci` block is
 `ciStatusFrom`; `TestCIShapeParity` pins the per-job facts the savings ledger
-consumes. `thermalState.evaluate` owns the thermal guard (the only enforced
-guard so far): a hot reading pauses (no new slot, idle registrations released,
+consumes. `thermalState.evaluate` owns the thermal guard: a hot reading pauses (no new slot, idle registrations released,
 busy slots finish; never a kill), only consecutive cool readings from the
 sensors that tripped lift it, an absent reading never counts as cool, and a
 `required` guard with no CPU sensor refuses the role. `ReadCPUPackageTemp`
@@ -3520,6 +3519,12 @@ the retained signed image on every supervisor start, failed reset
 (`ResetFailedReason`) and disable, and `Remove` unregisters it once the module
 is absent. `WSLHost.HostState` answers from local files first, so a Windows
 worker without the module never starts `wsl.exe`. Linux passes no hooks.
+A Windows node is a shared desktop (`ControllerConfig.SharedDesktop`):
+`cirunner.evaluateOwner` refuses the role unless the policy sets a positive
+`guards.owner_active.idle_minutes` and `cirunner.UserIdle` (input idle time
+only, no reading from session 0) answers, and pauses like the thermal guard
+while the user was active within that threshold. Its pause reason carries a
+fixed word and no time. On other nodes that guard is carried, not enforced.
 
 ### GPU Detection
 Status command detects NVIDIA GPUs using:

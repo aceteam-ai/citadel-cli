@@ -305,8 +305,14 @@ func ciStatusFrom(s *cirunner.Snapshot) *status.CIStatus {
 		out.RecentJobs = append(out.RecentJobs, ciJobFactsFrom(j))
 	}
 	for _, r := range s.PauseReasons {
-		since := r.Since.UTC()
-		out.PauseReasons = append(out.PauseReasons, status.CIPauseReason{Guard: r.Guard, Reading: r.Reading, Since: &since})
+		pr := status.CIPauseReason{Guard: r.Guard, Reading: r.Reading}
+		// The idle guard carries no time: when it paused would say when the
+		// person at the desktop came back.
+		if !r.Since.IsZero() {
+			since := r.Since.UTC()
+			pr.Since = &since
+		}
+		out.PauseReasons = append(out.PauseReasons, pr)
 	}
 	return out
 }
