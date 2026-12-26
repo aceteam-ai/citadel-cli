@@ -30,6 +30,9 @@ var (
 	ErrPeer     = errors.New("declared session peer refused")
 	ErrRole     = errors.New("declared session controller required")
 	ErrStopped  = errors.New("declared session holder stopped")
+	// ErrAttachDenied is the declaration's attach policy refusing the channel
+	// outright (attach.local or attach.web set to deny).
+	ErrAttachDenied = errors.New("declared session attach denied by policy")
 )
 
 // Hello is an observation authenticated to the local socket peer, not an
@@ -47,7 +50,12 @@ type Hello struct {
 }
 
 type AttachOptions struct {
-	ReadOnly    bool
+	ReadOnly bool
+	// Web marks a viewer proxied from the remote terminal. The holder then
+	// applies attach.web instead of attach.local, so a proxy that forwarded
+	// input by mistake still cannot type into a readonly declaration. A holder
+	// older than this field refuses the frame, which fails closed.
+	Web         bool
 	TakeControl bool
 	Cols        uint16
 	Rows        uint16
@@ -69,6 +77,7 @@ type wireFrame struct {
 	Incarnation string `json:"incarnation,omitempty"`
 	ReadOnly    bool   `json:"readonly,omitempty"`
 	TakeControl bool   `json:"take_control,omitempty"`
+	Web         bool   `json:"web,omitempty"`
 	Cols        uint16 `json:"cols,omitempty"`
 	Rows        uint16 `json:"rows,omitempty"`
 	Data        []byte `json:"data,omitempty"`
@@ -240,6 +249,10 @@ func validClientFrame(f wireFrame, attached bool) bool {
 	// No client-supplied state, hello, reason or sequence can become authority
 	// or a reflected diagnostic. Per-operation fields form a closed allowlist.
 	if f.State != nil || f.Hello != nil || f.Viewers != nil || f.Reason != "" || f.Sequence != 0 {
+		return false
+	}
+	// The channel is fixed at attach; no later frame can change it.
+	if f.Web && f.Op != "attach" {
 		return false
 	}
 	switch f.Op {

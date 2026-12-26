@@ -42,6 +42,7 @@ func (r *replayRing) snapshot() []replayChunk {
 type holderViewer struct {
 	id         string
 	ceiling    bool
+	web        bool // proxied remote viewer: attach.web governs, never attach.local
 	queue      chan wireFrame
 	cancel     context.CancelFunc
 	disconnect func(string)
@@ -175,7 +176,7 @@ func (h *holder) acceptControl(result controlReady) {
 	}
 	h.controlPending = false
 	viewer := h.viewers[result.viewer]
-	if !result.ok || viewer == nil || viewer.ceiling || h.declaration.Attach.Local != "interactive" || h.terminal == nil {
+	if !result.ok || viewer == nil || viewer.ceiling || h.attachPolicy(viewer) != "interactive" || h.terminal == nil {
 		return
 	}
 	h.controller = viewer.id
@@ -188,12 +189,27 @@ func (h *holder) acceptControl(result controlReady) {
 	h.event("controller_changed", "controller_transfer", viewer.id, "controller")
 }
 
+// attachPolicy is the declaration policy for the viewer's channel, read live so
+// a reload that narrows it also narrows later control transfers.
+func (h *holder) attachPolicy(viewer *holderViewer) string {
+	if viewer.web {
+		return h.declaration.Attach.Web
+	}
+	return h.declaration.Attach.Local
+}
+
 func (h *holder) attach(request holderRequest) holderReply {
 	viewer := request.viewer
-	if h.declaration.Attach.Local == "deny" || len(h.viewers) >= h.declaration.Attach.MaxViewers || request.frame.Incarnation != h.state.Incarnation {
+	viewer.web = request.frame.Web
+	policy := h.attachPolicy(viewer)
+	if policy != "interactive" && policy != "readonly" {
+		// deny, or a value validation should have refused: never attach.
+		return holderReply{err: ErrAttachDenied}
+	}
+	if len(h.viewers) >= h.declaration.Attach.MaxViewers || request.frame.Incarnation != h.state.Incarnation {
 		return holderReply{err: ErrRole}
 	}
-	viewer.ceiling = request.frame.ReadOnly || h.declaration.Attach.Local != "interactive"
+	viewer.ceiling = request.frame.ReadOnly || policy != "interactive"
 	viewer.cols, viewer.rows = request.frame.Cols, request.frame.Rows
 	h.viewers[viewer.id] = viewer
 	// Registration and the backlog high-water snapshot are one actor step.
@@ -225,7 +241,7 @@ func (h *holder) viewerOperation(request holderRequest) holderReply {
 	case "ping":
 		h.send(viewer, frame("pong"))
 	case "take_control":
-		if viewer.ceiling || h.declaration.Attach.Local != "interactive" || !h.transfer(viewer.id) {
+		if viewer.ceiling || h.attachPolicy(viewer) != "interactive" || !h.transfer(viewer.id) {
 			return holderReply{err: ErrRole}
 		}
 	case "input", "resize":

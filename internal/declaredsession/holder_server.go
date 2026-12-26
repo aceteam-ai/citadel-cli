@@ -246,6 +246,8 @@ func onlyInputRefusal(err error, depth int) bool {
 
 func viewerOperationReason(err error) string {
 	switch {
+	case errors.Is(err, ErrAttachDenied):
+		return "attach_denied"
 	case errors.Is(err, ErrRole):
 		return "controller_required"
 	case errors.Is(err, ErrBusy):
