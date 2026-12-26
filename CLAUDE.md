@@ -1114,6 +1114,15 @@ and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
 `TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
 records what was observed of the real CLI.
 
+`appdrive.Client` (`internal/appdrive`, first slice of citadel-cli#2745) is the W3C WebDriver client for a local
+Appium 2 server: `NewClient` accepts only a plain http loopback origin and never follows redirects, and `Client.do`
+retries only idempotent reads on a transport error, never an action that may have reached the device. `Platform`
+builds the session capabilities (`IOS` is XCUITest; Android is meant to be another implementation).
+`ParseIOSSource` owns the normalized tree and its bounds, and never reports a secure field's value; `ParseRef`
+owns what an element ref may name. `Session.Type` refuses a secure text field (`ErrSecureField`) before any text
+is sent. Sidecar management, device discovery and the `citadel appdrive` CLI are not built yet. Tests:
+`internal/appdrive/client_test.go` (a fake WebDriver server).
+
 `computeruse.ModelFace` (`internal/computeruse`, citadel-cli#2585, S7.4 of #1214) is the model side of the
 computer-use broker: a per-run `http.Handler` with no listener of its own. `NewModelFace` decides what a run may
 reach (an `http` loopback IP-literal gateway origin only, and a non-empty allowed model set), and `ServeHTTP` decides
