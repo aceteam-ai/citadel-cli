@@ -116,6 +116,14 @@ type ControllerConfig struct {
 	// once per pass, only when the policy has a thermal guard, and need only
 	// sample the sensors whose max is set. Nil reads as no sensor at all.
 	Temperatures func(ThermalGuard) ThermalReading
+	// SharedDesktop marks a node whose desktop a person also uses (Windows).
+	// Such a node offers slots only under a positive
+	// guards.owner_active.idle_minutes, and only while UserIdle reports the
+	// user away at least that long.
+	SharedDesktop bool
+	// UserIdle reports how long the desktop has had no input. It is read once
+	// per pass on a shared desktop. Nil, or ok false, refuses the role there.
+	UserIdle func() (time.Duration, bool)
 	// Reimage, when set, replaces the whole slot runtime with a fresh copy of
 	// its signed image and starts the supervisor in it (a WSL2 distro on
 	// Windows). The controller calls it when the supervisor is down (its
@@ -238,6 +246,9 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	}
 	if cfg.Temperatures == nil {
 		cfg.Temperatures = func(ThermalGuard) ThermalReading { return ThermalReading{} }
+	}
+	if cfg.UserIdle == nil {
+		cfg.UserIdle = func() (time.Duration, bool) { return 0, false }
 	}
 	return &Controller{cfg: cfg, nudge: make(chan struct{}, 1)}, nil
 }
@@ -378,6 +389,18 @@ func (c *Controller) Tick(ctx context.Context) {
 			snap.LastError = "this node declares agent sessions; CI slots run only on dedicated CI nodes"
 		}
 	}
+	var owner ownerVerdict
+	if want {
+		owner = evaluateOwner(c.cfg.SharedDesktop, pol.OwnerIdle, c.cfg.UserIdle)
+		if owner.refuse {
+			want = false
+			snap.State = StateRefused
+			snap.LastError = owner.lastError
+			if owner.reason != nil {
+				snap.PauseReasons = []PauseReason{*owner.reason}
+			}
+		}
+	}
 	var thermal thermalVerdict
 	if want && pol.Thermal != nil {
 		thermal = c.thermal.evaluate(pol.Thermal, c.cfg.Temperatures(*pol.Thermal), c.cfg.Now())
@@ -473,15 +496,24 @@ func (c *Controller) Tick(ctx context.Context) {
 		return
 	}
 
-	if thermal.paused {
+	if thermal.paused || owner.paused {
 		// Refuse, not kill: busy slots finish; idle registrations go back.
+		reason := "retired_idle"
+		if thermal.paused {
+			reason = "thermal_pause"
+		}
 		for _, s := range st.Slots {
 			if s.StartedAt == nil && s.State != SlotDraining {
-				c.retireOne(ctx, s, "thermal_pause")
+				c.retireOne(ctx, s, reason)
 			}
 		}
 		snap.State = StatePaused
-		snap.PauseReasons = []PauseReason{*thermal.reason}
+		if thermal.paused {
+			snap.PauseReasons = append(snap.PauseReasons, *thermal.reason)
+		}
+		if owner.paused {
+			snap.PauseReasons = append(snap.PauseReasons, *owner.reason)
+		}
 		c.publish(c.withJobs(snap))
 		return
 	}
