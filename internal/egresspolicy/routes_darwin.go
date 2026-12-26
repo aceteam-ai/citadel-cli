@@ -1,6 +1,6 @@
 //go:build darwin
 
-package browserurl
+package egresspolicy
 
 import (
 	"net/netip"
