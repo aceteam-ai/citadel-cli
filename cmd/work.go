@@ -744,6 +744,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	// no live resources until a method is called) so the later heartbeat
 	// closure always has something to call, even when workConfigDir is empty.
 	reservationHandler := jobs.NewServiceHandlerWithWorkspace(workConfigDir, resolveWorkspaceDir())
+	var containerSessionsFn func() []declaredsession.SessionReport
 	if workConfigDir != "" {
 		// Restore anything still tagged evicted_by_job from a previous process
 		// invocation that crashed or was killed before releasing it (#832's
@@ -778,7 +779,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Wake declared container sessions a reboot interrupted (#1533). Same
 		// single-worker precondition: two workers must not race one wake.
 		if workerLockHeld {
-			reconcileContainerSessions(network.GetNodeConfigDir())
+			containerSessionsFn = reconcileContainerSessions(network.GetNodeConfigDir())
 		}
 
 		// Default-serve reconcile (citadel-cli#628, appliance-mode opt-in):
@@ -808,7 +809,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// but independent of a service manifest: a node may only host sessions.
 	var declaredSessionsFn func() *declaredsession.Report
 	if workerLockHeld {
-		declaredSessionsFn = startDeclaredReconciler(ctx, network.GetNodeConfigDir())
+		// Container sessions (#1165) are reported in the same block.
+		declaredSessionsFn = mergeDeclaredReports(startDeclaredReconciler(ctx, network.GetNodeConfigDir()), containerSessionsFn)
 	}
 
 	// Pairing-display manager (citadel #659 P0): render a platform-pushed

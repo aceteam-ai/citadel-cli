@@ -491,6 +491,9 @@ the single-instance worker): a stopped container exiting non-zero is woken, exit
 (`declaredsession.RunContainerHolder` exits non-zero whenever signalled, so a reboot-killed
 session never looks like a clean exit), and no container with a volume is a deliberate sleep.
 `LaunchCommand` decides resume inside the container from the transcript on the volume.
+`containersession.ReportState` owns a container session's reported state (awake, asleep and the rest);
+`Runner.Report` feeds `citadel sessions status` and, through `cmd.mergeDeclaredReports` and a cache the
+worker's container loop refreshes, the heartbeat's `declared_sessions` with `runtime: container`.
 `declaredsession.DialContainerHolder` owns host-side attach verification (the engine proves the
 incarnation and that the socket peer is the container's PID 1; the host holder's PID checks do not
 apply across the PID namespace). Known limit: on a kernel-TUN `citadel up` node the default bridge
