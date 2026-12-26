@@ -201,7 +201,7 @@ func TestUploadAudioBackup_Success(t *testing.T) {
 		},
 	}
 
-	ok := h.uploadAudioBackup(JobContext{}, &nexus.Job{ID: "j1"}, meetingJoinParams{MeetingID: meetingID})
+	ok := h.uploadAudioBackup(JobContext{}, &nexus.Job{ID: "j1"}, meetingJoinParams{MeetingID: meetingID}, transcodeInSharedModule)
 	if !ok {
 		t.Fatal("uploadAudioBackup should report success")
 	}
@@ -223,7 +223,7 @@ func TestUploadAudioBackup_TranscodeFailureIsNonFatal(t *testing.T) {
 			return []byte("ffmpeg: no such container"), context.DeadlineExceeded
 		},
 	}
-	if h.uploadAudioBackup(JobContext{}, &nexus.Job{ID: "j"}, meetingJoinParams{MeetingID: "m"}) {
+	if h.uploadAudioBackup(JobContext{}, &nexus.Job{ID: "j"}, meetingJoinParams{MeetingID: "m"}, transcodeInSharedModule) {
 		t.Error("transcode failure must yield false (no upload)")
 	}
 }
@@ -251,7 +251,7 @@ func TestBackupAndPrune_DisabledSkipsUploadButPrunes(t *testing.T) {
 		},
 	}
 
-	h.backupAndPrune(JobContext{}, &nexus.Job{ID: "j"}, meetingJoinParams{MeetingID: "current"}, current)
+	h.backupAndPrune(JobContext{}, &nexus.Job{ID: "j"}, meetingJoinParams{MeetingID: "current"}, current, transcodeInSharedModule)
 
 	if transcodeCalled {
 		t.Error("disabled backup must not transcode")
