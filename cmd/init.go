@@ -606,7 +606,7 @@ and system user configuration (requires sudo).`,
 						name     string
 						checkCmd string
 						run      func() error
-					}{"Docker", "docker", installDocker},
+					}{"Docker", dockerStepCheckCmd(platform.OS()), installDocker},
 				)
 			}
 			if !platform.IsLinux() {
@@ -666,7 +666,7 @@ and system user configuration (requires sudo).`,
 						if initVerbose {
 							fmt.Fprintf(os.Stderr, "     ⚠️  WARNING: Could not install %s. This is expected on non-GPU systems. Error: %v\n", step.name, err)
 						}
-					} else if platform.IsWindows() && !isCommandAvailable("winget") {
+					} else if windowsStepFailureIsWarning(platform.OS(), step.name, isCommandAvailable("winget")) {
 						fmt.Fprintf(os.Stderr, "     ⚠️  WARNING: Could not install %s (winget not available). Install manually.\n", step.name)
 					} else {
 						fmt.Fprintf(os.Stderr, "     ❌ FAILED: %s\n        Error: %v\n", step.name, err)
@@ -1836,6 +1836,28 @@ func ensureCoreDependencies() error {
 		fmt.Println("     - Core dependencies already installed.")
 	}
 	return nil
+}
+
+// dockerStepCheckCmd returns the command whose presence lets provisioning
+// skip the Docker step. On Windows nothing skips it: an installed docker CLI
+// says nothing about whether Docker Desktop's engine is running, and the
+// step's Start is what waits for it (citadel-cli#1061).
+func dockerStepCheckCmd(goos string) string {
+	if goos == "windows" {
+		return ""
+	}
+	return "docker"
+}
+
+// windowsStepFailureIsWarning reports whether a failed provisioning step may
+// be downgraded to a warning because winget is missing. The Docker step is
+// never downgraded on Windows: a service was selected, so without a ready
+// engine the node cannot serve it and provisioning must not report success.
+func windowsStepFailureIsWarning(goos, stepName string, wingetAvailable bool) bool {
+	if goos != "windows" || wingetAvailable {
+		return false
+	}
+	return stepName != "Docker"
 }
 
 func installDocker() error {
