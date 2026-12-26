@@ -867,7 +867,14 @@ at rest unlocks through it, and it refuses a secret below
 `policy.yaml` says; a non-finite value is the floor, since NaN compares false) before the KDF and without lockout accounting. The access
 gate (`Unlock`, `VerifyPIN`) still accepts a short PIN.
 `cobrowseprofile.OpenHandle` uses it, so on an enrolled node a persistent
-profile needs the master PIN to be a passphrase. `cobrowseprofile` also holds
+profile needs the master PIN to be a passphrase. `cobrowseprofile.RotateSecret`
+owns a secret change on a vault that seals profiles (`citadel passcode rotate`,
+`Store.ChangePassphrase`, #1649): off a secret below the at-rest threshold it
+replaces the key (`nodevault.Vault.ChangePINRekey`) and re-seals every profile,
+since an old vault copy plus a short PIN can be brute-forced offline; otherwise
+it only re-wraps. The vault header write is the commit point and
+`settleStaged` decides, on the next open or rotation, whether a leftover
+`.rekey` copy was committed. `cobrowseprofile` also holds
 an OS lock (`lockFile`, never unlinked) beside each sealed blob, so two
 processes cannot open one profile. Local mode's saved logins
 (aceteam#13503 S7) use `cobrowseprofile.Store` rooted at `cmd.localStateDir`:

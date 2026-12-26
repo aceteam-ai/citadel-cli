@@ -16,7 +16,9 @@
 //     rotates under #4583) feed Argon2id to derive a KEK. The KEK AEAD-wraps
 //     a random 256-bit DEK. Consumers never touch the DEK directly: they
 //     receive HKDF context-scoped subkeys through a Session (see session.go).
-//     Rotating the master secret re-wraps the DEK; it never re-encrypts data.
+//     ChangePIN re-wraps the DEK and never re-encrypts data. ChangePINRekey
+//     (rekey.go) replaces the DEK and has its caller re-seal the data, for a
+//     rotation off a secret too weak to have kept the old DEK safe.
 //
 //   - Verify-by-unwrap. There is no separate password hash. A wrong PIN
 //     simply fails to AEAD-open the wrapped DEK; the AES-GCM tag is the
