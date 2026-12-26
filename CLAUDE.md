@@ -604,6 +604,21 @@ a `[cobrowse] audit file_attach actor=human` log line (name, size, sha256), like
 `stage_file` and `set_file_input`; the target-event sink is local-mode only.
 Errors reach the viewer only as the fixed codes `AttachFailureReason` returns.
 
+`platform.CobrowseSessionManager.OwnerAttachStagedFile` (`cobrowse_owner_attach.go`,
+citadel-cli#1739 S4) is local mode's only attach: the local viewer's HTTP action
+and an approved agent attach, never the stream (a tracking manager is never
+`HumanFileAttachSupported`). It runs only on a manager with both
+`EnableLocalMode` and page tracking, and goes through `fillFileInput` with the
+local fence set: `ownerAttachFence` (request ctx, uploads via `SetFilesAllowed`,
+same browser, driver unchanged since the start, same chooser pointer and
+generation, not cross-site, staged hash unchanged) runs after every awaited CDP
+read through `ownerFencedCaller`, and the last one follows `pageActiveErr` and
+`checkChooserTree` (loaderId and ancestor origins) with no await before
+`DOM.setFileInputFiles`. `RevalidateChooser` clears a chooser whose page, frame
+or isolated-world node no longer holds; `RemoveStagedFile` uses
+`resolveStagedFile`'s rules. Tests: `cobrowse_owner_attach_test.go` and the
+`OwnerAttach` real-browser tests.
+
 `localcobrowse.Service` owns local mode's co-browse rules (aceteam#13503): the
 per-domain write grant (default deny, see the next paragraph), the abuse limits, the
 idle lifetime and `local_cobrowse_wait`. `localcobrowse.NewURLPolicy` owns the
