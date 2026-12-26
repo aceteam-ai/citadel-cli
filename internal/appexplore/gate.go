@@ -5,9 +5,10 @@ import (
 	"unicode"
 )
 
-// DefaultDeny is the built-in deny list. A single-word term matches any word
-// that starts with it ("delete" matches "Deleted"), so the gate errs toward
-// refusing; a multi-word term matches those exact words in order, or the
+// DefaultDeny is the built-in deny list. A single-word term generally matches
+// a word prefix ("delete" matches "Deleted"). Short action words match only
+// the word and its common verb forms, so "pay" does not match "Payments".
+// A multi-word term matches those exact words in order, or the
 // words joined ("sign out" also matches "Signout").
 var DefaultDeny = []string{
 	"purchase", "buy", "pay", "subscribe", "delete", "remove", "send", "post",
@@ -77,6 +78,16 @@ func words(s string) []string {
 func matchTerm(ws, term []string) bool {
 	if len(term) == 1 {
 		for _, w := range ws {
+			switch term[0] {
+			case "pay", "buy", "call", "post":
+				if w == term[0] || w == term[0]+"s" || w == term[0]+"ing" || w == term[0]+"ed" {
+					return true
+				}
+				if term[0] == "pay" && w == "paid" || term[0] == "buy" && w == "bought" {
+					return true
+				}
+				continue
+			}
 			if strings.HasPrefix(w, term[0]) {
 				return true
 			}

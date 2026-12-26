@@ -276,18 +276,54 @@ func TestExploresFakeAppToFullCoverage(t *testing.T) {
 	if len(m.Edges) == 0 {
 		t.Fatal("no edges")
 	}
-	want := map[string]string{
-		"Button|settings|settings":       "tap",
-		"SearchField|search|search":      "type:query",
-		"Cell|msg|message from a friend": "tap",
-	}
-	for _, e := range m.Edges {
-		if act, ok := want[e.Element]; ok && act == e.Action && strings.HasPrefix(e.To, "s") {
-			delete(want, e.Element)
+	for _, label := range []string{"Settings", "Search", "Message from a friend"} {
+		if !contains(app.acted, label) {
+			t.Errorf("did not act on %q", label)
 		}
 	}
-	if len(want) != 0 {
-		t.Fatalf("missing edges %v in %+v", want, m.Edges)
+	elements := map[string]map[string]bool{}
+	for _, s := range m.Screens {
+		elements[s.ID] = map[string]bool{}
+		for _, e := range s.Elements {
+			elements[s.ID][e.Key] = true
+		}
+	}
+	var typed bool
+	for _, e := range m.Edges {
+		if !elements[e.From][e.Element] {
+			t.Errorf("edge has no matching element: %+v", e)
+		}
+		if e.Action == "type:query" && strings.HasPrefix(e.To, "s") {
+			typed = true
+		}
+	}
+	if !typed {
+		t.Fatalf("missing fixture type edge in %+v", m.Edges)
+	}
+	for _, e := range m.Events {
+		if e.Element != "" && !elements[e.Screen][e.Element] {
+			t.Errorf("event has no matching element: %+v", e)
+		}
+	}
+}
+
+func TestMapRedactsElementData(t *testing.T) {
+	const sensitive = "privatevalueax739"
+	app := newFakeApp()
+	app.screens["home"].buttons = append(app.screens["home"].buttons,
+		fakeButton{role: "Button", id: sensitive, label: sensitive, to: "about"})
+	_, m, raw := runFake(t, app, testProfile(), FirstUntried{}, Budgets{})
+	for _, value := range []string{sensitive, "Message from a friend", "deleteAccount", "Don't Allow"} {
+		if bytes.Contains(raw, []byte(value)) {
+			t.Errorf("map contains element or alert data %q", value)
+		}
+	}
+	for _, s := range m.Screens {
+		for _, e := range s.Elements {
+			if !strings.HasPrefix(e.Key, "e") {
+				t.Errorf("non-opaque key: %q", e.Key)
+			}
+		}
 	}
 }
 

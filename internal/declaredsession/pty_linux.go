@@ -18,8 +18,9 @@ import (
 
 type nativeChild struct {
 	cmd       *exec.Cmd
-	master    *os.File
-	fd        int // captured once; no File.Fd calls after NONBLOCK is set
+	master    *os.File // PTY master, or the read end of the headless output pipe
+	fd        int      // captured once; no File.Fd calls after NONBLOCK is set
+	headless  bool     // pipes, no controlling terminal: no input, resize or repaint
 	identity  ProcessIdentity
 	exited    chan struct{}
 	observeOK bool
@@ -38,7 +39,39 @@ func spawnTerminal(declaration Declaration, argv, env []string, generation uint6
 	if err != nil {
 		return nil, errChildIO
 	}
-	child := &nativeChild{cmd: cmd, master: master, fd: int(master.Fd()), exited: make(chan struct{})}
+	return startedChild(cmd, master, false)
+}
+
+// spawnHeadless runs a headless declaration (#1180) with no controlling
+// terminal. stdout and stderr share one pipe, so the observable output keeps
+// the order the harness wrote it in; stdin is /dev/null. Setsid makes the
+// child a group leader exactly as the PTY path does, so group termination,
+// scope custody and reaping are unchanged.
+func spawnHeadless(declaration Declaration, argv, env []string, _ uint64) (holderChild, error) {
+	if len(argv) == 0 || !filepathAbsolute(argv[0]) {
+		return nil, ErrConfig
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, errChildIO
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir, cmd.Env = declaration.Cwd, append([]string(nil), env...)
+	cmd.Stdout, cmd.Stderr = writer, writer
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	err = cmd.Start()
+	// The holder keeps only the read end, so EOF means every writer in the
+	// group closed its copy, as a PTY hangup does on the interactive path.
+	_ = writer.Close()
+	if err != nil {
+		_ = reader.Close()
+		return nil, errChildIO
+	}
+	return startedChild(cmd, reader, true)
+}
+
+func startedChild(cmd *exec.Cmd, output *os.File, headless bool) (holderChild, error) {
+	child := &nativeChild{cmd: cmd, master: output, fd: int(output.Fd()), headless: headless, exited: make(chan struct{})}
 	identity, err := procscope.ObserveProcess(cmd.Process.Pid)
 	if err == nil {
 		child.identity = fromScopeProcess(identity)
@@ -92,7 +125,7 @@ func (c *nativeChild) Read(ctx context.Context, buffer []byte) (int, error) {
 }
 
 func (c *nativeChild) Write(ctx context.Context, data []byte) (int, error) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || c.headless {
 		return 0, errChildIO
 	}
 	n, err := unix.Write(c.fd, data)
@@ -122,13 +155,18 @@ func pollTerminal(ctx context.Context, fd int, events int16) error {
 }
 
 func (c *nativeChild) Resize(cols, rows uint16) error {
-	if !validDimensions(cols, rows) || unix.IoctlSetWinsize(c.fd, unix.TIOCSWINSZ, &unix.Winsize{Col: cols, Row: rows}) != nil {
+	if c.headless || !validDimensions(cols, rows) || unix.IoctlSetWinsize(c.fd, unix.TIOCSWINSZ, &unix.Winsize{Col: cols, Row: rows}) != nil {
 		return errChildIO
 	}
 	return nil
 }
 
-func (c *nativeChild) Repaint() error { return c.SignalGroup(int(unix.SIGWINCH)) }
+func (c *nativeChild) Repaint() error {
+	if c.headless {
+		return nil // no terminal to redraw; never signal a pipe-driven loop
+	}
+	return c.SignalGroup(int(unix.SIGWINCH))
+}
 
 func (c *nativeChild) SignalGroup(signal int) error {
 	current, err := procscope.ObserveProcess(c.cmd.Process.Pid)

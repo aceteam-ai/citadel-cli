@@ -18,6 +18,12 @@ func TestGateDenyList(t *testing.T) {
 	}{
 		{Element{Role: "Button", Label: "Settings"}, "", ""},
 		{Element{Role: "Button", Label: "Buy now"}, "", ReasonDenied},
+		{Element{Role: "Button", Label: "Payments"}, "", ""},
+		{Element{Role: "Button", Label: "Postcode"}, "", ""},
+		{Element{Role: "Button", Label: "Calling"}, "", ReasonDenied},
+		{Element{Role: "Button", Label: "Posting"}, "", ReasonDenied},
+		{Element{Role: "Button", Label: "Paid"}, "", ReasonDenied},
+		{Element{Role: "Button", Label: "Bought"}, "", ReasonDenied},
 		{Element{Role: "Button", Label: "Deleted items"}, "", ReasonDenied},
 		{Element{Role: "Button", ID: "deleteButton"}, "", ReasonDenied},
 		{Element{Role: "Button", Label: "Sign Out"}, "", ReasonDenied},

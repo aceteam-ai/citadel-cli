@@ -7,19 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 )
 
 // MapVersion is the map.json format version.
 const MapVersion = "1"
 
 type mapElement struct {
-	Key    string   `json:"key"`
-	Role   string   `json:"role"`
-	ID     string   `json:"id,omitempty"`
-	Label  string   `json:"label,omitempty"`
-	Traits []string `json:"traits,omitempty"`
-	Secure bool     `json:"secure,omitempty"`
-	Status string   `json:"status"`
+	Key    string `json:"key"`
+	Role   string `json:"role"`
+	Secure bool   `json:"secure,omitempty"`
+	Status string `json:"status"`
 }
 
 type mapScreen struct {
@@ -59,23 +57,34 @@ func (r *run) buildMap(stop string) mapFile {
 		Run:     mapRun{Stop: stop, Steps: r.steps, ChooserCalls: r.calls},
 		Screens: []mapScreen{},
 		Edges:   []edge{},
-		Events:  append([]event{}, r.events...),
+		Events:  []event{},
 	}
+	// Element keys contain identifiers and labels. Give each screen stable
+	// opaque keys before adding edges and events to the artifact.
+	mapKeys := make(map[string]map[string]string, len(r.screens.records))
 	for _, s := range r.screens.records {
 		ms := mapScreen{ID: s.id, Fingerprint: s.screen.Hash, Screenshot: s.shot, Elements: []mapElement{}}
-		for _, k := range sortedKeys(s.status) {
+		mapKeys[s.id] = make(map[string]string, len(s.status))
+		for i, k := range sortedKeys(s.status) {
 			e := s.info[k]
-			traits := append([]string(nil), e.Traits...)
-			sort.Strings(traits)
+			key := "e" + strconv.Itoa(i+1)
+			mapKeys[s.id][k] = key
 			ms.Elements = append(ms.Elements, mapElement{
-				Key: k, Role: e.Role, ID: e.ID, Label: e.Label, Traits: traits, Secure: e.Secure, Status: s.status[k],
+				Key: key, Role: e.Role, Secure: e.Secure, Status: s.status[k],
 			})
 		}
 		m.Screens = append(m.Screens, ms)
 	}
 	sort.Slice(m.Screens, func(i, j int) bool { return m.Screens[i].ID < m.Screens[j].ID })
 	for e := range r.edges {
+		e.Element = mapKeys[e.From][e.Element]
 		m.Edges = append(m.Edges, e)
+	}
+	for _, e := range r.events {
+		if e.Element != "" {
+			e.Element = mapKeys[e.Screen][e.Element]
+		}
+		m.Events = append(m.Events, e)
 	}
 	sort.Slice(m.Edges, func(i, j int) bool {
 		a, b := m.Edges[i], m.Edges[j]

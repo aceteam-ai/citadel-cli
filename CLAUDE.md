@@ -491,6 +491,9 @@ the single-instance worker): a stopped container exiting non-zero is woken, exit
 (`declaredsession.RunContainerHolder` exits non-zero whenever signalled, so a reboot-killed
 session never looks like a clean exit), and no container with a volume is a deliberate sleep.
 `LaunchCommand` decides resume inside the container from the transcript on the volume.
+`containersession.ReportState` owns a container session's reported state (awake, asleep and the rest);
+`Runner.Report` feeds `citadel sessions status` and, through `cmd.mergeDeclaredReports` and a cache the
+worker's container loop refreshes, the heartbeat's `declared_sessions` with `runtime: container`.
 `declaredsession.DialContainerHolder` owns host-side attach verification (the engine proves the
 incarnation and that the socket peer is the container's PID 1; the host holder's PID checks do not
 apply across the PID namespace). Known limit: on a kernel-TUN `citadel up` node the default bridge
@@ -509,6 +512,10 @@ distinguishable from an exit. `Manager.resumeRefusal` blocks an unattended start
 session's conversation. `declaredsession.Report` is the only projection of these sessions that leaves
 the node (heartbeat `declared_sessions`): add a field there only if it cannot carry argv, a path, an
 environment value or console output. See `docs/declared-session-reconcile.md`.
+`declaredsession.launchableMode` decides which modes a holder runs (`headless`, #1180, on the host
+backend only) and `spawnerFor` picks a PTY or `spawnHeadless`'s pipes; every headless viewer is
+read-only (`holder.attach`) and `claudeManaged` never adds a resume id to a headless argv. See the
+Headless mode section of `docs/declared-session-holder-s1.md`.
 
 `TargetProbe.Frame` makes `inspectTargetCachedOn` read the target in the named iframe's own isolated
 world (#2655): `page_url` is then the frame's document, `top_url` the embedding page, and the frame and
@@ -864,7 +871,9 @@ endpoint; a Disconnect that logged out returns the page to idle.
 `nodevault.Vault.UnlockAtRest` owns #820: every consumer that encrypts data
 at rest unlocks through it, and it refuses a secret below
 `nodevault.AtRestThresholdBits` (never below the 60-bit default, whatever
-`policy.yaml` says; a non-finite value is the floor, since NaN compares false) before the KDF and without lockout accounting. The access
+`policy.yaml` says; a non-finite value is the floor, since NaN compares false) before the KDF and without lockout accounting.
+`nodevault.estimateEntropyBits` owns the estimate both this check and the header's E2E badge read, so they
+move together; it is pattern-aware but has no dictionary (#1651). The access
 gate (`Unlock`, `VerifyPIN`) still accepts a short PIN.
 `cobrowseprofile.OpenHandle` uses it, so on an enrolled node a persistent
 profile needs the master PIN to be a passphrase. `cobrowseprofile` also holds
@@ -1122,9 +1131,19 @@ text, values and digit runs dropped) and `screenSet.match` which known screen it
 only with a profile fixture key; a refusal goes back to the chooser and the element is marked blocked, so an
 insistent chooser cannot act on it. An exhausted screen is left with Back and no chooser call. A missing
 `login_marker` stops the run (`login_lost`) and nothing signs in. `answerAlert` answers permission prompts with
-Don't Allow unless `permission_prompts.allow` names them. `buildMap` owns map.json's canonical order and holds no
-time, so one fake app explored twice gives identical bytes. `ParseProfile` owns profile.yaml (strict). `FirstUntried`
+Don't Allow unless `permission_prompts.allow` names them. `buildMap` owns map.json's canonical order, replaces
+element keys with per-screen opaque ids, and omits element labels, identifiers and traits. It holds no time, so one
+fake app explored twice gives identical bytes. `ParseProfile` owns profile.yaml (strict). `FirstUntried`
 is the test chooser; the model chooser is separate work. Tests: `internal/appexplore` (a fake app graph).
+
+`appdrive.Client` (`internal/appdrive`, first slice of citadel-cli#2745) is the W3C WebDriver client for a local
+Appium 2 server: `NewClient` accepts only a plain http loopback origin and never follows redirects, and `Client.do`
+retries only idempotent reads on a transport error, never an action that may have reached the device. `Platform`
+builds the session capabilities (`IOS` is XCUITest; Android is meant to be another implementation).
+`ParseIOSSource` owns the normalized tree and its bounds, and never reports a secure field's value; `ParseRef`
+owns what an element ref may name. `Session.Type` refuses a secure text field (`ErrSecureField`) before any text
+is sent. Sidecar management, device discovery and the `citadel appdrive` CLI are not built yet. Tests:
+`internal/appdrive/client_test.go` (a fake WebDriver server).
 
 `computeruse.ModelFace` (`internal/computeruse`, citadel-cli#2585, S7.4 of #1214) is the model side of the
 computer-use broker: a per-run `http.Handler` with no listener of its own. `NewModelFace` decides what a run may
@@ -3501,8 +3520,7 @@ area before the next JIT can be minted. A failed reset keeps the supervisor
 unready and a visible unreconciled slot. Pilot capacity is one job. The
 heartbeat `ci` block is
 `ciStatusFrom`; `TestCIShapeParity` pins the per-job facts the savings ledger
-consumes. `thermalState.evaluate` owns the thermal guard (the only enforced
-guard so far): a hot reading pauses (no new slot, idle registrations released,
+consumes. `thermalState.evaluate` owns the thermal guard: a hot reading pauses (no new slot, idle registrations released,
 busy slots finish; never a kill), only consecutive cool readings from the
 sensors that tripped lift it, an absent reading never counts as cool, and a
 `required` guard with no CPU sensor refuses the role. `ReadCPUPackageTemp`
@@ -3520,6 +3538,12 @@ the retained signed image on every supervisor start, failed reset
 (`ResetFailedReason`) and disable, and `Remove` unregisters it once the module
 is absent. `WSLHost.HostState` answers from local files first, so a Windows
 worker without the module never starts `wsl.exe`. Linux passes no hooks.
+A Windows node is a shared desktop (`ControllerConfig.SharedDesktop`):
+`cirunner.evaluateOwner` refuses the role unless the policy sets a positive
+`guards.owner_active.idle_minutes` and `cirunner.UserIdle` (input idle time
+only, no reading from session 0) answers, and pauses like the thermal guard
+while the user was active within that threshold. Its pause reason carries a
+fixed word and no time. On other nodes that guard is carried, not enforced.
 
 ### GPU Detection
 Status command detects NVIDIA GPUs using:

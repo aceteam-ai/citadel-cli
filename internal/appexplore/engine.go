@@ -354,7 +354,11 @@ func (r *run) answerAlert(ctx context.Context, a *Alert) error {
 				break
 			}
 		}
-		r.event(EventPermissionPrompt, "", "", choice)
+		detail := "deny"
+		if choice == allow {
+			detail = "allow"
+		}
+		r.event(EventPermissionPrompt, "", "", detail)
 		return r.press(ctx, choice)
 	}
 	choice := ""
@@ -375,7 +379,11 @@ func (r *run) answerAlert(ctx context.Context, a *Alert) error {
 	if choice == "" {
 		return errors.New("appexplore: an alert offers only denied buttons")
 	}
-	r.event(EventAlert, "", "", choice)
+	detail := "selected"
+	if strings.EqualFold(strings.TrimSpace(choice), "cancel") {
+		detail = "cancel"
+	}
+	r.event(EventAlert, "", "", detail)
 	return r.press(ctx, choice)
 }
 
