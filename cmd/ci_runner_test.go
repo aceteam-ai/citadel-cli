@@ -253,3 +253,11 @@ func TestCIRunnerCommandSkipsStartupHooks(t *testing.T) {
 		t.Fatal("unrelated command exempted")
 	}
 }
+
+func TestCIRoleSupportedPlatforms(t *testing.T) {
+	for goos, want := range map[string]bool{"linux": true, "windows": true, "darwin": false, "freebsd": false} {
+		if got := ciRoleSupported(goos); got != want {
+			t.Errorf("ciRoleSupported(%q) = %v, want %v", goos, got, want)
+		}
+	}
+}

@@ -120,14 +120,20 @@ func ciSessionsDeclared() (bool, error) {
 	return len(snap.Sessions) > 0, nil
 }
 
+// ciRoleSupported names the platforms that run Linux container slots: Linux
+// natively, and Windows inside the dedicated WSL2 distro.
+func ciRoleSupported(goos string) bool {
+	return goos == "linux" || goos == "windows"
+}
+
 func (o *liveModuleOps) ciInstall(ctx context.Context, m reconcile.ModuleAssignment) error {
 	if !isCIRunnerModule(m.Source) {
 		// A catalog or git module whose name resolves to the reserved native
 		// name would collide with the native record.
 		return fmt.Errorf("ci-runner: the module name %q is reserved for the native CI runner module", cirunner.ModuleName)
 	}
-	if runtime.GOOS != "linux" {
-		return errors.New("ci-runner: the CI runner role is only supported on Linux")
+	if !ciRoleSupported(runtime.GOOS) {
+		return errors.New("ci-runner: the CI runner role is only supported on Linux and on Windows through WSL2")
 	}
 	if _, err := cirunner.ParsePolicy(m.Config); err != nil {
 		return err
@@ -372,10 +378,11 @@ func hottestGPUCelsius(gpus []platform.GPUInfo) *float64 {
 // cheap on a node without the module: one lockfile read per pass and no
 // heartbeat block.
 func startCIRunnerController(ctx context.Context, client *redisapi.Client, nodeID string, log func(string, ...any)) *cirunner.Controller {
-	if runtime.GOOS != "linux" || client == nil || nodeID == "" {
+	if !ciRoleSupported(runtime.GOOS) || client == nil || nodeID == "" {
 		return nil
 	}
 	osName, arch := runnerPlatform()
+	reimage, remove := ciRuntimeHooks()
 	c, err := cirunner.NewController(cirunner.ControllerConfig{
 		Desired:          ciDesired,
 		Broker:           ciBroker{client: client},
@@ -383,6 +390,8 @@ func startCIRunnerController(ctx context.Context, client *redisapi.Client, nodeI
 		Provisioning:     ciProvisionStateFn,
 		SessionsDeclared: ciSessionsDeclared,
 		Temperatures:     ciTemperatures,
+		Reimage:          reimage,
+		Remove:           remove,
 		OS:               osName,
 		Arch:             arch,
 		Log:              log,

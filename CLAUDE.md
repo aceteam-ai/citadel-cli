@@ -3500,6 +3500,15 @@ state, so `ciStatusFrom` reports it as draining or disabled with
 service containers are not supported by this layout; `docker exec` against a
 service container is.
 
+On Windows (#2551) the same Linux container slots run in the dedicated
+`citadel-ci` WSL2 distro. `cirunner.WSLHost` owns that distro's lifecycle:
+the supervisor still resets the account in place after each job, while the
+controller's `Reimage` hook replaces the whole distro with a fresh import of
+the retained signed image on every supervisor start, failed reset
+(`ResetFailedReason`) and disable, and `Remove` unregisters it once the module
+is absent. `WSLHost.HostState` answers from local files first, so a Windows
+worker without the module never starts `wsl.exe`. Linux passes no hooks.
+
 ### GPU Detection
 Status command detects NVIDIA GPUs using:
 1. `nvidia-smi` command output parsing
