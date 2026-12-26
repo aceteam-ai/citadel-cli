@@ -57,5 +57,15 @@ authenticated in its verified scope.
 - `orphan` is a live holder whose declaration was removed.
 - A holder older than the viewer count omits `viewers`.
 
+Container sessions are listed in the same block with `runtime: container`.
+`containersession.ReportState` owns their state, read from the engine and the
+operator's sleep intent: `awake`, `asleep` (container removed, volume kept),
+`sleep_incomplete`, `stopped_clean`, `interrupted`, `transitional`,
+`never_started`, `disabled`, `foreign_container`, or `observe_failed` when the
+engine cannot be read (never reported as an absence). The worker refreshes them
+in the container session loop every 30 seconds, so the heartbeat reads memory.
+That loop runs only when `sessions.yaml` declared a container session at worker
+start. These entries carry no PID, uptime, viewers or exit details yet.
+
 `class` is an optional declaration field, `build`, `chat` or `light`, so the
 control plane can count lanes for placement.

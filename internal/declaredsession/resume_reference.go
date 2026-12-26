@@ -193,7 +193,9 @@ func (h *holder) planResume() (*resumePlan, error) {
 // the id d pins, if any. Like resumeTarget, only a directly named harness
 // binary is parsed: a wrapper (sh -c) would take the added flag as its own.
 func claudeManaged(d Declaration) (string, bool) {
-	if d.Harness != resumeHarnessClaude || d.IsContainer() || len(d.CommandRestart) != 0 || len(d.Command) == 0 || filepath.Base(d.Command[0]) != "claude" {
+	// A headless loop (#1180) runs its argv exactly as declared: each
+	// iteration is a fresh non-interactive run, never a resumed conversation.
+	if d.Harness != resumeHarnessClaude || d.Mode == "headless" || d.IsContainer() || len(d.CommandRestart) != 0 || len(d.Command) == 0 || filepath.Base(d.Command[0]) != "claude" {
 		return "", false
 	}
 	pinned, selfManaged := claudeSessionFlags(d.Command)

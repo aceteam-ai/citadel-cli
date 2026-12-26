@@ -424,7 +424,7 @@ func (b *BrowserPINStore) MigrateFromMaster(owner, profile, masterSecret, pin st
 		return err
 	}
 	defer old.Close()
-	blob, err := readSealedBlob(old.storePath)
+	blob, err := old.readBlob()
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrNoMasterProfile
 	}

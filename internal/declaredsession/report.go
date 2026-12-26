@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// Report is the node's summary of its host-process declared sessions, printed
-// by `citadel sessions status` and carried by the heartbeat. Every string is a
+// Report is the node's summary of its declared sessions (host-process ones from
+// the Manager, container ones added by containersession), printed by `citadel
+// sessions status` and carried by the heartbeat. Every string is a
 // declared name or a fixed vocabulary, except the holder's release version.
 type Report struct {
 	// ConfigError means sessions.yaml does not load. Sessions then holds the
@@ -22,6 +23,9 @@ type SessionReport struct {
 	Harness string `json:"harness,omitempty"`
 	Class   string `json:"class,omitempty"`
 	Mode    string `json:"mode,omitempty"`
+	// Runtime is "container" for a container session (whose State comes from
+	// containersession.ReportState) and empty for a host-process session.
+	Runtime string `json:"runtime,omitempty"`
 	// State is the manager's classification, including drift and faults.
 	State string `json:"state"`
 	// Phase is the live holder's own phase when State says something else,
@@ -67,6 +71,21 @@ func newReport(sessions []SessionReport, configError bool) *Report {
 		sessions = []SessionReport{}
 	}
 	return &Report{ConfigError: configError, Sessions: sessions}
+}
+
+// WithSessions returns a report that also lists extra, such as the container
+// sessions containersession reports. The receiver is not modified, so a cached
+// report can be merged on every read. nil with nothing to add stays nil.
+func (r *Report) WithSessions(extra []SessionReport) *Report {
+	if len(extra) == 0 {
+		return r
+	}
+	if r == nil {
+		return newReport(append([]SessionReport(nil), extra...), false)
+	}
+	merged := make([]SessionReport, 0, len(r.Sessions)+len(extra))
+	merged = append(append(merged, r.Sessions...), extra...)
+	return &Report{ConfigError: r.ConfigError, Sessions: merged}
 }
 
 // Report observes every declared host-process session once, changing nothing.

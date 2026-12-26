@@ -61,7 +61,9 @@ A Linux node needs a one-time root step before the role can run:
 
 On Windows, provision a dedicated WSL2 distribution from a release-signed
 rootfs tarball with --rootfs, --checksums, --signature and --release-tag.
-The Windows CI module is enabled in a later slice.
+The worker keeps those signed files and re-imports the distro from them at
+every supervisor start, after a failed reset and on disable; removing the
+module unregisters the distro. 'citadel ci-runner unprovision' removes both.
 
 Enabling and disabling afterwards need no root.`,
 }
@@ -303,8 +305,14 @@ func ciStatusFrom(s *cirunner.Snapshot) *status.CIStatus {
 		out.RecentJobs = append(out.RecentJobs, ciJobFactsFrom(j))
 	}
 	for _, r := range s.PauseReasons {
-		since := r.Since.UTC()
-		out.PauseReasons = append(out.PauseReasons, status.CIPauseReason{Guard: r.Guard, Reading: r.Reading, Since: &since})
+		pr := status.CIPauseReason{Guard: r.Guard, Reading: r.Reading}
+		// The idle guard carries no time: when it paused would say when the
+		// person at the desktop came back.
+		if !r.Since.IsZero() {
+			since := r.Since.UTC()
+			pr.Since = &since
+		}
+		out.PauseReasons = append(out.PauseReasons, pr)
 	}
 	return out
 }

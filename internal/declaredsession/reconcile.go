@@ -226,7 +226,7 @@ func reconcileActionFor(d Declaration, status ManagedStatus, err error) reconcil
 		}
 		return actionStop
 	}
-	if status.StopMarker || d.Mode != "interactive" {
+	if status.StopMarker || !launchableMode(d) {
 		return actionNone
 	}
 	switch status.Classification {

@@ -202,6 +202,12 @@ func TestCIStatusProjectionThermalPause(t *testing.T) {
 	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"thermal","reading":"cpu 88C","since":"2026-12-20T01:00:00Z"}]`) {
 		t.Fatalf("wire: %s", b)
 	}
+	// The idle guard reports only that the user is there: no time at all.
+	snap.PauseReasons = []cirunner.PauseReason{{Guard: cirunner.GuardOwnerActive, Reading: cirunner.OwnerReadingActive}}
+	b, _ = json.Marshal(ciStatusFrom(snap))
+	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"owner_active","reading":"active"}]`) {
+		t.Fatalf("owner_active wire: %s", b)
+	}
 }
 
 func TestHottestGPUCelsius(t *testing.T) {
@@ -251,5 +257,13 @@ func TestCIRunnerCommandSkipsStartupHooks(t *testing.T) {
 	other, _, _ := rootCmd.Find([]string{"status"})
 	if isCIRunnerCommand(other) {
 		t.Fatal("unrelated command exempted")
+	}
+}
+
+func TestCIRoleSupportedPlatforms(t *testing.T) {
+	for goos, want := range map[string]bool{"linux": true, "windows": true, "darwin": false, "freebsd": false} {
+		if got := ciRoleSupported(goos); got != want {
+			t.Errorf("ciRoleSupported(%q) = %v, want %v", goos, got, want)
+		}
 	}
 }

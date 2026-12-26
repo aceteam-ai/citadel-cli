@@ -65,6 +65,15 @@ by `release_draft.release_branch`. A release spans hours (draft build, Windows
 stage, canary, Apple stage, publication), so no stage reads `main`: main keeps
 moving and cannot make an in-flight draft unsignable.
 
+The canary is `scripts/release-canary.sh vX.Y.Z <ssh-target>` (#2751): it
+installs the draft's checksum-verified linux binary on a test node with a
+timestamped backup, restarts the one active worker unit (refusing when it
+cannot tell which) and prints PASS or FAIL for version, consuming, loopback or
+mesh listeners, a post-quantum peer handshake and new worker log errors. The
+report holds counts and fixed words only, so it can go into the bump PR.
+`--rollback <ssh-target>` restores the backup. `release_canary.evaluate` owns
+the verdicts; `scripts/test_release_canary.py` pins them on recorded fixtures.
+
 0. **Cut.** From any checkout:
 
    ```bash

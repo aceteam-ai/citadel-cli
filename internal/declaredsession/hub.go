@@ -193,7 +193,9 @@ func (h *holder) attach(request holderRequest) holderReply {
 	if h.declaration.Attach.Local == "deny" || len(h.viewers) >= h.declaration.Attach.MaxViewers || request.frame.Incarnation != h.state.Incarnation {
 		return holderReply{err: ErrRole}
 	}
-	viewer.ceiling = request.frame.ReadOnly || h.declaration.Attach.Local != "interactive"
+	// A headless session has no terminal: every viewer is a read-only replay
+	// plus live tail, whatever the attach policy or request says (#1180).
+	viewer.ceiling = request.frame.ReadOnly || h.declaration.Attach.Local != "interactive" || h.declaration.Mode == "headless"
 	viewer.cols, viewer.rows = request.frame.Cols, request.frame.Rows
 	h.viewers[viewer.id] = viewer
 	// Registration and the backlog high-water snapshot are one actor step.
