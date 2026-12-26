@@ -935,6 +935,11 @@ with the same error. The name reservation there is defense in depth only: the
 separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
+`botprofile.ImportLegacy` and `LegacyImport.Retire` (`legacy.go`, C9) own the
+legacy shared meeting profile's one-way import: seal it into an identity that
+has no sealed profile yet, and delete the plaintext dir only on a Google
+`signed_in` verdict checked after the import. `InspectLegacy` reports a state
+word only. Nothing calls them yet; see `docs/meeting-bot-profile-seeding.md`.
 
 `botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
 #1757 C5): one navigation to the provider's account page through a `Navigator`
