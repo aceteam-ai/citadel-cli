@@ -518,6 +518,17 @@ move and again before the press. `framePagePoint` refuses a frame that `affineQu
 perspective transform) and runs its overlay hit test in an isolated world, because the embedding page
 can replace `elementFromPoint` in its own. The `RealBrowserFrameGuard` tests pin it.
 
+
+`citadel ace` (`cmd/ace.go`, #1660, first slice) declares and starts the declared session `ace`.
+`cmd.selectAceHarness` owns the harness choice over the `agentsprobe` result: an explicit `--harness`
+wins unless that harness is missing or known signed out; otherwise only a probe-verified sign-in is
+chosen, in `aceHarnesses` order, and the others are named. opencode's sign-in is never verifiable, so it
+runs only when named. `cmd.aceDeclaration` decides the entry (the lease name in
+`ACETEAM_SESSION_NAME`, `aceteam.register`, no key). `declaredsession.Store.AddDeclaration` is the
+package's only sessions.yaml write: append only, refuses a taken name or a file that does not load, and
+publishes only a whole file `DecodeConfig` accepts. An existing `ace` declaration is started unchanged.
+Not built yet: the brief, the MCP configuration and the per-harness hook adapter.
+
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
 frame and loader context, invalidates a lost context without retrying the read,
