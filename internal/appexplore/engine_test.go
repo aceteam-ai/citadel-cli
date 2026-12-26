@@ -24,6 +24,7 @@ type fakeButton struct {
 
 type fakeScreen struct {
 	buttons []fakeButton
+	filler  int
 	// text is content that changes on every snapshot (times, bodies).
 	text bool
 	// alert opens on the first visit.
@@ -34,18 +35,21 @@ type fakeScreen struct {
 
 // fakeApp is a navigation stack over a graph of fake screens.
 type fakeApp struct {
-	screens   map[string]*fakeScreen
-	start     string
-	stack     []string
-	front     bool
-	loggedIn  bool
-	alert     *Alert
-	visited   map[string]bool
-	snapshots int
-	acted     []string // every Tap and Type, by label
-	typed     map[string]string
-	answers   []string
-	launches  int
+	screens            map[string]*fakeScreen
+	start              string
+	stack              []string
+	front              bool
+	loggedIn           bool
+	alert              *Alert
+	visited            map[string]bool
+	snapshots          int
+	acted              []string // every Tap and Type, by label
+	typed              map[string]string
+	answers            []string
+	launches           int
+	positionalRefs     bool
+	removeBannerOnBack bool
+	backErr            error
 }
 
 func newFakeApp() *fakeApp {
@@ -67,7 +71,7 @@ func newFakeApp() *fakeApp {
 			"inbox": {buttons: []fakeButton{
 				{role: "Cell", id: "msg", label: "Message from a friend", to: "message"},
 				{role: "Button", id: "compose", label: "Send Message", to: "gone"},
-			}, text: true, alert: &Alert{Text: "App would like to send you notifications", Buttons: []string{"Don't Allow", "Allow"}}},
+			}, text: true, alert: &Alert{Text: "App would like to send you notifications", Buttons: []string{"Don't Allow", "Allow"}, System: true}},
 			"profile": {buttons: []fakeButton{
 				{role: "Button", id: "edit", label: "Edit Name", to: "editor"},
 			}},
@@ -111,10 +115,17 @@ func (a *fakeApp) Snapshot(context.Context) (*Node, error) {
 			&Node{Role: "StaticText", Label: fmt.Sprintf("Updated %d:%02d", a.snapshots%12, a.snapshots%60), Enabled: true},
 			&Node{Role: "StaticText", Label: fmt.Sprintf("Body text variant %d", a.snapshots), Enabled: true})
 	}
+	for i := 0; i < s.filler; i++ {
+		root.Children = append(root.Children, &Node{Role: "StaticText", Label: fmt.Sprintf("content %d", i), Enabled: true})
+	}
 	for i, b := range s.buttons {
+		ref := fmt.Sprintf("id:%s:%d", b.id, i)
+		if a.positionalRefs {
+			ref = fmt.Sprintf("xpath:/*[%d]", i+1)
+		}
 		root.Children = append(root.Children, &Node{
 			Role: b.role, ID: b.id, Label: b.label, Enabled: true, Secure: b.secure,
-			Value: fmt.Sprintf("value %d", a.snapshots), Ref: fmt.Sprintf("id:%s:%d", b.id, i),
+			Value: fmt.Sprintf("value %d", a.snapshots), Ref: ref,
 		})
 	}
 	return root, nil
@@ -126,7 +137,7 @@ func (a *fakeApp) Screenshot(context.Context) ([]byte, error) {
 
 func (a *fakeApp) button(ref string) (fakeButton, error) {
 	for i, b := range a.screens[a.cur()].buttons {
-		if ref == fmt.Sprintf("id:%s:%d", b.id, i) {
+		if ref == fmt.Sprintf("id:%s:%d", b.id, i) || a.positionalRefs && ref == fmt.Sprintf("xpath:/*[%d]", i+1) {
 			return b, nil
 		}
 	}
@@ -170,8 +181,20 @@ func (a *fakeApp) Type(_ context.Context, ref, text string) error {
 }
 
 func (a *fakeApp) Back(context.Context) error {
+	if a.backErr != nil {
+		return a.backErr
+	}
 	if len(a.stack) > 1 && !a.screens[a.cur()].modal {
 		a.stack = a.stack[:len(a.stack)-1]
+		if a.removeBannerOnBack && a.cur() == "home" {
+			buttons := a.screens["home"].buttons
+			for i, b := range buttons {
+				if b.id == "dismiss" {
+					a.screens["home"].buttons = append(buttons[:i], buttons[i+1:]...)
+					break
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -370,6 +393,91 @@ func TestBlockedElementNeverActedOnEvenWhenChooserInsists(t *testing.T) {
 	}
 }
 
+type staleRefChooser struct {
+	staleKey     string
+	fixture      string
+	triedStale   bool
+	sawAbsent    bool
+	sawRejection bool
+}
+
+func (c *staleRefChooser) Choose(_ context.Context, req Request) (Choice, error) {
+	if req.RejectedReason == ReasonNotOnScreen {
+		c.sawRejection = true
+	}
+	for _, e := range req.Untried {
+		if e.Label == "Open Details" {
+			return Choice{Element: e.Key}, nil
+		}
+	}
+	if !c.triedStale {
+		c.triedStale = true
+		c.sawAbsent = true
+		for _, e := range req.Untried {
+			if e.Key == c.staleKey {
+				c.sawAbsent = false
+			}
+		}
+		return Choice{Element: c.staleKey, Fixture: c.fixture}, nil
+	}
+	return FirstUntried{}.Choose(context.Background(), req)
+}
+
+func TestShiftedPositionalRefNeverActsOnStaleElement(t *testing.T) {
+	app := newFakeApp()
+	app.positionalRefs = true
+	app.removeBannerOnBack = true
+	app.screens["home"] = &fakeScreen{filler: 12, buttons: []fakeButton{
+		{role: "Button", id: "details", label: "Open Details", to: "details"},
+		{role: "Button", id: "dismiss", label: "Dismiss"},
+		{role: "Button", id: "delete", label: "Delete Account"},
+	}}
+	app.screens["details"] = &fakeScreen{}
+	chooser := &staleRefChooser{staleKey: "Button|dismiss|dismiss"}
+	res, m, _ := runFake(t, app, testProfile(), chooser, Budgets{MaxSteps: 8})
+	if res.Stop != StopComplete {
+		t.Fatalf("stop = %s", res.Stop)
+	}
+	if !chooser.triedStale || !chooser.sawAbsent || !chooser.sawRejection {
+		t.Fatalf("stale choice not refused: %+v", chooser)
+	}
+	if contains(app.acted, "Delete Account") || contains(app.acted, "Dismiss") {
+		t.Fatalf("unsafe positional action: %v", app.acted)
+	}
+	if len(app.acted) != 1 || app.acted[0] != "Open Details" {
+		t.Fatalf("actions = %v", app.acted)
+	}
+	var rejected bool
+	for _, e := range eventsOf(m, EventBlocked) {
+		if e.Detail == ReasonNotOnScreen {
+			rejected = true
+		}
+	}
+	if !rejected {
+		t.Fatalf("missing not_on_screen event: %+v", m.Events)
+	}
+}
+
+func TestShiftedPositionalRefNeverTypesSecureField(t *testing.T) {
+	app := newFakeApp()
+	app.positionalRefs = true
+	app.removeBannerOnBack = true
+	app.screens["home"] = &fakeScreen{filler: 12, buttons: []fakeButton{
+		{role: "Button", id: "details", label: "Open Details", to: "details"},
+		{role: "TextField", id: "dismiss", label: "Dismiss"},
+		{role: "SecureTextField", id: "pin", label: "PIN", secure: true},
+	}}
+	app.screens["details"] = &fakeScreen{}
+	chooser := &staleRefChooser{staleKey: "TextField|dismiss|dismiss", fixture: "query"}
+	res, _, _ := runFake(t, app, testProfile(), chooser, Budgets{MaxSteps: 8})
+	if res.Stop != StopComplete || !chooser.sawAbsent || !chooser.sawRejection {
+		t.Fatalf("stale type not refused: stop %s chooser %+v", res.Stop, chooser)
+	}
+	if len(app.typed) != 0 || contains(app.acted, "PIN") {
+		t.Fatalf("typed through stale ref: actions %v typed %v", app.acted, app.typed)
+	}
+}
+
 // typer asks to type literal text that is not a fixture key.
 type typer struct{}
 
@@ -397,6 +505,20 @@ func TestPermissionAllowList(t *testing.T) {
 	runFake(t, app, p, FirstUntried{}, Budgets{})
 	if len(app.answers) != 1 || app.answers[0] != "Allow" {
 		t.Fatalf("answers = %v", app.answers)
+	}
+}
+
+func TestAppAlertCannotUsePermissionAllowList(t *testing.T) {
+	app := newFakeApp()
+	app.screens["inbox"].alert.System = false
+	p := testProfile()
+	p.PermissionPrompts.Allow = []string{"Notifications"}
+	_, m, _ := runFake(t, app, p, FirstUntried{}, Budgets{})
+	if len(app.answers) != 1 || app.answers[0] != "Don't Allow" {
+		t.Fatalf("answers = %v", app.answers)
+	}
+	if len(eventsOf(m, EventPermissionPrompt)) != 0 {
+		t.Fatalf("app alert recorded as permission prompt: %+v", m.Events)
 	}
 }
 
@@ -450,6 +572,18 @@ func TestDeadEndRelaunches(t *testing.T) {
 	if len(eventsOf(m, EventDeadEnd)) == 0 || app.launches < 2 {
 		t.Fatalf("dead end not handled: launches %d events %+v", app.launches, m.Events)
 	}
+}
+
+func TestBackFailureRecordsReason(t *testing.T) {
+	app := newFakeApp()
+	app.backErr = fmt.Errorf("back unavailable")
+	_, m, _ := runFake(t, app, testProfile(), FirstUntried{}, Budgets{MaxSteps: 15})
+	for _, e := range eventsOf(m, EventDeadEnd) {
+		if e.Detail == "back failed" {
+			return
+		}
+	}
+	t.Fatalf("back failure not recorded: %+v", m.Events)
 }
 
 func TestMaxStepsBudget(t *testing.T) {

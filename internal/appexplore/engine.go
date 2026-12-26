@@ -36,6 +36,8 @@ type Driver interface {
 type Alert struct {
 	Text    string
 	Buttons []string
+	// System must be set only when the driver identifies an OS permission prompt.
+	System bool
 }
 
 // ElementView is what the chooser sees of an untried element.
@@ -55,7 +57,8 @@ type Request struct {
 	// Fixtures lists the profile fixture keys a type action may name.
 	Fixtures []string
 	// Rejected is set when the previous choice for this step was refused:
-	// the element it named and why ("blocked" for a gate refusal).
+	// the element it named and why ("blocked" for a gate refusal,
+	// "not_on_screen" for an element absent from the current snapshot).
 	Rejected       string
 	RejectedReason string
 }
@@ -307,10 +310,6 @@ func (r *run) observe(ctx context.Context) (rec *screenRecord, stop string, err 
 	} else {
 		rec.merge(s)
 	}
-	// Refs come from this snapshot.
-	for _, e := range s.Elements {
-		rec.info[e.Key] = e
-	}
 	return rec, "", nil
 }
 
@@ -348,17 +347,23 @@ func (r *run) answerAlert(ctx context.Context, a *Alert) error {
 	}
 	if dont != "" {
 		choice := dont
-		for _, s := range r.cfg.Profile.PermissionPrompts.Allow {
-			if allow != "" && strings.Contains(text, strings.ToLower(s)) {
-				choice = allow
-				break
+		if a.System {
+			for _, s := range r.cfg.Profile.PermissionPrompts.Allow {
+				if allow != "" && strings.Contains(text, strings.ToLower(s)) {
+					choice = allow
+					break
+				}
 			}
 		}
 		detail := "deny"
 		if choice == allow {
 			detail = "allow"
 		}
-		r.event(EventPermissionPrompt, "", "", detail)
+		if a.System {
+			r.event(EventPermissionPrompt, "", "", detail)
+		} else {
+			r.event(EventAlert, "", "", detail)
+		}
 		return r.press(ctx, choice)
 	}
 	choice := ""
@@ -466,8 +471,10 @@ func (r *run) leave(ctx context.Context, rec *screenRecord) error {
 		if m := r.screens.match(Normalize(root)); m != rec {
 			return nil
 		}
+		r.event(EventDeadEnd, rec.id, "", "back does not leave the screen")
+	} else {
+		r.event(EventDeadEnd, rec.id, "", "back failed")
 	}
-	r.event(EventDeadEnd, rec.id, "", "back does not leave the screen")
 	return r.relaunch(ctx)
 }
 
@@ -507,7 +514,7 @@ func (r *run) step(ctx context.Context, rec *screenRecord) (string, error) {
 		e, ok := rec.info[c.Element]
 		reason := ""
 		switch {
-		case !ok:
+		case !ok || !rec.present[c.Element]:
 			reason = ReasonNotOnScreen
 		case rec.status[c.Element] != statusUntried:
 			reason = ReasonAlreadyTried
@@ -520,12 +527,15 @@ func (r *run) step(ctx context.Context, rec *screenRecord) (string, error) {
 		if reason != "" {
 			if ok {
 				r.event(EventBlocked, rec.id, c.Element, reason)
-				if rec.status[c.Element] == statusUntried {
+				if rec.present[c.Element] && rec.status[c.Element] == statusUntried {
 					rec.status[c.Element] = statusBlocked
 					r.progress = r.steps
 				}
 			}
 			req.Rejected, req.RejectedReason = c.Element, "blocked"
+			if reason == ReasonNotOnScreen {
+				req.RejectedReason = reason
+			}
 			if attempt+1 >= maxRejectionsPerStep {
 				r.steps++
 				return "", nil

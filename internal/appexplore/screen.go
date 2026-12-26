@@ -176,8 +176,10 @@ type screenRecord struct {
 	// elements by key with the status of each: untried, tried or blocked.
 	status map[string]string
 	info   map[string]Element
-	order  []string
-	shot   string
+	// present contains only keys from the most recently observed snapshot.
+	present map[string]bool
+	order   []string
+	shot    string
 }
 
 // Element statuses.
@@ -189,7 +191,9 @@ const (
 
 // merge adds elements first seen in s to the record's frontier.
 func (r *screenRecord) merge(s *Screen) {
+	r.present = make(map[string]bool, len(s.Elements))
 	for _, e := range s.Elements {
+		r.present[e.Key] = true
 		if _, ok := r.status[e.Key]; !ok {
 			r.status[e.Key] = statusUntried
 			r.order = append(r.order, e.Key)
@@ -202,7 +206,7 @@ func (r *screenRecord) merge(s *Screen) {
 func (r *screenRecord) frontier() []string {
 	var out []string
 	for _, k := range r.order {
-		if r.status[k] == statusUntried {
+		if r.present[k] && r.status[k] == statusUntried {
 			out = append(out, k)
 		}
 	}
@@ -234,10 +238,11 @@ func (ss *screenSet) match(s *Screen) *screenRecord {
 
 func (ss *screenSet) add(s *Screen) *screenRecord {
 	r := &screenRecord{
-		id:     "s" + leftPad(len(ss.records)+1),
-		screen: s,
-		status: map[string]string{},
-		info:   map[string]Element{},
+		id:      "s" + leftPad(len(ss.records)+1),
+		screen:  s,
+		status:  map[string]string{},
+		info:    map[string]Element{},
+		present: map[string]bool{},
 	}
 	r.merge(s)
 	ss.records = append(ss.records, r)
@@ -252,12 +257,13 @@ func leftPad(n int) string {
 	return s
 }
 
-// findMarker reports whether any node's identifier or label equals marker.
+// findMarker reports whether any identifier equals marker or a label matches
+// after normalizing dynamic digit runs.
 func findMarker(n *Node, marker string) bool {
 	if n == nil {
 		return false
 	}
-	if n.ID == marker || n.Label == marker {
+	if n.ID == marker || marker != "" && normalizeText(n.Label) == normalizeText(marker) {
 		return true
 	}
 	for _, c := range n.Children {

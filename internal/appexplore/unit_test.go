@@ -57,6 +57,16 @@ func screenOf(nodes ...*Node) *Screen {
 	return Normalize(&Node{Role: "Application", Enabled: true, Children: nodes})
 }
 
+func TestFindMarkerAllowsChangingDigits(t *testing.T) {
+	root := &Node{Role: "Application", Children: []*Node{{Role: "StaticText", Label: "Signed in 42"}}}
+	if !findMarker(root, "Signed in 7") {
+		t.Fatal("dynamic marker was lost")
+	}
+	if findMarker(root, "Signed out 7") {
+		t.Fatal("different marker matched")
+	}
+}
+
 func TestFingerprintIgnoresDynamicText(t *testing.T) {
 	a := screenOf(
 		&Node{Role: "NavigationBar", ID: "chats", Enabled: true},
