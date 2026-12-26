@@ -1266,6 +1266,15 @@ whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_s
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
 
+**Published release check (#2750).** `scripts/release_verify.py live <tag>` is
+the read-only post-publish check: `check_assets` (every archive and setup
+executable against `checksums.txt`), `check_signature` (releasesign verify),
+`check_release_state` (not draft, immutable, Latest when newest),
+`check_formula` (tap version and sha256s, polled with `--formula-attempts`) and
+`check_receipts` (both stage receipts present, bound to this release id, final
+digests equal to the manifest). `fixture <dir> <tag>` runs the same checks on
+local inputs; `scripts/test_release_verify.py` pins the failures.
+
 **Desktop app in the Windows setup.** `windows/installer.nsi` packs
 `citadel-desktop.exe` beside `citadel.exe` when built with `DESKTOP_EXE`, which
 only the amd64 setup is; it stays per-user (`RequestExecutionLevel user`). The
