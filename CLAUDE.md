@@ -1130,6 +1130,19 @@ and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
 `TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
 records what was observed of the real CLI.
 
+`appexplore.Run` (`internal/appexplore`, citadel-cli#2746) is the app explorer engine over its own `Driver`
+interface (the device side is `appdrive`; no adapter is wired yet). `Normalize` decides a screen's skeleton (content
+text, values and digit runs dropped) and `screenSet.match` which known screen it is (exact hash, else Jaccard at
+`SameScreenThreshold`). `Gate.Check` is the only thing that lets an action reach the driver: the deny list
+(`DefaultDeny` plus `deny_extra`, overridable per exact label by `allow_override`), never a secure field, and `type`
+only with a profile fixture key; a refusal goes back to the chooser and the element is marked blocked, so an
+insistent chooser cannot act on it. An exhausted screen is left with Back and no chooser call. A missing
+`login_marker` stops the run (`login_lost`) and nothing signs in. `answerAlert` answers permission prompts with
+Don't Allow unless `permission_prompts.allow` names them. `buildMap` owns map.json's canonical order, replaces
+element keys with per-screen opaque ids, and omits element labels, identifiers and traits. It holds no time, so one
+fake app explored twice gives identical bytes. `ParseProfile` owns profile.yaml (strict). `FirstUntried`
+is the test chooser; the model chooser is separate work. Tests: `internal/appexplore` (a fake app graph).
+
 `appdrive.Client` (`internal/appdrive`, first slice of citadel-cli#2745) is the W3C WebDriver client for a local
 Appium 2 server: `NewClient` accepts only a plain http loopback origin and never follows redirects, and `Client.do`
 retries only idempotent reads on a transport error, never an action that may have reached the device. `Platform`
