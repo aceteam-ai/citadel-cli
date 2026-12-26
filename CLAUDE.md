@@ -509,6 +509,10 @@ distinguishable from an exit. `Manager.resumeRefusal` blocks an unattended start
 session's conversation. `declaredsession.Report` is the only projection of these sessions that leaves
 the node (heartbeat `declared_sessions`): add a field there only if it cannot carry argv, a path, an
 environment value or console output. See `docs/declared-session-reconcile.md`.
+`declaredsession.launchableMode` decides which modes a holder runs (`headless`, #1180, on the host
+backend only) and `spawnerFor` picks a PTY or `spawnHeadless`'s pipes; every headless viewer is
+read-only (`holder.attach`) and `claudeManaged` never adds a resume id to a headless argv. See the
+Headless mode section of `docs/declared-session-holder-s1.md`.
 
 `TargetProbe.Frame` makes `inspectTargetCachedOn` read the target in the named iframe's own isolated
 world (#2655): `page_url` is then the frame's document, `top_url` the embedding page, and the frame and
