@@ -31,6 +31,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/browserruntime"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/services"
 )
@@ -371,7 +372,37 @@ type meetingSessionResponse struct {
 	// containerMedia.cdpPort.
 	CDPPort int    `json:"cdp_port"`
 	Sink    string `json:"sink"`
+	// Browser and Sandboxed are meetingd's report of the browser it started.
+	// A per-session container runs with MEETING_REQUIRE_SANDBOX=1, and its
+	// session is trusted only when both confirm a sandboxed chromium.
+	Browser   string `json:"browser"`
+	Sandboxed bool   `json:"sandboxed"`
 }
+
+// meetingSession is one per-session browser-runtime container
+// (platform.MeetingSessionContainer), citadel-cli#1764.
+type meetingSession interface {
+	BaseURL() string
+	CDPHostPort() int
+	VerifyCDP(ctx context.Context) error
+	Close() error
+}
+
+// meetingSessionLauncher starts a per-session container for one purpose
+// ("meeting" or "huddle"), mounting meetingsDir when it is set.
+type meetingSessionLauncher func(ctx context.Context, purpose, meetingsDir string) (meetingSession, error)
+
+func launchPlatformMeetingSession(ctx context.Context, purpose, meetingsDir string) (meetingSession, error) {
+	c, err := platform.LaunchMeetingSession(ctx, purpose, meetingsDir)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// meetingSessionTeardownTimeout bounds removing a per-session container after
+// a failed start.
+const meetingSessionTeardownTimeout = 2 * time.Minute
 
 type containerMedia struct {
 	// wavRelPath is the workspace-RELATIVE output path meetingd writes under its
@@ -389,7 +420,31 @@ type containerMedia struct {
 	client    *http.Client
 	sessionID string
 	browser   *platform.CDPBrowser
+
+	// launch, when set, makes this a per-session container (citadel-cli#1764):
+	// StartContext starts its own container and takes base and cdpPort from
+	// it, and CloseContext removes it. Unset is the shared meeting module on
+	// its fixed ports.
+	launch func(ctx context.Context) (meetingSession, error)
+	// session is the running per-session container, nil before launch and
+	// after a confirmed removal.
+	session meetingSession
 }
+
+// newSessionContainerMedia is containerMedia on its own browser-runtime
+// container. meetingsDir is the absolute host meetings dir the container
+// mounts, so the WAV lands at wavAbsPath as with the shared module.
+func newSessionContainerMedia(purpose, meetingID, meetingsDir, wavRelPath, wavAbsPath string, maxDuration time.Duration, launch meetingSessionLauncher) *containerMedia {
+	m := newContainerMedia(meetingID, wavRelPath, wavAbsPath, maxDuration)
+	m.base, m.cdpPort = "", 0
+	m.launch = func(ctx context.Context) (meetingSession, error) {
+		return launch(ctx, purpose, meetingsDir)
+	}
+	return m
+}
+
+// perSession reports whether this media runs in its own container.
+func (m *containerMedia) perSession() bool { return m.launch != nil }
 
 func newContainerMedia(meetingID, wavRelPath, wavAbsPath string, maxDuration time.Duration) *containerMedia {
 	return &containerMedia{
@@ -410,6 +465,41 @@ func (m *containerMedia) Start() (meetingBrowser, error) {
 }
 
 func (m *containerMedia) StartContext(ctx context.Context) (*platform.CDPBrowser, error) {
+	if !m.perSession() {
+		return m.startSessionContext(ctx)
+	}
+	if m.session == nil {
+		s, err := m.launch(ctx)
+		if err != nil {
+			// The launcher removes whatever it created before it returns.
+			return nil, fmt.Errorf("%w: start meeting container: %w", ErrMeetingStartRefused, err)
+		}
+		m.session = s
+		m.base, m.cdpPort = s.BaseURL(), s.CDPHostPort()
+	}
+	br, err := m.startSessionContext(ctx)
+	if err == nil {
+		if verr := m.session.VerifyCDP(ctx); verr != nil {
+			err = fmt.Errorf("verify the meeting container's browser: %w", verr)
+		}
+	}
+	if err == nil {
+		return br, nil
+	}
+	// Removing the container ends everything the start created, so a
+	// confirmed removal leaves nothing owned and the failure is a refusal.
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), meetingSessionTeardownTimeout)
+	defer cancel()
+	if cerr := m.CloseContext(cctx); cerr != nil {
+		return nil, fmt.Errorf("%v (meeting container removal failed: %w)", err, cerr)
+	}
+	if errors.Is(err, ErrMeetingStartRefused) {
+		return nil, err
+	}
+	return nil, fmt.Errorf("%w: %w", ErrMeetingStartRefused, err)
+}
+
+func (m *containerMedia) startSessionContext(ctx context.Context) (*platform.CDPBrowser, error) {
 	if err := m.createSessionContext(ctx); err != nil {
 		return nil, err
 	}
@@ -477,6 +567,9 @@ func (m *containerMedia) createSessionContext(ctx context.Context) error {
 		var sr meetingSessionResponse
 		if err := json.Unmarshal(respBody, &sr); err != nil {
 			return m.cleanupAmbiguousCreatedSession(ctx, fmt.Errorf("parse meetingd session response: %w", err))
+		}
+		if m.perSession() && (!sr.Sandboxed || sr.Browser != browserruntime.BrowserChromium) {
+			return m.cleanupAmbiguousCreatedSession(ctx, errors.New("meetingd did not confirm a sandboxed chromium session"))
 		}
 		if sr.SessionID != "" {
 			m.sessionID = sr.SessionID
@@ -561,7 +654,21 @@ func (m *containerMedia) CloseContext(ctx context.Context) error {
 		_ = m.browser.Close()
 		m.browser = nil
 	}
-	return m.deleteSessionContext(ctx)
+	if !m.perSession() {
+		return m.deleteSessionContext(ctx)
+	}
+	if m.session == nil {
+		return nil // never launched, or already removed
+	}
+	// The DELETE stops the recorder and browser cleanly; removing the
+	// container is what confirms teardown, so its error is the only one
+	// that counts.
+	_ = m.deleteSessionContext(ctx)
+	if err := m.session.Close(); err != nil {
+		return fmt.Errorf("remove meeting container: %w", err)
+	}
+	m.session = nil
+	return nil
 }
 
 // SpeakFile injects a workspace-relative audio file into the container's virtual
