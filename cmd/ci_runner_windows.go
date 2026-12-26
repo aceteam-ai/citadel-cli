@@ -5,6 +5,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -106,6 +107,7 @@ func ciWSLHost() (*cirunner.WSLHost, error) {
 		ciWSLHostVal = &cirunner.WSLHost{
 			Runner: hostWSL{}, InstallDir: install, ImageDir: image,
 			StartSupervisor: startCIWSLSupervisor, MinRestart: 2 * time.Minute,
+			Egress: refreshCIWSLEgress,
 		}
 	})
 	return ciWSLHostVal, ciWSLHostErr
@@ -166,6 +168,21 @@ func startCIWSLSupervisor() (cirunner.WSLSupervisor, error) {
 	return p, nil
 }
 
+// refreshCIWSLEgress imports the host's current on-link IPv4 and IPv6
+// prefixes into the distro's nftables rules and runs the confinement probe as
+// the CI account. It never reads or writes .wslconfig.
+func refreshCIWSLEgress() error {
+	return cirunner.RefreshHostWSLEgress(hostWSL{}, ciRunnerAccount)
+}
+
+// ciSupervisorClient refreshes the guest egress rules before every arm and
+// refuses the arm when that or the confinement probe fails.
+func ciSupervisorClient() cirunner.SupervisorClient {
+	return cirunner.EgressGuardedClient{Client: cirunner.SocketClient{Path: ciHandoffSocket}, Refresh: refreshCIWSLEgress}
+}
+
+func setCIHostOnLink(string) error { return cirunner.ErrUnsupportedPlatform }
+
 // ciRuntimeHooks gives the controller the distro lifecycle: a fresh import on
 // supervisor start, failed reset and disable, and unregister on removal.
 func ciRuntimeHooks() (func(context.Context, string) error, func(context.Context) error) {
@@ -221,6 +238,11 @@ func provisionCIRunner(opts ciProvisionOptions) error {
 	p := cirunner.WSLProvision{Rootfs: opts.Rootfs, Checksums: opts.Checksums, Signature: opts.Signature, ReleaseTag: opts.ReleaseTag, InstallDir: dir}
 	if err := cirunner.ProvisionWSL(hostWSL{}, p); err != nil {
 		return err
+	}
+	// Prove the host's LAN can be confined in this distro now, not first at
+	// the worker's next start. A distro that cannot be confined is removed.
+	if err := refreshCIWSLEgress(); err != nil {
+		return errors.Join(fmt.Errorf("the CI distro could not be confined: %w", err), cirunner.UnprovisionWSL(hostWSL{}, dir))
 	}
 	// Keep the signed release files: the worker re-imports from them at every
 	// supervisor start, failed reset and disable.

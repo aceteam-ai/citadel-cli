@@ -261,3 +261,21 @@ func TestCIRoleSupportedPlatforms(t *testing.T) {
 		}
 	}
 }
+
+// TestCIFirewallApplyHostOnLinkFlag: the flag the Windows host passes through
+// wsl.exe exists, is hidden, and a malformed or unprivileged set is refused
+// before anything is written.
+func TestCIFirewallApplyHostOnLinkFlag(t *testing.T) {
+	f := ciRunnerFirewallApplyCmd.Flags().Lookup("host-onlink")
+	if f == nil || !f.Hidden {
+		t.Fatalf("host-onlink flag = %+v", f)
+	}
+	if os.Geteuid() != 0 {
+		if err := setCIHostOnLink("203.0.113.0/24"); err == nil {
+			t.Fatal("a non-root caller persisted host prefixes")
+		}
+	}
+	if err := setCIHostOnLink("203.0.113.1/24"); err == nil {
+		t.Fatal("an unmasked prefix was accepted")
+	}
+}

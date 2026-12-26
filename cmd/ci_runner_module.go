@@ -386,7 +386,7 @@ func startCIRunnerController(ctx context.Context, client *redisapi.Client, nodeI
 	c, err := cirunner.NewController(cirunner.ControllerConfig{
 		Desired:          ciDesired,
 		Broker:           ciBroker{client: client},
-		Supervisor:       cirunner.SocketClient{Path: ciHandoffSocket},
+		Supervisor:       ciSupervisorClient(),
 		Provisioning:     ciProvisionStateFn,
 		SessionsDeclared: ciSessionsDeclared,
 		Temperatures:     ciTemperatures,
