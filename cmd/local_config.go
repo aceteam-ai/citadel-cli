@@ -72,6 +72,16 @@ type harnessSpec struct {
 	entry    func(exe string) map[string]any
 	// unverified explains why a location could not be confirmed for env, or "".
 	unverified func(env harnessEnv) string
+	// entryName is the key the entry is written under; "" means
+	// localServerName. Only JSON harnesses may set it.
+	entryName string
+}
+
+func (h harnessSpec) entryKey() string {
+	if h.entryName != "" {
+		return h.entryName
+	}
+	return localServerName
 }
 
 // harnessEnv is the injected view of the machine harness paths depend on.
@@ -261,7 +271,7 @@ func renderBlock(h harnessSpec, exe string) string {
 		}
 		return fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = [%s]\n", localServerName, tomlString(exe), strings.Join(args, ", "))
 	}
-	var doc any = map[string]any{localServerName: h.entry(exe)}
+	var doc any = map[string]any{h.entryKey(): h.entry(exe)}
 	keys := h.keyPath()
 	for i := len(keys) - 1; i >= 0; i-- {
 		doc = map[string]any{keys[i]: doc}
@@ -408,9 +418,9 @@ func hasFlatServerEntries(mcp *orderedObject) bool {
 	return false
 }
 
-// mergeJSON returns old with the citadel entry set under the nested object
-// path keys, preserving every other key, value and order.
-func mergeJSON(path string, old []byte, keys []string, want map[string]any, confirm func(string) bool) ([]byte, error) {
+// mergeJSON returns old with the entry named name set under the nested
+// object path keys, preserving every other key, value and order.
+func mergeJSON(path string, old []byte, keys []string, name string, want map[string]any, confirm func(string) bool) ([]byte, error) {
 	root := &orderedObject{}
 	if len(bytes.TrimSpace(old)) > 0 {
 		var err error
@@ -440,15 +450,15 @@ func mergeJSON(path string, old []byte, keys []string, want map[string]any, conf
 	if err != nil {
 		return nil, err
 	}
-	if cur, ok := servers.get(localServerName); ok {
+	if cur, ok := servers.get(name); ok {
 		if jsonEqual(cur, wantRaw) {
 			return nil, errAlreadyConfigured
 		}
-		if !confirm(fmt.Sprintf("%s already has a different %q server entry. Replace it?", path, localServerName)) {
+		if !confirm(fmt.Sprintf("%s already has a different %q entry. Replace it?", path, name)) {
 			return nil, errWriteDeclined
 		}
 	}
-	servers.set(localServerName, wantRaw)
+	servers.set(name, wantRaw)
 	for i := len(keys) - 1; i >= 0; i-- {
 		chain[i].set(keys[i], chain[i+1].marshal())
 	}
@@ -644,7 +654,7 @@ func mergeHarnessConfig(h harnessSpec, path, exe string, confirm func(string) bo
 		if h.format == "toml" {
 			next, err = mergeTOML(path, content, h, exe, replace)
 		} else {
-			next, err = mergeJSON(path, content, h.keyPath(), h.entry(exe), confirm)
+			next, err = mergeJSON(path, content, h.keyPath(), h.entryKey(), h.entry(exe), confirm)
 		}
 		if err != nil {
 			return "", err
