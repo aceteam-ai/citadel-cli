@@ -37,7 +37,10 @@ var (
 		regexp.MustCompile(`^\d{13,19}`),
 	}
 	phoneRes = func() []*regexp.Regexp {
-		out := make([]*regexp.Regexp, 0, 15)
+		out := make([]*regexp.Regexp, 0, 16)
+		// An international number can be written without any separators.
+		// The numeric boundary check rejects a prefix of a longer digit run.
+		out = append(out, regexp.MustCompile(`^\+\d{10,15}`))
 		// Try each group count separately. A trailing year or ZIP must not
 		// make a valid shorter phone fail shape or boundary checks.
 		for groups := 2; groups <= 6; groups++ {

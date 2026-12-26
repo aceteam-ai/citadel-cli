@@ -18,7 +18,7 @@ import (
 
 // RuleVersion identifies the rules in this package. It travels with every
 // refusal so a later reader knows which rules decided it.
-const RuleVersion = "target-class-3"
+const RuleVersion = "target-class-4"
 
 // Class is how a remote co-browse action is treated.
 type Class string

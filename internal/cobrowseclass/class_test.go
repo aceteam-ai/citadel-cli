@@ -114,6 +114,8 @@ func TestDetectValue(t *testing.T) {
 		{"short number", "order 12345", []string{}},
 		{"email", "write to someone@example.com today", []string{DetectEmail}},
 		{"phone plus", "+44 20 7946 0958", []string{DetectPhone}},
+		{"fully compact international phone twelve digits", "+447911123456", []string{DetectPhone}},
+		{"fully compact international phone fifteen digits", "+123456789012345", []string{DetectPhone}},
 		{"compact international phone grouped", "+44(020) 7946 0958", []string{DetectPhone}},
 		{"compact international phone plain", "+44(020)79460958", []string{DetectPhone}},
 		{"compact international phone mixed separators", "+1(555)123-4567", []string{DetectPhone}},
@@ -155,6 +157,9 @@ func TestDetectValue(t *testing.T) {
 	}
 	if got := ValueClass("+44(020)79460958"); got != ClassPersonal {
 		t.Errorf("compact international phone value class = %q, want personal", got)
+	}
+	if got := ValueClass("+447911123456"); got != ClassPersonal {
+		t.Errorf("fully compact international phone value class = %q, want personal", got)
 	}
 }
 
