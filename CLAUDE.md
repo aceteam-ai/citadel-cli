@@ -867,7 +867,9 @@ endpoint; a Disconnect that logged out returns the page to idle.
 `nodevault.Vault.UnlockAtRest` owns #820: every consumer that encrypts data
 at rest unlocks through it, and it refuses a secret below
 `nodevault.AtRestThresholdBits` (never below the 60-bit default, whatever
-`policy.yaml` says; a non-finite value is the floor, since NaN compares false) before the KDF and without lockout accounting. The access
+`policy.yaml` says; a non-finite value is the floor, since NaN compares false) before the KDF and without lockout accounting.
+`nodevault.estimateEntropyBits` owns the estimate both this check and the header's E2E badge read, so they
+move together; it is pattern-aware but has no dictionary (#1651). The access
 gate (`Unlock`, `VerifyPIN`) still accepts a short PIN.
 `cobrowseprofile.OpenHandle` uses it, so on an enrolled node a persistent
 profile needs the master PIN to be a passphrase. `cobrowseprofile` also holds
