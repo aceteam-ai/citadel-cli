@@ -100,11 +100,18 @@ func loadStateFile(statePath string) (*State, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("update state is not a regular file")
 	}
-	data, err := os.ReadFile(statePath)
+	// A plain os.ReadFile would hold a Windows handle without delete sharing,
+	// which refuses a concurrent writer's replacement.
+	file, err := openStateForRead(statePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return defaultState(), nil
 		}
+		return nil, err
+	}
+	data, err := io.ReadAll(file)
+	file.Close()
+	if err != nil {
 		return nil, err
 	}
 
@@ -232,7 +239,7 @@ func changeStateWithBackup(repair bool, mutate func(*State), backup func(string,
 // collisions from overwriting an earlier repair's evidence, even if the clock
 // repeats. The UTC timestamp is filename-safe on Windows as well as Unix.
 func backupCorruptState(path string, now time.Time) error {
-	input, err := os.Open(path)
+	input, err := openStateForRead(path)
 	if err != nil {
 		return err
 	}
