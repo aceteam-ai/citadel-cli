@@ -40,3 +40,19 @@ func TestProbeDockerLinuxEngineUsesStdoutDiagnostic(t *testing.T) {
 		t.Fatalf("probe error = %v, want stdout diagnostic", err)
 	}
 }
+
+func TestProbeDockerLinuxEngineUsesExplicitCLI(t *testing.T) {
+	dir := t.TempDir()
+	spoofed := filepath.Join(dir, "docker")
+	trusted := filepath.Join(dir, "trusted-docker")
+	if err := os.WriteFile(spoofed, []byte("#!/bin/sh\nprintf 'windows\\n'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(trusted, []byte("#!/bin/sh\nprintf 'linux\\n'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := probeDockerLinuxEngineWithCLI(context.Background(), trusted); err != nil {
+		t.Fatalf("explicit CLI probe: %v", err)
+	}
+}

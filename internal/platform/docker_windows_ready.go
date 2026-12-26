@@ -52,36 +52,10 @@ func resolveDockerReadyTimeout(raw string) time.Duration {
 	return time.Duration(n) * time.Second
 }
 
-// windowsDockerInstallDirs lists candidate Docker Desktop install roots in
-// preference order: machine-wide installs under Program Files only. Elevated
-// provisioning must not execute candidates from user-writable directories.
-// getenv is injected so tests never read the real environment.
-func windowsDockerInstallDirs(getenv func(string) string) []string {
-	var dirs []string
-	seen := map[string]bool{}
-	add := func(base string, parts ...string) {
-		base = strings.TrimSpace(base)
-		if len(base) < 3 || base[1] != ':' || base[2] != '\\' && base[2] != '/' {
-			return
-		}
-		drive := base[0]
-		if (drive < 'A' || drive > 'Z') && (drive < 'a' || drive > 'z') {
-			return
-		}
-		base = strings.TrimRight(base, `\/`)
-		base = strings.ReplaceAll(base, "/", `\`)
-		d := strings.Join(append([]string{base}, parts...), `\`)
-		key := strings.ToLower(d)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		dirs = append(dirs, d)
-	}
-	add(getenv("ProgramFiles"), "Docker", "Docker")
-	add(getenv("ProgramW6432"), "Docker", "Docker")
-	add(`C:\Program Files`, "Docker", "Docker")
-	return dirs
+// windowsDockerInstallDirs uses a fixed machine-wide location. Process
+// environment variables are not evidence of the location's security.
+func windowsDockerInstallDirs() []string {
+	return []string{`C:\Program Files\Docker\Docker`}
 }
 
 // appendPathDir returns pathList with dir placed last, unless dir is
@@ -103,8 +77,8 @@ func appendPathDir(pathList, dir, sep string) string {
 
 // findWindowsDockerCLIDir returns the first candidate install's CLI
 // directory that holds docker.exe, or "" when none does.
-func findWindowsDockerCLIDir(getenv func(string) string, exists func(string) bool) string {
-	for _, root := range windowsDockerInstallDirs(getenv) {
+func findWindowsDockerCLIDir(exists func(string) bool) string {
+	for _, root := range windowsDockerInstallDirs() {
 		bin := root + `\resources\bin`
 		if exists(bin + `\docker.exe`) {
 			return bin
@@ -115,8 +89,8 @@ func findWindowsDockerCLIDir(getenv func(string) string, exists func(string) boo
 
 // findWindowsDockerDesktopExe returns the first candidate Docker Desktop
 // executable that exists, or "" when none does.
-func findWindowsDockerDesktopExe(getenv func(string) string, exists func(string) bool) string {
-	for _, root := range windowsDockerInstallDirs(getenv) {
+func findWindowsDockerDesktopExe(exists func(string) bool) string {
+	for _, root := range windowsDockerInstallDirs() {
 		exe := root + `\Docker Desktop.exe`
 		if exists(exe) {
 			return exe
@@ -130,20 +104,18 @@ func regularFileExists(p string) bool {
 	return err == nil && !info.IsDir()
 }
 
-// ensureWindowsDockerOnPath makes the docker CLI resolvable by this process
-// and every child it starts, without asking the operator to restart a shell.
-// It is a no-op when docker already resolves.
+// ensureWindowsDockerOnPath locates a protected Docker Desktop CLI and makes
+// its directory available to child processes without a shell restart.
 func ensureWindowsDockerOnPath() bool {
-	if _, err := exec.LookPath("docker"); err == nil {
-		return true
-	}
-	dir := findWindowsDockerCLIDir(os.Getenv, regularFileExists)
+	dir := findWindowsDockerCLIDir(regularFileExists)
 	if dir == "" {
 		return false
 	}
+	if !trustedWindowsDockerExecutable(dir + `\docker.exe`) {
+		return false
+	}
 	_ = os.Setenv("PATH", appendPathDir(os.Getenv("PATH"), dir, string(filepath.ListSeparator)))
-	_, err := exec.LookPath("docker")
-	return err == nil
+	return true
 }
 
 // classifyDockerInfo judges one `docker info --format {{.OSType}}` probe.
@@ -168,9 +140,13 @@ func classifyDockerInfo(output string, runErr error) error {
 
 // probeDockerLinuxEngine runs one bounded readiness probe.
 func probeDockerLinuxEngine(ctx context.Context) error {
+	return probeDockerLinuxEngineWithCLI(ctx, "docker")
+}
+
+func probeDockerLinuxEngineWithCLI(ctx context.Context, cli string) error {
 	ctx, cancel := context.WithTimeout(ctx, dockerReadyProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "info", "--format", "{{.OSType}}")
+	cmd := exec.CommandContext(ctx, cli, "info", "--format", "{{.OSType}}")
 	cmd.WaitDelay = 100 * time.Millisecond
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

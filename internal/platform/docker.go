@@ -278,21 +278,26 @@ func (w *WindowsDockerManager) Install() error {
 // provisioning cannot report success on top of a dead runtime.
 func (w *WindowsDockerManager) Start() error {
 	if !ensureWindowsDockerOnPath() {
-		return fmt.Errorf("docker CLI not found on PATH or in the Docker Desktop install directory; install Docker Desktop first")
+		return fmt.Errorf("trusted Docker Desktop CLI not found in the machine-wide install directory")
 	}
+	cli := findWindowsDockerCLIDir(regularFileExists) + `\docker.exe`
+	probe := func(ctx context.Context) error { return probeDockerLinuxEngineWithCLI(ctx, cli) }
 
 	ctx := context.Background()
-	if err := probeDockerLinuxEngine(ctx); err == nil {
+	if err := probe(ctx); err == nil {
 		fmt.Println("Docker Desktop is already running.")
 		return nil
 	} else if errors.Is(err, errDockerWrongBackend) {
 		return err
 	}
 
-	dockerPath := findWindowsDockerDesktopExe(os.Getenv, regularFileExists)
+	dockerPath := findWindowsDockerDesktopExe(regularFileExists)
 	if dockerPath == "" {
 		return fmt.Errorf("Docker Desktop executable not found in %s\nPlease install Docker Desktop first",
-			strings.Join(windowsDockerInstallDirs(os.Getenv), ", "))
+			strings.Join(windowsDockerInstallDirs(), ", "))
+	}
+	if !trustedWindowsDockerExecutable(dockerPath) {
+		return fmt.Errorf("Docker Desktop executable is not in a protected machine-wide install directory")
 	}
 
 	fmt.Println("Starting Docker Desktop...")
@@ -304,7 +309,7 @@ func (w *WindowsDockerManager) Start() error {
 
 	timeout := resolveDockerReadyTimeout(os.Getenv(DockerReadyTimeoutEnv))
 	fmt.Printf("Waiting up to %s for the Docker engine to be ready (set %s to change)...\n", timeout, DockerReadyTimeoutEnv)
-	if err := waitForDockerReady(ctx, probeDockerLinuxEngine, timeout, dockerReadyPollInterval); err != nil {
+	if err := waitForDockerReady(ctx, probe, timeout, dockerReadyPollInterval); err != nil {
 		return fmt.Errorf("%w\nOpen Docker Desktop to finish its first-run setup, then run citadel init --provision again", err)
 	}
 	fmt.Println("✅ Docker Desktop is ready!")

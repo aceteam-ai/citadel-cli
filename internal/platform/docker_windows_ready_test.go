@@ -8,10 +8,6 @@ import (
 	"time"
 )
 
-func fakeEnv(m map[string]string) func(string) string {
-	return func(k string) string { return m[k] }
-}
-
 func TestResolveDockerReadyTimeout(t *testing.T) {
 	cases := map[string]time.Duration{
 		"":                    defaultDockerReadyTimeout,
@@ -33,60 +29,37 @@ func TestResolveDockerReadyTimeout(t *testing.T) {
 	}
 }
 
-func TestWindowsDockerInstallDirsTrustsMachineWideAndDedupes(t *testing.T) {
-	dirs := windowsDockerInstallDirs(fakeEnv(map[string]string{
-		"ProgramFiles": `C:\Program Files\`,
-		"ProgramW6432": `C:\PROGRAM FILES`,
-		"LOCALAPPDATA": `C:\Users\u\AppData\Local`,
-	}))
-	want := []string{
-		`C:\Program Files\Docker\Docker`,
-	}
+func TestWindowsDockerInstallDirsIgnoreEnvironment(t *testing.T) {
+	t.Setenv("ProgramFiles", `C:\Users\Public\Docker`)
+	t.Setenv("ProgramW6432", `D:\Writable`)
+	t.Setenv("LOCALAPPDATA", `C:\Users\Public`)
+	dirs := windowsDockerInstallDirs()
+	want := []string{`C:\Program Files\Docker\Docker`}
 	if strings.Join(dirs, "|") != strings.Join(want, "|") {
 		t.Fatalf("dirs = %q, want %q", dirs, want)
 	}
 }
 
-func TestWindowsDockerInstallDirsRequiresRootedLocalDrive(t *testing.T) {
-	for _, base := range []string{`\`, `/`, `\\server\share`, `Docker`, `C:relative`, `C:`} {
-		t.Run(base, func(t *testing.T) {
-			dirs := windowsDockerInstallDirs(fakeEnv(map[string]string{
-				"ProgramFiles": base,
-				"ProgramW6432": base,
-			}))
-			want := []string{`C:\Program Files\Docker\Docker`}
-			if strings.Join(dirs, "|") != strings.Join(want, "|") {
-				t.Fatalf("dirs = %q, want %q", dirs, want)
-			}
-		})
-	}
-	dirs := windowsDockerInstallDirs(fakeEnv(map[string]string{
-		"ProgramFiles": "  D:/Apps/  ",
-	}))
-	want := []string{`D:\Apps\Docker\Docker`, `C:\Program Files\Docker\Docker`}
-	if strings.Join(dirs, "|") != strings.Join(want, "|") {
-		t.Fatalf("dirs = %q, want %q", dirs, want)
-	}
-}
-
-func TestFindWindowsDockerCLIDirPrefersFirstExisting(t *testing.T) {
-	env := fakeEnv(map[string]string{
-		"ProgramFiles": `D:\Apps`,
-		"LOCALAPPDATA": `C:\Users\u\AppData\Local`,
-	})
+func TestFindWindowsDockerExecutablesRejectsInjectedRoots(t *testing.T) {
+	t.Setenv("ProgramFiles", `D:\Writable`)
+	t.Setenv("ProgramW6432", `D:\Writable`)
 	present := map[string]bool{
-		`C:\Users\u\AppData\Local\Programs\DockerDesktop\resources\bin\docker.exe`: true,
-		`C:\Program Files\Docker\Docker\resources\bin\docker.exe`:                  true,
+		`D:\Writable\Docker\Docker\resources\bin\docker.exe`: true,
+		`D:\Writable\Docker\Docker\Docker Desktop.exe`:       true,
 	}
 	exists := func(p string) bool { return present[p] }
-	if got := findWindowsDockerCLIDir(env, exists); got != `C:\Program Files\Docker\Docker\resources\bin` {
-		t.Fatalf("got %q", got)
+	if got := findWindowsDockerCLIDir(exists); got != "" {
+		t.Fatalf("injected CLI = %q", got)
 	}
-	if got := findWindowsDockerCLIDir(env, func(string) bool { return false }); got != "" {
-		t.Fatalf("no install: got %q, want empty", got)
+	if got := findWindowsDockerDesktopExe(exists); got != "" {
+		t.Fatalf("injected Desktop = %q", got)
 	}
-	present[`D:\Apps\Docker\Docker\Docker Desktop.exe`] = true
-	if got := findWindowsDockerDesktopExe(env, exists); got != `D:\Apps\Docker\Docker\Docker Desktop.exe` {
+	present[`C:\Program Files\Docker\Docker\resources\bin\docker.exe`] = true
+	present[`C:\Program Files\Docker\Docker\Docker Desktop.exe`] = true
+	if got := findWindowsDockerCLIDir(exists); got != `C:\Program Files\Docker\Docker\resources\bin` {
+		t.Fatalf("CLI = %q", got)
+	}
+	if got := findWindowsDockerDesktopExe(exists); got != `C:\Program Files\Docker\Docker\Docker Desktop.exe` {
 		t.Fatalf("exe = %q", got)
 	}
 }
