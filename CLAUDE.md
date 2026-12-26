@@ -876,7 +876,14 @@ at rest unlocks through it, and it refuses a secret below
 move together; it is pattern-aware but has no dictionary (#1651). The access
 gate (`Unlock`, `VerifyPIN`) still accepts a short PIN.
 `cobrowseprofile.OpenHandle` uses it, so on an enrolled node a persistent
-profile needs the master PIN to be a passphrase. `cobrowseprofile` also holds
+profile needs the master PIN to be a passphrase. `cobrowseprofile.RotateSecret`
+owns a secret change on a vault that seals profiles (`citadel passcode rotate`,
+`Store.ChangePassphrase`, #1649): off a secret below the at-rest threshold it
+replaces the key (`nodevault.Vault.ChangePINRekey`) and re-seals every profile,
+since an old vault copy plus a short PIN can be brute-forced offline; otherwise
+it only re-wraps. The vault header write is the commit point and
+`settleStaged` decides, on the next open or rotation, whether a leftover
+`.rekey` copy was committed. `cobrowseprofile` also holds
 an OS lock (`lockFile`, never unlinked) beside each sealed blob, so two
 processes cannot open one profile. Local mode's saved logins
 (aceteam#13503 S7) use `cobrowseprofile.Store` rooted at `cmd.localStateDir`:
@@ -1296,6 +1303,15 @@ PATCH of a draft release and restates its tag and target: GitHub renames a draft
 whose tag does not exist yet when an update omits `tag_name` (#2009). `windows_sign.py` owns the Authenticode
 signing and verification; the pinned jsign release, required environment and
 failure behavior are in [docs/windows-code-signing.md](docs/windows-code-signing.md).
+
+**Published release check (#2750).** `scripts/release_verify.py live <tag>` is
+the read-only post-publish check: `check_assets` (every archive and setup
+executable against `checksums.txt`), `check_signature` (releasesign verify),
+`check_release_state` (not draft, immutable, Latest when newest),
+`check_formula` (tap version and sha256s, polled with `--formula-attempts`) and
+`check_receipts` (both stage receipts present, bound to this release id, final
+digests equal to the manifest). `fixture <dir> <tag>` runs the same checks on
+local inputs; `scripts/test_release_verify.py` pins the failures.
 
 **Desktop app in the Windows setup.** `windows/installer.nsi` packs
 `citadel-desktop.exe` beside `citadel.exe` when built with `DESKTOP_EXE`, which
@@ -3538,6 +3554,14 @@ the retained signed image on every supervisor start, failed reset
 (`ResetFailedReason`) and disable, and `Remove` unregisters it once the module
 is absent. `WSLHost.HostState` answers from local files first, so a Windows
 worker without the module never starts `wsl.exe`. Linux passes no hooks.
+In NAT mode the guest cannot see the host's LAN, so `cirunner.RefreshWSLEgress`
+pushes the host's on-link prefixes (`HostOnLinkPrefixes`, normalized by
+`NormalizeHostOnLink`) into the distro's `HostOnLinkPath`, which the in-distro
+firewall merges on every application (`cirunner.ReadHostOnLink`, a damaged file
+fails closed), then probes as the CI account. It runs before every supervisor
+start (`WSLHost.Egress`) and every arm (`EgressGuardedClient`); a failure
+refuses the arm. It never touches `.wslconfig` or another distro.
+
 A Windows node is a shared desktop (`ControllerConfig.SharedDesktop`):
 `cirunner.evaluateOwner` refuses the role unless the policy sets a positive
 `guards.owner_active.idle_minutes` and `cirunner.UserIdle` (input idle time
