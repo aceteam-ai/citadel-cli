@@ -3498,12 +3498,16 @@ area before the next JIT can be minted. A failed reset keeps the supervisor
 unready and a visible unreconciled slot. Pilot capacity is one job. The
 heartbeat `ci` block is
 `ciStatusFrom`; `TestCIShapeParity` pins the per-job facts the savings ledger
-consumes. `thermalState.evaluate` owns the thermal guard (the only enforced
-guard so far): a hot reading pauses (no new slot, idle registrations released,
-busy slots finish; never a kill), only consecutive cool readings from the
-sensors that tripped lift it, an absent reading never counts as cool, and a
-`required` guard with no CPU sensor refuses the role. `ReadCPUPackageTemp`
-decides which sysfs sensor is the CPU package. The S0 server has no `paused`
+consumes. `thermalState.evaluate` owns the thermal guard: a hot reading pauses
+(no new slot, idle registrations released as `retired_idle`, busy slots finish;
+never a kill), only consecutive cool readings from the sensors that tripped lift
+it, an absent reading never counts as cool, and a `required` guard with no CPU
+sensor refuses the role. `ReadCPUPackageTemp` decides which sysfs sensor is the
+CPU package. `ownerActiveState.evaluate` owns the idle-only guard
+(`guards.owner_active.idle_minutes`, #2551) with the same pause: it is inert
+where `cirunner.OwnerIdleReader` has no reader (every OS but Windows, the
+dedicated-node case), and on Windows a failed read, including a session 0
+service, pauses rather than counting as idle. The S0 server has no `paused`
 state, so `ciStatusFrom` reports it as draining or disabled with
 `pause_reasons`. Container jobs (`container:`) and `ports:` plus localhost access to
 service containers are not supported by this layout; `docker exec` against a

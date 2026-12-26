@@ -35,8 +35,10 @@ type Policy struct {
 	Guards  string
 	Quirks  string
 	// Thermal is the enforced thermal guard (nil when the policy has none).
-	// The other guards in Guards are carried but not yet enforced.
 	Thermal *ThermalGuard
+	// OwnerActive is the enforced idle-only guard (nil when the policy has
+	// none). The other guards in Guards are carried but not yet enforced.
+	OwnerActive *OwnerActiveGuard
 }
 
 var (
@@ -47,8 +49,8 @@ var (
 )
 
 // Strict wire types make new control-plane policy fields fail closed until
-// the node understands them. Only the thermal guard is enforced so far; the
-// other guards are carried but not acted on.
+// the node understands them. Only the thermal and owner_active guards are
+// enforced so far; the other guards are carried but not acted on.
 type policyWire struct {
 	Role        string      `json:"role"`
 	Enabled     bool        `json:"enabled"`
@@ -147,6 +149,12 @@ func ParsePolicy(config map[string]string) (Policy, error) {
 		t := w.Guards.Thermal
 		p.Thermal = &ThermalGuard{CPUMax: t.CPUMax, CPUResume: t.CPUResume, GPUMax: t.GPUMax, GPUResume: t.GPUResume, Required: t.Required}
 		if err := p.Thermal.validate(); err != nil {
+			return Policy{}, err
+		}
+	}
+	if w.Guards != nil && w.Guards.OwnerActive != nil {
+		p.OwnerActive = &OwnerActiveGuard{IdleMinutes: w.Guards.OwnerActive.IdleMinutes}
+		if err := p.OwnerActive.validate(); err != nil {
 			return Policy{}, err
 		}
 	}
