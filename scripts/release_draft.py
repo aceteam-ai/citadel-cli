@@ -1721,6 +1721,75 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
     print('Apple stage A preflight passed; no draft was changed.')
 
 
+STALE_STAGE_A_SECONDS = 2 * 60 * 60
+STATUS_TAG = re.compile(r'v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}')
+STATUS_STALE_EXIT = 2
+
+
+def draft_stage(release):
+    """Classify a draft by uploaded asset names: no download or verification.
+
+    A stage A receipt counts only with its attestation, because stage B refuses
+    one without the other.
+    """
+    names = {a.get('name') for a in release.get('assets') or ()
+             if isinstance(a, dict) and a.get('state') == 'uploaded'}
+    if 'checksums.txt.sig' in names:
+        return 'signed'
+    if APPLE_RECEIPT in names and APPLE_ATTESTATION in names:
+        return 'stage_a_done'
+    return 'unsigned'
+
+
+def draft_age_seconds(release, now):
+    """Seconds since the forge created the draft, or None when unreadable."""
+    import datetime
+    created = release.get('created_at')
+    if not isinstance(created, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(created.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    age = (now - when).total_seconds()
+    return int(age) if age >= 0 else None
+
+
+def draft_status(runner, *, now=None, out=None):
+    """Report each draft's stage and age; never change anything.
+
+    Returns the tags that have gone STALE_STAGE_A_SECONDS without stage A. A
+    draft whose age cannot be read counts as stale, so a bad timestamp raises
+    the alert instead of hiding a stuck release.
+    """
+    import datetime
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    out = out or sys.stdout
+    stale = []
+    drafts = [r for r in runner.pages('releases')
+              if isinstance(r, dict) and r.get('draft') is True]
+    for release in drafts:
+        # The tag is remote data: print it only in the expected shape.
+        tag = release.get('tag_name')
+        label = tag if isinstance(tag, str) and STATUS_TAG.fullmatch(tag) else '<invalid tag>'
+        stage = draft_stage(release)
+        age = draft_age_seconds(release, now)
+        age_text = 'unknown' if age is None else f'{age // 60}m'
+        late = stage == 'unsigned' and (age is None or age >= STALE_STAGE_A_SECONDS)
+        print(f'draft {label} stage={stage} age={age_text}'
+              + (' STALE_STAGE_A' if late else ''), file=out)
+        if late:
+            stale.append(label)
+    if not drafts:
+        print('no drafts', file=out)
+    if stale:
+        print(f'ALERT: {len(stale)} draft(s) without stage A after '
+              f'{STALE_STAGE_A_SECONDS // 3600} hours', file=out)
+    return stale
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1744,6 +1813,7 @@ def main():
     publication.add_argument('tag')
     cutting = commands.add_parser('cut')
     cutting.add_argument('version')
+    commands.add_parser('status')
     args = parser.parse_args()
     runner = Runner(pathlib.Path(__file__).resolve().parent.parent)
     try:
@@ -1751,6 +1821,8 @@ def main():
             ci_draft(runner, args.commit, args.ci_run, args.run)
         elif args.command == 'cut':
             cut(runner, args.version)
+        elif args.command == 'status':
+            return STATUS_STALE_EXIT if draft_status(runner) else 0
         elif args.command == 'preflight':
             apple_preflight(runner, notary_profile=args.notary_profile)
         elif args.command == 'apple':
