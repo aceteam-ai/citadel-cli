@@ -164,7 +164,8 @@ type CIStatus struct {
 	Provisioning CIProvisioning `json:"provisioning"`
 	Slots        []CISlot       `json:"slots,omitempty"`
 	// PauseReasons names the guards holding the role, with the reading
-	// behind each. Only the thermal guard sets it so far.
+	// behind each: thermal, and owner_active on a node that can read
+	// desktop input (Windows).
 	PauseReasons      []CIPauseReason `json:"pause_reasons,omitempty"`
 	LastJobFinishedAt *time.Time      `json:"last_job_finished_at,omitempty"`
 	// RecentJobs are the last finished jobs (bounded). A job stays listed

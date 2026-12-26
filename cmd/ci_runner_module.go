@@ -390,6 +390,7 @@ func startCIRunnerController(ctx context.Context, client *redisapi.Client, nodeI
 		Provisioning:     ciProvisionStateFn,
 		SessionsDeclared: ciSessionsDeclared,
 		Temperatures:     ciTemperatures,
+		OwnerIdle:        cirunner.OwnerIdleReader(),
 		Reimage:          reimage,
 		Remove:           remove,
 		OS:               osName,

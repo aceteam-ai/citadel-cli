@@ -116,6 +116,11 @@ type ControllerConfig struct {
 	// once per pass, only when the policy has a thermal guard, and need only
 	// sample the sensors whose max is set. Nil reads as no sensor at all.
 	Temperatures func(ThermalGuard) ThermalReading
+	// OwnerIdle reports how long the person at this desktop has given no
+	// input. It is read once per pass, only when the policy has an
+	// owner_active guard. Nil means this node has no input reader (a headless
+	// dedicated node), which leaves the guard inert; an error pauses the role.
+	OwnerIdle func() (time.Duration, error)
 	// Reimage, when set, replaces the whole slot runtime with a fresh copy of
 	// its signed image and starts the supervisor in it (a WSL2 distro on
 	// Windows). The controller calls it when the supervisor is down (its
@@ -165,6 +170,7 @@ type Controller struct {
 	tickMu            sync.Mutex
 	disabledResetDone bool
 	thermal           thermalState
+	ownerActive       ownerActiveState
 	// removed records a successful Remove for the current absence.
 	removed bool
 	// nextReimage holds back a Reimage after one failed.
@@ -390,6 +396,17 @@ func (c *Controller) Tick(ctx context.Context) {
 	} else {
 		c.thermal = thermalState{}
 	}
+	var pauses []PauseReason
+	if thermal.paused {
+		pauses = append(pauses, *thermal.reason)
+	}
+	if want {
+		if paused, reason := c.ownerActive.evaluate(pol.OwnerActive, c.cfg.OwnerIdle, c.cfg.Now()); paused {
+			pauses = append(pauses, *reason)
+		}
+	} else {
+		c.ownerActive = ownerActiveState{}
+	}
 	if want {
 		c.disabledResetDone = false
 	}
@@ -473,15 +490,16 @@ func (c *Controller) Tick(ctx context.Context) {
 		return
 	}
 
-	if thermal.paused {
+	if len(pauses) > 0 {
 		// Refuse, not kill: busy slots finish; idle registrations go back.
+		// retired_idle is the broker's reason for that (it accepts no other).
 		for _, s := range st.Slots {
 			if s.StartedAt == nil && s.State != SlotDraining {
-				c.retireOne(ctx, s, "thermal_pause")
+				c.retireOne(ctx, s, "retired_idle")
 			}
 		}
 		snap.State = StatePaused
-		snap.PauseReasons = []PauseReason{*thermal.reason}
+		snap.PauseReasons = pauses
 		c.publish(c.withJobs(snap))
 		return
 	}
