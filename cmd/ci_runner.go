@@ -39,6 +39,7 @@ var (
 	ciRunnerMaxSlots   int
 	ciRunnerSlotsRoot  string
 	ciRunnerCIUser     string
+	ciRunnerHostOnLink string
 	ciRunnerJSON       bool
 	ciRootfsPath       string
 	ciChecksumsPath    string
@@ -103,6 +104,11 @@ var ciRunnerFirewallApplyCmd = &cobra.Command{
 	Short: "Apply the CI account's egress confinement (root; run by the supervisor unit before start)",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("host-onlink") {
+			if err := setCIHostOnLink(ciRunnerHostOnLink); err != nil {
+				return err
+			}
+		}
 		return applyCIFirewall(ciRunnerCIUser)
 	},
 }
@@ -170,6 +176,8 @@ func init() {
 	ciRunnerProvisionCmd.Flags().StringVar(&ciSignaturePath, "signature", "", "release checksums.txt.sig")
 	ciRunnerProvisionCmd.Flags().StringVar(&ciReleaseTag, "release-tag", "", "release tag bound to the signed checksum file")
 	ciRunnerFirewallApplyCmd.Flags().StringVar(&ciRunnerCIUser, "ci-user", ciRunnerAccount, "the CI account to confine")
+	ciRunnerFirewallApplyCmd.Flags().StringVar(&ciRunnerHostOnLink, "host-onlink", "", "comma separated host on-link prefixes to persist and block (set by a Windows host for its WSL2 distro)")
+	_ = ciRunnerFirewallApplyCmd.Flags().MarkHidden("host-onlink")
 	ciRunnerStatusCmd.Flags().BoolVar(&ciRunnerJSON, "json", false, "print the raw supervisor status")
 }
 

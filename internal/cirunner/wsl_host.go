@@ -43,6 +43,10 @@ type WSLHost struct {
 	// StartSupervisor launches the supervisor inside the freshly imported
 	// distro and returns its handle.
 	StartSupervisor func() (WSLSupervisor, error)
+	// Egress, when set, imports the host's on-link prefixes into the fresh
+	// distro's firewall and proves confinement before the supervisor starts.
+	// A failure leaves the supervisor down, so no slot is armed.
+	Egress func() error
 	// MinRestart refuses to relaunch a supervisor that exited sooner than
 	// this after its start, so a crashing image backs off instead of being
 	// re-imported every pass.
@@ -264,6 +268,11 @@ func (h *WSLHost) Reimage(ctx context.Context, reason string) error {
 	}
 	if err := provision(h.Runner, p); err != nil {
 		return fmt.Errorf("import the signed CI image: %w", err)
+	}
+	if h.Egress != nil {
+		if err := h.Egress(); err != nil {
+			return fmt.Errorf("confine the CI distro: %w", err)
+		}
 	}
 	if h.StartSupervisor == nil {
 		return errors.New("no CI supervisor launcher")
