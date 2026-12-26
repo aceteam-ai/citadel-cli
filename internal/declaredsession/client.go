@@ -133,6 +133,7 @@ func (c *Client) Attach(ctx context.Context, opts AttachOptions) (*Attachment, e
 	request := frame("attach")
 	request.Incarnation, request.ReadOnly, request.TakeControl = c.hello.Incarnation, opts.ReadOnly, opts.TakeControl
 	request.Cols, request.Rows = opts.Cols, opts.Rows
+	request.Web = opts.Web
 	if c.framed.write(ctx, request) != nil {
 		return nil, ErrProtocol
 	}
