@@ -135,6 +135,11 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isHousekeepingReadOnlyCommand(cmd) {
 			return
 		}
+		// The extraction plan only reads the tree it is given: no node startup,
+		// no update check, nothing written. Profile admission stays above it.
+		if isExtractPlanCommand(cmd) {
+			return
+		}
 		// Explicit owner-only seat metadata and the read-only harness listing
 		// must not bootstrap CA trust, read device credentials, repair an update
 		// or start the updater/logging. This follows profile admission so HPC's
