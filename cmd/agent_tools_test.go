@@ -15,10 +15,48 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
+
+func TestControlResubscribeRequiresRestartAfterIdentityChange(t *testing.T) {
+	const orgID = "fixture-org"
+	oldQueue := nodeQueueName(orgID, "1001")
+	source := worker.NewAPISource(worker.APISourceConfig{
+		PinnedQueue: oldQueue,
+		QueueNames:  []string{oldQueue},
+		LogFn:       func(string, string) {},
+	})
+	state := worker.NewWorkerState()
+	state.SetQueues(source.QueueNames())
+	state.SetPerNodeQueue(oldQueue)
+	previous := getResubscribeNodeID
+	getResubscribeNodeID = func(context.Context) string { return "2002" }
+	t.Cleanup(func() { getResubscribeNodeID = previous })
+
+	result, err := buildAgentProviders(context.Background(), agentProviderDeps{
+		state:           state,
+		source:          source,
+		headscaleNodeID: "1001",
+		role:            config.WorkerRoleControl,
+		deviceConfig:    &DeviceConfig{OrgID: orgID},
+	}).Resubscribe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := result.(map[string]any)
+	if !ok || got["ok"] != false || got["restart_required"] != true {
+		t.Fatalf("resubscribe result = %#v, want restart required", result)
+	}
+	if queues := source.QueueNames(); len(queues) != 1 || queues[0] != oldQueue {
+		t.Fatalf("pinned source queues changed: %v", queues)
+	}
+	if snapshot := state.Snapshot(); snapshot.PerNodeQueue != oldQueue || len(snapshot.Queues) != 1 || snapshot.Queues[0] != oldQueue {
+		t.Fatalf("worker state changed: %+v", snapshot)
+	}
+}
 
 func TestAgentDoctorHealthy(t *testing.T) {
 	s := worker.NewWorkerState()

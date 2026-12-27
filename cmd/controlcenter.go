@@ -2421,10 +2421,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	}
 	// The TUI starts this worker from ccOnNetworkConnect after a successful
 	// connect. Refuse a control source if that connection has since gone away.
-	if role == config.WorkerRoleControl && !network.IsGlobalConnected() {
-		return fmt.Errorf("control worker network unavailable; refusing shared queue fallback")
-	}
-	controlNodeID, err := controlWorkerIdentity(ctx, role, deviceConfig)
+	controlNodeID, err := controlCenterWorkerIdentity(ctx, role, deviceConfig, network.IsGlobalConnected, controlWorkerIdentity)
 	if err != nil {
 		return err
 	}

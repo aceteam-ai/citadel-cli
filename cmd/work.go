@@ -1959,6 +1959,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		source:                 source,
 		nodeName:               nodeName,
 		headscaleNodeID:        headscaleNodeID,
+		role:                   role,
 		baseURL:                baseURL,
 		deviceConfig:           deviceConfig,
 		agentsProbe:            agentsProbeSvc,

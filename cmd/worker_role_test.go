@@ -224,6 +224,22 @@ func TestControlWorkerConnectBeforeIdentity(t *testing.T) {
 	}
 }
 
+func TestControlCenterDisconnectedBeforeIdentity(t *testing.T) {
+	identityCalls := 0
+	identity := func(context.Context, config.WorkerRole, *DeviceConfig) (string, error) {
+		identityCalls++
+		return "1001", nil
+	}
+	id, err := controlCenterWorkerIdentity(context.Background(), config.WorkerRoleControl, &DeviceConfig{OrgID: "fixture-org"}, func() bool { return false }, identity)
+	if err == nil || id != "" || identityCalls != 0 {
+		t.Fatalf("disconnected control worker selected identity: id=%q err=%v calls=%d", id, err, identityCalls)
+	}
+	id, err = controlCenterWorkerIdentity(context.Background(), config.WorkerRoleControl, &DeviceConfig{OrgID: "fixture-org"}, func() bool { return true }, identity)
+	if err != nil || id != "1001" || identityCalls != 1 {
+		t.Fatalf("connected control worker identity: id=%q err=%v calls=%d", id, err, identityCalls)
+	}
+}
+
 func TestRunWorkControlPreflightBeforeJobSources(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "work.go", nil, 0)
 	if err != nil {
