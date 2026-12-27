@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -153,7 +154,34 @@ func (f *fixture) start(t testing.TB, cfg Config) (stop func() error) {
 // nothing when the test passes. These tests start real child processes and
 // file tailers, and a loaded CI runner missed the original 5-20 s ceilings
 // (#2469). No caller uses waitFor to assert that something does not happen.
-const waitForCeilingScale = 4
+// resolveWaitForCeilingScale decides the value; it is read once per run.
+var waitForCeilingScale = resolveWaitForCeilingScale(os.Getenv)
+
+const (
+	// waitForCeilingScaleEnv overrides the scale with a whole number from 1
+	// to maxWaitForCeilingScale.
+	waitForCeilingScaleEnv   = "CITADEL_TEST_WAIT_SCALE"
+	ciWaitForCeilingScale    = 4
+	localWaitForCeilingScale = 1
+	maxWaitForCeilingScale   = 20
+)
+
+// resolveWaitForCeilingScale keeps local runs on the tight ceilings and
+// stretches them only where CI is set, unless waitForCeilingScaleEnv names a
+// scale. A malformed or out-of-range override is ignored rather than trusted,
+// so a typo can neither zero every ceiling nor push a failing run past the
+// package test timeout.
+func resolveWaitForCeilingScale(getenv func(string) string) time.Duration {
+	if v := strings.TrimSpace(getenv(waitForCeilingScaleEnv)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= maxWaitForCeilingScale {
+			return time.Duration(n)
+		}
+	}
+	if getenv("CI") != "" {
+		return ciWaitForCeilingScale
+	}
+	return localWaitForCeilingScale
+}
 
 func waitFor(t testing.TB, limit time.Duration, what string, ok func() bool) {
 	t.Helper()
