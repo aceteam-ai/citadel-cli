@@ -118,7 +118,7 @@ run_tauri_build() {
   fi
   (
     cd "$repo_root/desktop"
-    npm run tauri -- build --target "$target" --bundles dmg --no-sign --ci "${release_config[@]}"
+    npm run tauri -- build --target "$target" --bundles app,dmg --no-sign --ci "${release_config[@]}"
   )
 }
 
