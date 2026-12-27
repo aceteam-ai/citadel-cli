@@ -43,7 +43,7 @@ func request(message string) SendRequest {
 func TestSendSubmitsOnceThroughBracketedPaste(t *testing.T) {
 	f := newFakeTmux()
 	s, audit := newService(t, f)
-	message := sentinel + "\nsecond line"
+	message := sentinel + "\tsecond field"
 	got := s.Send(context.Background(), request(message))
 	if got.Status != StatusSubmitted {
 		t.Fatalf("status %+v, want submitted", got)
@@ -225,6 +225,33 @@ func TestSendNoEnterWhenPasteVerificationFails(t *testing.T) {
 	}
 }
 
+func TestSendRefusesLFBeforeAnyTmuxCallAndWithoutARecord(t *testing.T) {
+	f := newFakeTmux()
+	s, _ := newService(t, f)
+	got := s.Send(context.Background(), request(sentinel+"\nsecond line"))
+	if got.Status != StatusRejected || got.Reason != ReasonMultilineUnsupported {
+		t.Fatalf("got %+v", got)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("tmux touched for a multi-line message: %v", f.commands())
+	}
+	if _, ok, err := s.Ledger.Lookup("offer-1"); ok || err != nil {
+		t.Fatalf("refusal left a ledger record: %v %v", ok, err)
+	}
+}
+
+func TestSendKeyPressAfterEnterIsUnknown(t *testing.T) {
+	f := newFakeTmux()
+	f.onEnter = func(f *fakeTmux) { f.activity = []int64{clock.Unix()} }
+	s, _ := newService(t, f)
+	if got := s.Send(context.Background(), request(sentinel)); got.Status != StatusUnknown {
+		t.Fatalf("got %+v, want submission_unknown", got)
+	}
+	if entry, ok, _ := s.Ledger.Lookup("offer-1"); !ok || entry.Status != StatusUnknown {
+		t.Fatalf("ledger %+v %v", entry, ok)
+	}
+}
+
 func TestSendUnconsumedEnterIsUnknown(t *testing.T) {
 	f := newFakeTmux()
 	f.ignoreEnter = true
@@ -330,6 +357,59 @@ func TestCaptureSecretAcrossTheCutIsNeverPartlyExposed(t *testing.T) {
 	}
 	if strings.Contains(got.Tail, "BBBB") {
 		t.Fatalf("partial secret in tail %q", got.Tail)
+	}
+}
+
+// A secret wrapped across the top edge shows only its tail on screen, which no
+// pattern recognizes. The history read joins it whole, so it is scrubbed, and
+// the history lines themselves never leave the node.
+func TestCaptureScrubsASecretWrappedAcrossTheTopEdge(t *testing.T) {
+	f := newFakeTmux()
+	key := "ghp_" + strings.Repeat("C", 30) + "wxyzQR"
+	visible := "wxyzQR rest of the line\nlater output\n" + rule + "\n> \n" + rule + "\n"
+	f.panes["%7"].screen = visible
+	f.panes["%7"].extended = "older history line\nexport TOKEN=" + key + " rest of the line\nlater output\n" + rule + "\n> \n" + rule + "\n"
+	s, _ := newService(t, f)
+	got, err := s.Capture(context.Background(), "%7", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got.Tail, "wxyzQR") || strings.Contains(got.Tail, "CCCC") {
+		t.Fatalf("wrapped secret escaped: %q", got.Tail)
+	}
+	if strings.Contains(got.Tail, "older history") || strings.Contains(got.Tail, "export TOKEN") {
+		t.Fatalf("history returned: %q", got.Tail)
+	}
+	if !strings.HasPrefix(got.Tail, "[REDACTED] rest of the line\nlater output\n") {
+		t.Fatalf("tail %q", got.Tail)
+	}
+	var history bool
+	for _, call := range f.calls {
+		if call[0] == "capture-pane" && slices.Contains(call, "-S") && slices.Contains(call, "-J") {
+			history = true
+		}
+	}
+	if !history {
+		t.Fatalf("capture read no history: %v", f.calls)
+	}
+}
+
+func TestScrubVisibleKeepsOnlyTheVisibleLines(t *testing.T) {
+	for _, tc := range []struct{ extended, visible, want string }{
+		{"h1\nh2\nv1\nv2", "v1\nv2", "v1\nv2"},
+		{"v1", "v1", "v1"},
+		{"h1\nv1", "", ""},
+		// The screen starts inside a wrapped line: only its visible suffix.
+		{"h1\nhistory-part visible-part\nv2", "visible-part\nv2", "visible-part\nv2"},
+		// The reads disagree: the whole top line is kept.
+		{"h1\nchanged line\nv2", "other\nv2", "changed line\nv2"},
+	} {
+		if got := scrubVisible(tc.extended, tc.visible); got != tc.want {
+			t.Fatalf("scrubVisible(%q, %q) = %q, want %q", tc.extended, tc.visible, got, tc.want)
+		}
+	}
+	if got := scrubVisible("h1 pass-1\nv1 pass-1", "v1 pass-1", "pass-1"); got != "v1 [REDACTED]" {
+		t.Fatalf("got %q", got)
 	}
 }
 

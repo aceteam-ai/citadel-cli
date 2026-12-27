@@ -3,6 +3,7 @@ package laneop
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -22,12 +23,17 @@ type fakeTmux struct {
 	ignoreEnter bool
 	// onPaste runs after a paste lands, for races such as a key press.
 	onPaste func(*fakeTmux)
+	// onEnter runs after an Enter lands, for a key press racing the submit.
+	onEnter func(*fakeTmux)
 }
 
 type fakePane struct {
-	session  string
-	draft    string
-	screen   string // when set, overrides the rendered input box
+	session string
+	draft   string
+	screen  string // when set, overrides the rendered input box
+	// extended, when set, is what a capture reading history (-S) returns:
+	// history lines above the screen, with a wrapped top line joined.
+	extended string
 	dialog   bool
 	busy     bool
 	inMode   bool
@@ -119,6 +125,9 @@ func (f *fakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte
 		if err != nil {
 			return nil, err
 		}
+		if p.extended != "" && slices.Contains(args, "-S") {
+			return []byte(p.extended), nil
+		}
 		return []byte(p.render()), nil
 	case "list-clients":
 		var out []string
@@ -155,6 +164,9 @@ func (f *fakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte
 		if !f.ignoreEnter {
 			p.submits = append(p.submits, p.draft)
 			p.draft = ""
+		}
+		if f.onEnter != nil {
+			f.onEnter(f)
 		}
 		return nil, nil
 	}
