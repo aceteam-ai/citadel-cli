@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -132,7 +133,7 @@ func TestSetupPagePostureRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *p != (config.Permissions{CobrowsePublicOnly: true, SetupPosture: config.SetupPostureCobrowseOnly}) || config.LoadMeeting(f.meetingDir).MeetingEnabled {
+	if !reflect.DeepEqual(*p, config.Permissions{CobrowsePublicOnly: true, SetupPosture: config.SetupPostureCobrowseOnly}) || config.LoadMeeting(f.meetingDir).MeetingEnabled {
 		t.Fatalf("the retry must write the full posture: %+v", p)
 	}
 	if st := f.enrollState(&seen); st.PostureRetry || !st.WorkerOffer || st.Posture != setupPostureCopy {

@@ -56,26 +56,25 @@ func saveNodePermissions(p *config.Permissions) error {
 // setup-posture disable' clears it (citadel-cli#1867 C5), so a struct loaded
 // before a setup-page connect cannot drop it.
 func savePermissionsChecked(dir string, p *config.Permissions) error {
-	cur, err := config.LoadPermissionsStrict(dir)
+	_, err := config.UpdatePermissions(dir, func(cur *config.Permissions) error {
+		next := *p
+		next.CobrowsePublicOnly = cur.CobrowsePublicOnly
+		next.SetupPosture = cur.SetupPosture
+		// The whole-policy UI never edits these local settings or deadlines.
+		next.Harness = cur.Harness
+		next.Streams = cur.Streams
+		next.ComputerUse = cur.ComputerUse
+		next.WorkspaceUncappedDisk = cur.WorkspaceUncappedDisk
+		next.Browser = cur.Browser
+		next.ContainerHost = cur.ContainerHost
+		next.ExpiresAt = cur.ExpiresAt
+		*cur = next
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("the node permissions file must be readable before it can be changed: %w", err)
 	}
-	next := *p
-	next.CobrowsePublicOnly = cur.CobrowsePublicOnly
-	next.SetupPosture = cur.SetupPosture
-	// The existing whole-policy UI does not edit the local harness setting.
-	// A stale snapshot must not enable it or undo a later local disable.
-	next.Harness = cur.Harness
-	// Likewise for Streams: only `citadel permission streams` changes it.
-	next.Streams = cur.Streams
-	// And for ComputerUse: only `citadel permission computer-use` changes it.
-	next.ComputerUse = cur.ComputerUse
-	// And for WorkspaceUncappedDisk: only its own local command changes it.
-	next.WorkspaceUncappedDisk = cur.WorkspaceUncappedDisk
-	next.Browser = cur.Browser
-	next.ContainerHost = cur.ContainerHost
-	next.ExpiresAt = cur.ExpiresAt
-	return config.SavePermissions(dir, &next)
+	return nil
 }
 
 // toggleNodePermission sets one Built-in Services toggle against the file as

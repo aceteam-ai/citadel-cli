@@ -91,6 +91,49 @@ func TestPermissionExpiryReplacementAndDisable(t *testing.T) {
 	}
 }
 
+func TestPermissionExpirySweepWaitsForRenewal(t *testing.T) {
+	dir := t.TempDir()
+	oldDeadline := time.Now().Add(-time.Hour)
+	newDeadline := time.Now().Add(time.Hour)
+	p := DefaultPermissions()
+	if err := p.SetSurface("shell", true, &oldDeadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := SavePermissions(dir, p); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	updated := make(chan error, 1)
+	go func() {
+		_, err := UpdatePermissions(dir, func(p *Permissions) error {
+			close(entered)
+			<-release
+			return p.SetSurface("shell", true, &newDeadline)
+		})
+		updated <- err
+	}()
+	<-entered
+	swept := make(chan error, 1)
+	go func() { swept <- RevertExpiredPermissions(dir, time.Now()) }()
+	select {
+	case err := <-swept:
+		close(release)
+		<-updated
+		t.Fatalf("sweep did not wait for the renewal transaction: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-swept; err != nil {
+		t.Fatal(err)
+	}
+	if p := LoadPermissions(dir); !p.Shell || !p.ExpiresAt["shell"].Equal(newDeadline) {
+		t.Fatal("expiry sweep overwrote renewal")
+	}
+}
+
 func TestPermissionExpiryWatcherAuditsAndPersists(t *testing.T) {
 	dir := t.TempDir()
 	p := DefaultPermissions()
@@ -139,6 +182,16 @@ func TestPermissionExpiryLegacyBrowserInheritsDesktopDeadline(t *testing.T) {
 	p, err := LoadPermissionsStrict(dir)
 	if err != nil || p.Desktop || p.Browser {
 		t.Fatalf("expired legacy desktop grant became a browser grant: %+v %v", p, err)
+	}
+	// A separately supplied Browser deadline must never be extended by the
+	// Desktop compatibility fallback, including an already-expired deadline.
+	data = "desktop: true\nexpires_at:\n  desktop: 2035-01-01T00:00:00Z\n  browser: 2020-01-01T00:00:00Z\n"
+	if err := os.WriteFile(filepath.Join(dir, permissionsFile), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err = LoadPermissionsStrict(dir)
+	if err != nil || !p.Desktop || p.Browser {
+		t.Fatalf("legacy fallback extended Browser expiry: %+v %v", p, err)
 	}
 }
 

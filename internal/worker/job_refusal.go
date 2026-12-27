@@ -75,7 +75,7 @@ func (g *registrationRefusals) RefusalFor(jobType string) *jobs.ShellRefusal {
 		if jobType == JobTypeCobrowseSession && o.SetupPostureEnabled != nil && o.SetupPostureEnabled() {
 			return nil
 		}
-		if o.DesktopEnabled == nil || !o.DesktopEnabled() {
+		if !browserPermissionEnabled(o) {
 			return legacyPermissionRefusal(jobType)
 		}
 	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileWriteChunk, JobTypeMeetingJoin:

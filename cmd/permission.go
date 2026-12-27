@@ -93,6 +93,10 @@ func runPermissionStatus(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(cmd.OutOrStdout(), "Computer use: %s (local setting)\n", enabledLabel(perms.ComputerUse))
 	fmt.Fprintf(cmd.OutOrStdout(), "Workspaces with no disk limit: %s (local setting)\n", enabledLabel(perms.WorkspaceUncappedDisk))
 	fmt.Fprintf(cmd.OutOrStdout(), "Files: %s\n", enabledLabel(perms.Files))
+	fmt.Fprintf(cmd.OutOrStdout(), "Browser: %s\n", enabledLabel(perms.Browser))
+	fmt.Fprintf(cmd.OutOrStdout(), "Desktop: %s\n", enabledLabel(perms.Desktop))
+	fmt.Fprintf(cmd.OutOrStdout(), "Console: %s\n", enabledLabel(perms.Console))
+	fmt.Fprintf(cmd.OutOrStdout(), "Container host: %s\n", enabledLabel(perms.ContainerHost))
 	for _, surface := range []string{"browser", "desktop", "console", "container_host", "files", "shell"} {
 		if deadline, ok := perms.ExpiresAt[surface]; ok {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s expires at: %s (node clock)\n", surface, deadline.Format(time.RFC3339))

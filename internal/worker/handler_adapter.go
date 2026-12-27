@@ -82,15 +82,14 @@ func newDesktopLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, ena
 // their gates pass. A variable so tests can stand in for a Windows console.
 var desktopReachable = session.CheckDesktopReachable
 
-// newBrowserLegacyHandlerAdapter applies the live desktop permission and node
+// newBrowserLegacyHandlerAdapter applies the live browser permission and node
 // passcode to dispatched browser jobs. A locally enrolled setup-page posture
 // grants only the session job; its public-only egress guard remains mandatory.
 func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opts LegacyHandlerOpts) *LegacyHandlerAdapter {
 	setupSession := func() bool {
 		return jobType == JobTypeCobrowseSession && opts.SetupPostureEnabled != nil && opts.SetupPostureEnabled()
 	}
-	desktopEnabled := func() bool { return opts.DesktopEnabled != nil && opts.DesktopEnabled() }
-	a := newGatedLegacyHandlerAdapter(jobType, handler, func() bool { return setupSession() || desktopEnabled() })
+	a := newGatedLegacyHandlerAdapter(jobType, handler, func() bool { return setupSession() || browserPermissionEnabled(opts) })
 	passcode := jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle}
 	a.passcodeGate = func(presented string) error {
 		if setupSession() {
@@ -105,6 +104,14 @@ func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opt
 		return nil
 	}
 	return a
+}
+
+func browserPermissionEnabled(opts LegacyHandlerOpts) bool {
+	if opts.BrowserEnabled != nil {
+		return opts.BrowserEnabled()
+	}
+	// Compatibility for embedders that have not supplied the Browser source.
+	return opts.DesktopEnabled != nil && opts.DesktopEnabled()
 }
 
 // NewLegacyHandlerAdapter creates an adapter for an existing job handler.
@@ -400,6 +407,9 @@ type LegacyHandlerOpts struct {
 	// desktop handlers stay registered behind a per-dispatch fail-closed gate so
 	// APPLY_DEVICE_CONFIG changes take effect without restarting the worker.
 	DesktopEnabled func() bool
+	// BrowserEnabled reads the isolated-browser grant, including its deadline.
+	// Nil retains the legacy Desktop source for existing embedders.
+	BrowserEnabled func() bool
 	// DesktopPasscodeState reads the node's passcode state once per desktop job
 	// (jobs.DesktopGate.Load). It must return an error, never Set=false, when the
 	// state cannot be read. Required whenever desktop handlers are registered:
@@ -798,7 +808,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}),
 		&CobrowseTaskHandler{
 			orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID,
-			desktopEnabled: opts.DesktopEnabled,
+			desktopEnabled: func() bool { return browserPermissionEnabled(opts) },
 			passcode:       jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle},
 		}, refusals)
 }

@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -55,6 +56,16 @@ func lockPermissions(dir string) (*worklock.Lock, error) {
 	// store returns an error; the worker retries on its next tick.
 	path := filepath.Join(dir, "permissions.lock")
 	lock, err := worklock.AcquireFile(path, "", nil)
+	// A sweep and an interactive enable can arrive together. Briefly wait for
+	// the current atomic writer rather than dropping a valid renewal.
+	for attempts := 0; err != nil && attempts < 25; attempts++ {
+		var busy *worklock.ErrAlreadyRunning
+		if !errors.As(err, &busy) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+		lock, err = worklock.AcquireFile(path, "", nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -135,8 +146,8 @@ func WatchPermissionExpiries(ctx context.Context, dir string) {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
-			if err := RevertExpiredPermissions(dir, now); err != nil {
+		case <-ticker.C:
+			if err := RevertExpiredPermissions(dir, time.Now()); err != nil {
 				log.Printf("[permission] expiry sweep failed: %v", err)
 			}
 		}

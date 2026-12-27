@@ -54,7 +54,7 @@ type Permissions struct {
 
 	Console     bool `yaml:"console" json:"console"`                               // Terminal WebSocket access (default-deny, opt-in)
 	Desktop     bool `yaml:"desktop" json:"desktop"`                               // VNC, screenshots, actions (default-deny, opt-in)
-	Browser     bool `yaml:"browser" json:"browser"`                               // Isolated browser; routing is separate from expiry policy
+	Browser     bool `yaml:"browser" json:"browser"`                               // Isolated browser access
 	Files       bool `yaml:"files" json:"files"`                                   // File browser API (default-deny, opt-in)
 	Services    bool `yaml:"services" json:"services"`                             // Service list/management (default-on, opt-out)
 	SSH         bool `yaml:"ssh" json:"ssh"`                                       // SSH authorized_keys sync (default-on, opt-out)
@@ -201,15 +201,14 @@ func loadPermissionsRaw(configDir string) (*Permissions, error) {
 	}
 	// Preserve the legacy isolated-browser grant while the Browser surface is
 	// introduced separately. Its inherited deadline must follow Desktop too.
-	var presence struct {
-		Browser *bool `yaml:"browser"`
-	}
+	var presence map[string]yaml.Node
 	if err := yaml.Unmarshal(data, &presence); err != nil {
 		return nil, fmt.Errorf("parse browser permission: %w", err)
 	}
-	if presence.Browser == nil {
+	if _, present := presence["browser"]; !present {
 		p.Browser = p.Desktop
-		if deadline, ok := p.ExpiresAt["desktop"]; ok {
+		_, browserDeadlinePresent := p.ExpiresAt["browser"]
+		if deadline, ok := p.ExpiresAt["desktop"]; ok && !browserDeadlinePresent {
 			p.ExpiresAt["browser"] = deadline
 		}
 	}
