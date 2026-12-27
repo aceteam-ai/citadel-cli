@@ -25,8 +25,12 @@ type WorktreeEvidence struct {
 
 // InspectWorktree inspects only an explicitly supplied top-level worktree. It
 // neither contacts a remote nor removes files. Any failure returns no evidence.
-// The bounded Git calls disable prompts, inherited Git settings, fsmonitor and
-// optional locks. Callers must not treat this as cleanup authorization.
+// The bounded Git calls disable prompts, system and global Git config,
+// fsmonitor and optional locks. Repository-local config is still read, so
+// git status can run that repository's (or a submodule's) clean and process
+// filter drivers. With no global config there is no safe.directory exemption,
+// so Git's ownership check limits that to repositories the caller owns.
+// Callers must not treat this as cleanup authorization.
 func InspectWorktree(ctx context.Context, path string) (WorktreeEvidence, error) {
 	if ctx == nil || path == "" || !filepath.IsAbs(path) {
 		return WorktreeEvidence{}, ErrWorktreeInspect
@@ -37,8 +41,14 @@ func InspectWorktree(ctx context.Context, path string) (WorktreeEvidence, error)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	// Git reports the top level with symlinks resolved, so compare it with the
+	// resolved path: a worktree under a symlinked parent is still top level.
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return WorktreeEvidence{}, ErrWorktreeInspect
+	}
 	root, err := gitRead(ctx, path, 4096, "rev-parse", "--show-toplevel")
-	if err != nil || strings.TrimSpace(root) != filepath.Clean(path) {
+	if err != nil || strings.TrimSpace(root) != resolved {
 		return WorktreeEvidence{}, ErrWorktreeInspect
 	}
 	inside, err := gitRead(ctx, path, 16, "rev-parse", "--is-inside-work-tree")
