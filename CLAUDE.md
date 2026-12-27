@@ -61,6 +61,10 @@ seat-registry boundary and focused tests.
 `seatCLIHoldReasons` keeps probe/admission holds explicit: initial seat identity
 is the local directory, not proof of a unique vendor account. A saved digest
 cannot clear the current Codex unknown-identity hold.
+`harnessseat.AdoptDefaultSeat` permits only an explicit, terminal-guarded
+Codex default-home binding. It checks the existing private directory without
+opening vendor files and saves a disabled, unknown-auth declaration. Other
+default homes, probes and launch admission remain unwired.
 
 `harnessseat.reconcileProbeObservation` owns the internal, unwired status-result
 metadata handoff: exact identity and snapshot fencing, salted account binding,
