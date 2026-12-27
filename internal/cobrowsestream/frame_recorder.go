@@ -29,6 +29,14 @@ type FrameRecorder struct {
 	openedAt  time.Time
 }
 
+// RequestPause synchronously prevents any further held frame from reaching
+// the encoder. The capture worker completes the segment and timeline pause.
+func (r *FrameRecorder) RequestPause() {
+	if r != nil {
+		r.hold.pauseRequested.Store(true)
+	}
+}
+
 func NewFrameRecorder(ctx context.Context, artifacts *RecordingArtifacts, start time.Time, duration time.Duration, byteCap int64) (*FrameRecorder, error) {
 	if ctx == nil || artifacts == nil || start.IsZero() || duration < time.Second || duration > maxRecordingDuration || byteCap <= 0 || byteCap > maxRecordingBytes {
 		return nil, fmt.Errorf("invalid recorder budget")

@@ -1089,6 +1089,10 @@ func (m *CobrowseSessionManager) Handoff(id string) (CobrowseSessionStatus, erro
 		return CobrowseSessionStatus{}, ErrNotStarted
 	}
 	s.explicitHandoff = true
+	if l := s.recordingDriver; l != nil {
+		s.recordingDriver = nil
+		l.revokeLocked()
+	}
 	w := s.effectWatcher
 	s.mu.Unlock()
 	if w != nil {

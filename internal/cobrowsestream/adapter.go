@@ -101,8 +101,9 @@ func (s managerSession) MarkDetached(id string) bool { return s.m.MarkDetached(i
 func (s managerSession) StageFile(id, name string, data []byte) (platform.StagedFile, error) {
 	return s.m.StageFile(id, name, data)
 }
-func (s managerSession) CanStageFile(id string) bool     { return s.m.CanStageFile(id) }
-func (s managerSession) ViewerHasControl(id string) bool { return s.m.ViewerHasControl(id) }
+func (s managerSession) CanStageFile(id string) bool      { return s.m.CanStageFile(id) }
+func (s managerSession) ViewerHasControl(id string) bool  { return s.m.ViewerHasControl(id) }
+func (s managerSession) PauseRecordingForInput(id string) { s.m.PauseRecordingForInput(id) }
 
 // LastActionAt implements SessionActivity. The manager records when the agent
 // last ran an action on the session, so every wrapper (target, file attach and

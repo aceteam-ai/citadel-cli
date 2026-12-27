@@ -36,6 +36,9 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 	source := &FrameCapture{recorder: recorder, allowedOrigin: allowedOrigin, cancel: cancel, done: make(chan struct{})}
 	frameFailure := make(chan error, 1)
 	cdp, err := dialCDPURL(targetURL, func(frame screencastFrame) {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := source.checkOrigin(); err != nil {
 			select {
 			case frameFailure <- err:
@@ -55,6 +58,10 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		return nil, fmt.Errorf("attach recorder CDP: %w", err)
 	}
 	source.cdp = cdp
+	if ctx.Err() != nil {
+		cdp.Close()
+		return nil, fmt.Errorf("recording driver revoked")
+	}
 	if err := source.checkGate(); err != nil {
 		cancel()
 		cdp.Close()
@@ -64,6 +71,10 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		cancel()
 		cdp.Close()
 		return nil, fmt.Errorf("start recorder screencast: %w", err)
+	}
+	if ctx.Err() != nil {
+		cdp.Close()
+		return nil, fmt.Errorf("recording driver revoked")
 	}
 	go source.run(ctx, frameFailure)
 	return source, nil
