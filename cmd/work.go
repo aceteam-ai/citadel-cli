@@ -1094,6 +1094,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	// goroutines while the single Store below happens later on the main
 	// goroutine, so an unsynchronized plain var would be a genuine data race.
 	var nodeRunner atomic.Pointer[worker.Runner]
+	var agentIntake agentIntakeFence
 	// cacheGCReconciler is P5 disk-pressure GC (citadel #682 P5, design doc
 	// §10), constructed later (inside the `if workRedisStatus` block,
 	// alongside autoStop/cacheIndexMarkUsedReconciler) -- nil when
@@ -1957,6 +1958,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	agentProviders := buildAgentProviders(ctx, agentProviderDeps{
 		state:                  workerState,
 		source:                 source,
+		intakeFence:            &agentIntake,
 		nodeName:               nodeName,
 		headscaleNodeID:        headscaleNodeID,
 		role:                   role,
@@ -3264,6 +3266,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Batched inference limits from citadel.yaml (aceteam-ai/aceteam#16052 C1).
 		InferenceConcurrency: manifestInferenceConcurrency(workManifest),
 	})
+	agentIntake.attach(runner)
 	// Publish the runner so the heartbeat's laneActivityFn (running on the
 	// already-started status-publisher goroutines) can read its lane activity.
 	// Atomic Store paired with the atomic Load in that closure — see the

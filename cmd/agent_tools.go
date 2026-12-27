@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/agentsprobe"
@@ -43,10 +44,38 @@ var getAgentNodeConfigDir = network.GetNodeConfigDir
 // without consulting the host's live network state.
 var getResubscribeNodeID = network.GetGlobalNodeID
 
+// agentIntakeFence permanently drains a runner after its startup identity is
+// superseded. The status endpoint may run before the runner is constructed, so
+// the fence also remembers a stop requested during that startup window.
+type agentIntakeFence struct {
+	mu      sync.Mutex
+	runner  *worker.Runner
+	stopped bool
+}
+
+func (f *agentIntakeFence) attach(runner *worker.Runner) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopped {
+		runner.Drain()
+	}
+	f.runner = runner
+}
+
+func (f *agentIntakeFence) stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = true
+	if f.runner != nil {
+		f.runner.Drain()
+	}
+}
+
 // agentProviderDeps carries everything buildAgentProviders needs from runWork.
 type agentProviderDeps struct {
 	state           *worker.WorkerState
 	source          worker.JobSource
+	intakeFence     *agentIntakeFence
 	nodeName        string
 	headscaleNodeID string
 	role            config.WorkerRole
@@ -237,6 +266,12 @@ func agentResubscribe(ctx context.Context, d agentProviderDeps, orgID string) (a
 			return map[string]any{"ok": false, "message": "node identity unavailable; cannot verify the control stream subscription"}, nil
 		}
 		if currentID != d.headscaleNodeID {
+			if d.intakeFence == nil {
+				return nil, fmt.Errorf("control worker intake fence unavailable")
+			}
+			d.intakeFence.stop()
+			d.state.SetPerNodeQueue("")
+			d.state.SetQueues(nil)
 			return map[string]any{
 				"ok":               false,
 				"restart_required": true,
