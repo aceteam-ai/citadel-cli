@@ -746,6 +746,9 @@ def ci_draft(runner, commit, ci_run, run_id):
             UNSIGNED_STATUS + '\n'
             + f'\n**Fabric protocol: v{protocol[0]}** '
             '(node/control-plane wire contract).\n'
+            + '\nDesktop app for macOS: after publication, download the '
+            f'`citadel_{tag}_darwin_arm64.dmg` asset for Apple Silicon or '
+            f'`citadel_{tag}_darwin_amd64.dmg` for Intel.\n'
             + MARKER
             + json.dumps(receipt, sort_keys=True)
             + '\n'

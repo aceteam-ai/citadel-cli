@@ -188,6 +188,43 @@ func TestDraftInstallerIsRequiredAndBound(t *testing.T) {
 	}
 }
 
+func TestDraftDMGIsRequiredAndBound(t *testing.T) {
+	for _, change := range []string{"missing manifest entry", "missing file", "changed bytes"} {
+		t.Run(change, func(t *testing.T) {
+			const tag = "v9.8.7"
+			dir, manifest, _ := draftFixture(t, tag)
+			name := "citadel_" + tag + "_darwin_arm64.dmg"
+			switch change {
+			case "missing manifest entry":
+				data, err := os.ReadFile(manifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var kept []string
+				for _, line := range strings.SplitAfter(string(data), "\n") {
+					if !strings.Contains(line, name) {
+						kept = append(kept, line)
+					}
+				}
+				if err := os.WriteFile(manifest, []byte(strings.Join(kept, "")), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing file":
+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			case "changed bytes":
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("changed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := run([]string{"verify-assets", "--tag", tag, "--in", manifest, "--dir", dir}); err == nil {
+				t.Fatal("invalid macOS disk image accepted")
+			}
+		})
+	}
+}
+
 func TestProductionBuildArgvMatchesUpdater(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {

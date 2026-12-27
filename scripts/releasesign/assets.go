@@ -77,7 +77,7 @@ func verifyDraftAssets(checksumsPath, archiveDir, tag string) error {
 		if !ok {
 			return fmt.Errorf("draft is missing required Windows installer %s", name)
 		}
-		if err := verifyDraftInstaller(root, name, digest); err != nil {
+		if err := verifyDraftFile(root, name, digest, "Windows installer"); err != nil {
 			return err
 		}
 	}
@@ -86,37 +86,37 @@ func verifyDraftAssets(checksumsPath, archiveDir, tag string) error {
 		if !ok {
 			return fmt.Errorf("draft is missing required macOS disk image %s", name)
 		}
-		if err := verifyDraftInstaller(root, name, digest); err != nil {
+		if err := verifyDraftFile(root, name, digest, "macOS disk image"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyDraftInstaller(root *os.Root, name, expected string) error {
+func verifyDraftFile(root *os.Root, name, expected, label string) error {
 	entry, err := root.Lstat(name)
 	if err != nil {
-		return fmt.Errorf("read Windows installer %s: %w", name, err)
+		return fmt.Errorf("read %s %s: %w", label, name, err)
 	}
 	if !entry.Mode().IsRegular() || entry.Size() == 0 || entry.Size() > maxDraftArchiveSize {
-		return fmt.Errorf("Windows installer %s is not a bounded regular file", name)
+		return fmt.Errorf("%s %s is not a bounded regular file", label, name)
 	}
 	file, err := root.Open(name)
 	if err != nil {
-		return fmt.Errorf("read Windows installer %s: %w", name, err)
+		return fmt.Errorf("read %s %s: %w", label, name, err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxDraftArchiveSize {
-		return fmt.Errorf("Windows installer %s changed during validation", name)
+		return fmt.Errorf("%s %s changed during validation", label, name)
 	}
 	hash := sha256.New()
 	count, err := io.Copy(hash, io.LimitReader(file, maxDraftArchiveSize+1))
 	if err != nil || count != info.Size() || count > maxDraftArchiveSize {
-		return fmt.Errorf("Windows installer %s could not be read within bound", name)
+		return fmt.Errorf("%s %s could not be read within bound", label, name)
 	}
 	if fmt.Sprintf("%x", hash.Sum(nil)) != expected {
-		return fmt.Errorf("Windows installer %s digest mismatch", name)
+		return fmt.Errorf("%s %s digest mismatch", label, name)
 	}
 	return nil
 }
