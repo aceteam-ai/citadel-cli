@@ -19,6 +19,9 @@ type InstalledApp struct {
 	HostPort     int    `json:"host_port"`
 	HostNetwork  bool   `json:"host_network,omitempty"`
 	NetworkError string `json:"network_error,omitempty"`
+	// PendingAttempt binds a host-network install's recovery label to one
+	// install attempt, so recovery never adopts a container from another one.
+	PendingAttempt string `json:"pending_attempt,omitempty"`
 }
 
 // State persists the set of installed apps and their port assignments.
@@ -90,6 +93,37 @@ func LoadState() (*State, error) {
 		return nil, fmt.Errorf("failed to parse state file: %w", err)
 	}
 	return s, nil
+}
+
+// reload reads the file this state was loaded from, so a caller can apply one
+// change to the latest copy instead of saving a stale snapshot over changes
+// another process made in the meantime.
+func (s *State) reload() (*State, error) {
+	latest := &State{Apps: make(map[string]InstalledApp), path: s.path}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return latest, nil
+		}
+		return nil, fmt.Errorf("failed to read state file: %w", err)
+	}
+	if err := json.Unmarshal(data, &latest.Apps); err != nil {
+		return nil, fmt.Errorf("failed to parse state file: %w", err)
+	}
+	return latest, nil
+}
+
+// replaceApps copies another state's records into this one.
+func (s *State) replaceApps(other *State) {
+	other.mu.RLock()
+	copied := make(map[string]InstalledApp, len(other.Apps))
+	for k, v := range other.Apps {
+		copied[k] = v
+	}
+	other.mu.RUnlock()
+	s.mu.Lock()
+	s.Apps = copied
+	s.mu.Unlock()
 }
 
 // Save writes the state to disk atomically.

@@ -358,6 +358,151 @@ func TestAppFinalSaveFailureReportsFailedRemoval(t *testing.T) {
 	}
 }
 
+func TestAppFinalSaveFailureWithoutHostNetwork(t *testing.T) {
+	for _, removeFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove_fails=%t", removeFails), func(t *testing.T) {
+			home := t.TempDir()
+			useCmdFixtureHome(t, home)
+			state, err := apps.LoadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmpPath := filepath.Join(home, ".citadel", "apps", "state.json.tmp")
+			removed := false
+			runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+				switch args[0] {
+				case "run":
+					if err := os.MkdirAll(tmpPath, 0700); err != nil {
+						t.Fatal(err)
+					}
+					return strings.Repeat("a", 64), nil
+				case "rm":
+					if removeFails {
+						return "", errors.New("synthetic removal failure")
+					}
+					removed = true
+					return "", nil
+				default:
+					t.Fatalf("unexpected command: %v", args)
+					return "", nil
+				}
+			}}
+			manifest, _ := apps.Lookup("jupyter")
+			err = installAppWithRecord(context.Background(), runner, state, manifest, 8104, t.TempDir(), false)
+			if err == nil || strings.Contains(err.Error(), "pending") {
+				t.Fatalf("non-host final-save error mentions a pending record: %v", err)
+			}
+			if removeFails {
+				if !strings.Contains(err.Error(), "not recorded in app state") || !strings.Contains(err.Error(), "docker rm -f citadel-app-jupyter") ||
+					!strings.Contains(err.Error(), "app data is kept") {
+					t.Fatalf("leftover container not identified: %v", err)
+				}
+			} else if !removed || !strings.Contains(err.Error(), "new container was removed") {
+				t.Fatalf("cleanup not reported: %v, removed=%v", err, removed)
+			}
+			if _, ok := state.Get("jupyter"); ok {
+				t.Fatal("in-memory state kept an unsaved record")
+			}
+		})
+	}
+}
+
+func TestAppInstallNameConflictGuidesInspection(t *testing.T) {
+	for _, hostNetwork := range []bool{false, true} {
+		t.Run(fmt.Sprintf("host_network=%t", hostNetwork), func(t *testing.T) {
+			if hostNetwork && runtime.GOOS != "linux" {
+				t.Skip("host networking is Linux-only")
+			}
+			useCmdFixtureHome(t, t.TempDir())
+			state, err := apps.LoadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest, _ := apps.Lookup("jupyter")
+			if hostNetwork {
+				manifest = apps.OllamaWebUIManifest(true)
+			}
+			container := apps.ContainerName(manifest.Name)
+			runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+				if args[0] != "run" {
+					t.Fatalf("conflict handling ran %v; it must not touch the existing container", args)
+				}
+				return `docker: Error response from daemon: Conflict. The container name "/` + container + `" is already in use by container "abc".`, errors.New("exit status 125")
+			}}
+			err = installAppWithRecord(context.Background(), runner, state, manifest, 8103, t.TempDir(), hostNetwork)
+			if err == nil || !strings.Contains(err.Error(), "docker inspect "+container) || !strings.Contains(err.Error(), "app data is kept") {
+				t.Fatalf("conflict guidance missing: %v", err)
+			}
+			reloaded, err := apps.LoadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := reloaded.Get(manifest.Name); ok {
+				t.Fatalf("pending record kept for a container this install did not create: %+v", got)
+			}
+		})
+	}
+}
+
+func TestAppFreshHostNetworkInstallBindsAttemptLabel(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runArgs string
+	runner := appTestRunner{run: func(_ string, args ...string) (string, error) {
+		runArgs = strings.Join(args, " ")
+		return strings.Repeat("a", 64), nil
+	}}
+	if err := installAppWithRecord(context.Background(), runner, state, apps.OllamaWebUIManifest(true), 8103, t.TempDir(), true); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := reloaded.Get("ollama-webui")
+	if got.PendingAttempt == "" || got.PendingAttempt == "1" || !strings.Contains(runArgs, "ai.aceteam.citadel.webui-pending="+got.PendingAttempt) {
+		t.Fatalf("attempt not bound: %+v, run %q", got, runArgs)
+	}
+}
+
+func TestAppStartupRecoveryRechecksOllamaMode(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Set(apps.InstalledApp{Name: "ollama-webui", Image: apps.OllamaWebUIManifest(true).Image, HostPort: 8103, HostNetwork: true})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	oldRunner, oldNative := appCommandRunner, appNativeOllama
+	t.Cleanup(func() { appCommandRunner, appNativeOllama = oldRunner, oldNative })
+	appCommandRunner = func() apps.CommandRunner {
+		return appTestRunner{run: func(name string, args ...string) (string, error) {
+			t.Fatalf("recovery ran %s %v after Ollama left native mode", name, args)
+			return "", nil
+		}}
+	}
+	appNativeOllama = func() bool { return false }
+	reconcileInstalledWebUI(context.Background())
+	reloaded, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reloaded.Get("ollama-webui"); got.ContainerID != "" {
+		t.Fatalf("pending install resumed: %+v", got)
+	}
+}
+
 func TestAppPendingRecoveryCommands(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("host networking is Linux-only")
@@ -383,9 +528,11 @@ func TestAppPendingRecoveryCommands(t *testing.T) {
 					switch args[0] {
 					case "info":
 						return "", nil
+					case "image":
+						return "sha256:" + id, nil
 					case "inspect":
 						if args[len(args)-1] == "citadel-app-ollama-webui-migration-backup" || !containerExists {
-							return "", errors.New("not found")
+							return "Error: No such object: " + args[len(args)-1], errors.New("exit status 1")
 						}
 						if len(args) >= 3 && args[2] == "{{.State.Status}}" {
 							return "running", nil

@@ -59,6 +59,28 @@ func pendingWebUIState(t *testing.T) *State {
 	return state
 }
 
+const absentInspect = "Error: No such object: citadel-app-ollama-webui"
+
+var errAbsent = errors.New("exit status 1")
+
+var nativeRecovery = PendingRecoveryOptions{Native: true}
+
+const inspectPendingStep = "docker inspect --format {{json .}} citadel-app-ollama-webui"
+
+func pendingHostInspect(id, dataDir, label string) string {
+	return strings.Replace(hostWebUIInspect(id, dataDir), webUIMigrationLabel+`":"1"`, webUIPendingLabel+`":"`+label+`"`, 1)
+}
+
+func setPendingAttempt(t *testing.T, state *State, attempt string) {
+	t.Helper()
+	installed, _ := state.Get(webUIName)
+	installed.PendingAttempt = attempt
+	state.Set(installed)
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRecoverPendingWebUI(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("host networking is Linux-only")
@@ -68,16 +90,18 @@ func TestRecoverPendingWebUI(t *testing.T) {
 			state := pendingWebUIState(t)
 			dataDir, _ := AppDataDir(webUIName)
 			id := strings.Repeat("b", 64)
-			steps := []migrationStep{{"docker inspect --format {{json .}} citadel-app-ollama-webui", "", errors.New("not found")}}
+			steps := []migrationStep{{inspectPendingStep, absentInspect, errAbsent}}
 			if existing {
-				inspected := strings.Replace(hostWebUIInspect(id, dataDir), webUIMigrationLabel, webUIPendingLabel, 1)
-				steps[0] = migrationStep{"docker inspect --format {{json .}} citadel-app-ollama-webui", inspected, nil}
+				steps[0] = migrationStep{inspectPendingStep, pendingHostInspect(id, dataDir, legacyPendingAttempt), nil}
 			} else {
-				steps = append(steps, migrationStep{"docker run -d", id, nil})
+				steps = append(steps,
+					migrationStep{"docker image inspect --format {{.Id}} " + OllamaWebUIManifest(true).Image, "sha256:" + id, nil},
+					migrationStep{"docker run -d", id, nil})
 			}
 			runner := &migrationRunner{t: t, steps: steps}
-			if err := RecoverPendingWebUI(context.Background(), runner, state); err != nil {
-				t.Fatal(err)
+			notice, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery)
+			if err != nil || notice != "" {
+				t.Fatalf("recover = %q, %v", notice, err)
 			}
 			if len(runner.steps) != 0 {
 				t.Fatalf("unconsumed commands: %+v", runner.steps)
@@ -86,8 +110,15 @@ func TestRecoverPendingWebUI(t *testing.T) {
 			if got.ContainerID != id[:12] {
 				t.Fatalf("recovered ID = %q", got.ContainerID)
 			}
-			if !existing && !strings.Contains(runner.calls[1], webUIPendingLabel+"=1") {
-				t.Fatal("fresh container lacks recovery label")
+			if !existing && (got.PendingAttempt == "" || !strings.Contains(runner.calls[2], webUIPendingLabel+"="+got.PendingAttempt)) {
+				t.Fatalf("fresh container lacks this attempt's label: %+v %q", got, runner.calls[2])
+			}
+			saved, err := state.reload()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, _ := saved.Get(webUIName); s != got {
+				t.Fatalf("saved %+v, in memory %+v", s, got)
 			}
 		})
 	}
@@ -99,16 +130,230 @@ func TestRecoverPendingWebUIRefusesUnknownContainer(t *testing.T) {
 	}
 	state := pendingWebUIState(t)
 	dataDir, _ := AppDataDir(webUIName)
-	runner := &migrationRunner{t: t, steps: []migrationStep{{
-		"docker inspect --format {{json .}} citadel-app-ollama-webui",
-		hostWebUIInspect(strings.Repeat("b", 64), dataDir), nil,
-	}}}
-	err := RecoverPendingWebUI(context.Background(), runner, state)
-	if err == nil || !strings.Contains(err.Error(), "citadel app uninstall ollama-webui") {
-		t.Fatalf("unknown container accepted: %v", err)
+	runner := &migrationRunner{t: t, steps: []migrationStep{{inspectPendingStep, hostWebUIInspect(strings.Repeat("b", 64), dataDir), nil}}}
+	_, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery)
+	if err == nil || !strings.Contains(err.Error(), "citadel app uninstall ollama-webui --keep-data") ||
+		!strings.Contains(err.Error(), "docker inspect citadel-app-ollama-webui") {
+		t.Fatalf("unknown container accepted or guidance missing: %v", err)
 	}
 	if got, _ := state.Get(webUIName); got.ContainerID != "" {
 		t.Fatalf("unknown container adopted: %+v", got)
+	}
+}
+
+func TestRecoverPendingWebUIRefusesMismatchedContainer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	id := strings.Repeat("b", 64)
+	label := `"` + webUIPendingLabel + `":"attempt-a"`
+	cases := map[string][2]string{
+		"image":   {"open-webui:main", "open-webui:other"},
+		"port":    {"PORT=8103", "PORT=9000"},
+		"mount":   {`/data","Destination"`, `/other","Destination"`},
+		"network": {`"NetworkMode":"host"`, `"NetworkMode":"bridge"`},
+		"attempt": {label, `"` + webUIPendingLabel + `":"attempt-b"`},
+		"legacy":  {label, `"` + webUIPendingLabel + `":"1"`},
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			state := pendingWebUIState(t)
+			setPendingAttempt(t, state, "attempt-a")
+			dataDir, _ := AppDataDir(webUIName)
+			original := pendingHostInspect(id, dataDir, "attempt-a")
+			inspected := strings.Replace(original, change[0], change[1], 1)
+			if inspected == original {
+				t.Fatal("fixture change did not apply")
+			}
+			runner := &migrationRunner{t: t, steps: []migrationStep{{inspectPendingStep, inspected, nil}}}
+			if _, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery); err == nil || !strings.Contains(err.Error(), "--keep-data") {
+				t.Fatalf("mismatched container accepted: %v", err)
+			}
+			if got, _ := state.Get(webUIName); got.ContainerID != "" {
+				t.Fatalf("mismatched container adopted: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRecoverPendingWebUIRetryAdoptsSameAttempt(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	state := pendingWebUIState(t)
+	setPendingAttempt(t, state, "attempt-a")
+	dataDir, _ := AppDataDir(webUIName)
+	id := strings.Repeat("b", 64)
+	runner := &migrationRunner{t: t, steps: []migrationStep{{inspectPendingStep, pendingHostInspect(id, dataDir, "attempt-a"), nil}}}
+	if _, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := state.Get(webUIName); got.ContainerID != id[:12] || got.PendingAttempt != "attempt-a" {
+		t.Fatalf("retry did not adopt its own container: %+v", got)
+	}
+}
+
+func TestRecoverPendingWebUIAdoptsStoppedContainerWithNotice(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	state := pendingWebUIState(t)
+	dataDir, _ := AppDataDir(webUIName)
+	id := strings.Repeat("b", 64)
+	created := strings.Replace(pendingHostInspect(id, dataDir, legacyPendingAttempt), `"Running":true`, `"Running":false`, 1)
+	runner := &migrationRunner{t: t, steps: []migrationStep{{inspectPendingStep, created, nil}}}
+	notice, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery)
+	if err != nil || notice != AdoptedStoppedNotice {
+		t.Fatalf("stopped adoption = %q, %v", notice, err)
+	}
+	if got, _ := state.Get(webUIName); got.ContainerID != id[:12] {
+		t.Fatalf("stopped container not adopted: %+v", got)
+	}
+}
+
+func TestRecoverPendingWebUIRefusesInspectFailure(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	for _, failure := range []error{
+		errors.New("permission denied while trying to connect to the Docker daemon socket"),
+		errors.New(`exec: "docker": executable file not found in $PATH`),
+	} {
+		state := pendingWebUIState(t)
+		runner := &migrationRunner{t: t, steps: []migrationStep{{inspectPendingStep, "", failure}}}
+		if _, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery); err == nil {
+			t.Fatalf("inspect failure %q read as absence", failure)
+		}
+		if len(runner.calls) != 1 {
+			t.Fatalf("recovery acted after inspect failure: %v", runner.calls)
+		}
+	}
+}
+
+func TestRecoverPendingWebUIRefusesWhenOllamaNoLongerNative(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	state := pendingWebUIState(t)
+	runner := &migrationRunner{t: t}
+	_, err := RecoverPendingWebUI(context.Background(), runner, state, PendingRecoveryOptions{AllowPull: true})
+	if err == nil || !strings.Contains(err.Error(), "no longer") || !strings.Contains(err.Error(), "--keep-data") {
+		t.Fatalf("non-native resume accepted: %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("recovery ran commands: %v", runner.calls)
+	}
+}
+
+func TestRecoverPendingWebUIStartupDoesNotPull(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	image := OllamaWebUIManifest(true).Image
+	for name, step := range map[string]migrationStep{
+		"absent": {"docker image inspect", "Error: No such image: " + image, errAbsent},
+		"error":  {"docker image inspect", "", errors.New("daemon unavailable")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := pendingWebUIState(t)
+			runner := &migrationRunner{t: t, steps: []migrationStep{{inspectPendingStep, absentInspect, errAbsent}, step}}
+			if _, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery); err == nil {
+				t.Fatal("startup recovery ran without a local image")
+			}
+			if got, _ := state.Get(webUIName); got.PendingAttempt != "" || got.ContainerID != "" {
+				t.Fatalf("state changed without a run: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRecoverPendingWebUIReportsNameConflict(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	state := pendingWebUIState(t)
+	runner := &migrationRunner{t: t, steps: []migrationStep{
+		{inspectPendingStep, absentInspect, errAbsent},
+		{"docker run -d", `Error response from daemon: Conflict. The container name "/citadel-app-ollama-webui" is already in use by container "abc".`, errAbsent},
+	}}
+	_, err := RecoverPendingWebUI(context.Background(), runner, state, PendingRecoveryOptions{Native: true, AllowPull: true})
+	if err == nil || !strings.Contains(err.Error(), "inspect it first") || !strings.Contains(err.Error(), "app data is kept") {
+		t.Fatalf("conflict guidance missing: %v", err)
+	}
+}
+
+func TestRecoverPendingWebUIKeepsConcurrentStateChanges(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host networking is Linux-only")
+	}
+	dataDir := ""
+	id := strings.Repeat("b", 64)
+	adopt := func(t *testing.T, state *State) error {
+		dataDir, _ = AppDataDir(webUIName)
+		runner := &migrationRunner{t: t, steps: []migrationStep{{inspectPendingStep, pendingHostInspect(id, dataDir, legacyPendingAttempt), nil}}}
+		_, err := RecoverPendingWebUI(context.Background(), runner, state, nativeRecovery)
+		return err
+	}
+
+	// Another app recorded after this snapshot was loaded survives the save.
+	state := pendingWebUIState(t)
+	other, err := state.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Set(InstalledApp{Name: "jupyter", Image: "fixture", ContainerID: strings.Repeat("c", 12), HostPort: 8104})
+	if err := other.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adopt(t, state); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := state.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := saved.Get("jupyter"); !ok {
+		t.Fatal("recovery saved a stale snapshot over a concurrent change")
+	}
+	if _, ok := state.Get("jupyter"); !ok {
+		t.Fatal("caller snapshot was not refreshed")
+	}
+
+	// A concurrent change to the pending record itself refuses the commit.
+	state = pendingWebUIState(t)
+	other, _ = state.reload()
+	changed, _ := other.Get(webUIName)
+	changed.HostPort = 8105
+	other.Set(changed)
+	if err := other.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adopt(t, state); err == nil || !strings.Contains(err.Error(), "changed during recovery") {
+		t.Fatalf("stale pending record committed: %v", err)
+	}
+	saved, _ = state.reload()
+	if got, _ := saved.Get(webUIName); got.ContainerID != "" || got.HostPort != 8105 {
+		t.Fatalf("concurrent change overwritten: %+v", got)
+	}
+}
+
+func TestContainerAbsentOnlyForMissingContainer(t *testing.T) {
+	for output, want := range map[string]bool{
+		"Error: No such object: citadel-app-x":          true,
+		"Error response from daemon: No such container": true,
+		`Error: no such object: "citadel-app-x"`:        true,
+		"permission denied":                             false,
+		"":                                              false,
+	} {
+		if got := ContainerAbsent(output, errAbsent); got != want {
+			t.Fatalf("ContainerAbsent(%q) = %v", output, got)
+		}
+	}
+	if ContainerAbsent("", errors.New(`exec: "docker": executable file not found in $PATH`)) {
+		t.Fatal("missing docker binary read as an absent container")
+	}
+	if ContainerAbsent("No such object", nil) {
+		t.Fatal("successful inspect read as absent")
 	}
 }
 
