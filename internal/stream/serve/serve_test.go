@@ -378,24 +378,39 @@ func TestAlertIsDurableWellUnder250msOnTheNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The published resume offset is the byte position just past the last line
+	// the tailer committed, so equal to the warmup file's size means the
+	// warmup line was read and the tailer is past the file's start. If that
+	// contract changes (for example to a line count or an inode-relative
+	// position), this wait must change with it.
 	waitFor(t, 10*time.Second, "tailer ready before alert burst", func() bool {
 		s, err := RequestStatus(f.dir)
 		return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
 			s.Streams[0].Sources[0].Resume != nil && s.Streams[0].Sources[0].Resume.Offset == warmup.Size()
 	})
-	for i, line := range burst(40) {
+	// burst(groups) writes five lines per group (four failures, one success),
+	// and the fixture rules raise one alert per line.
+	const burstGroups = 40
+	const wantAlerts = burstGroups * 5
+	for i, line := range burst(burstGroups) {
 		appendLines(t, f.logPath, line)
 		if i%5 == 4 {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	waitFor(t, 20*time.Second, "alerts", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) >= 200 })
-	if got := len(outbox(t, f.dir, "synthetic-auth")); got != 200 {
-		t.Fatalf("got %d durable alerts, want 200", got)
+	// One outbox read per poll: the count that ends the wait is the count
+	// checked, so no second read can race a late commit.
+	got := 0
+	waitFor(t, 20*time.Second, "alerts", func() bool {
+		got = len(outbox(t, f.dir, "synthetic-auth"))
+		return got >= wantAlerts
+	})
+	if got != wantAlerts {
+		t.Fatalf("got %d durable alerts, want %d", got, wantAlerts)
 	}
 	waitFor(t, 10*time.Second, "published alert latency", func() bool {
 		s, err := RequestStatus(f.dir)
-		return err == nil && len(s.Streams) == 1 && s.Streams[0].AlertsCommitted == 200
+		return err == nil && len(s.Streams) == 1 && s.Streams[0].AlertsCommitted == wantAlerts
 	})
 	s, err := RequestStatus(f.dir)
 	if err != nil {
