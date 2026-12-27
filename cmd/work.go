@@ -476,7 +476,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				// Under the per-user supervisor (citadel-cli#1867), another worker
 				// already serving this node is the intended outcome, so exit 0 and
 				// let the supervisor stop, whatever the holder probe says (on
-				// Windows it cannot always read the holder, #1875).
+				// Windows a holder from an older build may be unreadable, #1875).
 				fmt.Fprintf(os.Stderr, "Another citadel worker already serves this node (lock %s, PID %d); the background supervisor will stop.\n", running.Path, running.PID)
 				os.Exit(0)
 			}
