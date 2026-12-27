@@ -707,6 +707,11 @@ subscriber carry the worker's `PermissionsDir`. Status reports
 turns it off locally. `TestEgress*` in `internal/platform` and the
 `RealBrowserEgressGuard` tests for Linux and Windows pin it. #1858 is the
 separate document-level host policy that sits above this address floor.
+The same setting covers HTTP_PROXY and WEB_FETCH (#1881): `jobs.publicOnlyFor`
+reads the source cmd installs (`jobs.SetNodePublicOnlySource`) once per job,
+and while it is on every dialed address must pass the shared `egresspolicy`
+check, ahead of `allow_private`, the local port allowlist and test seams.
+Tests: `internal/jobs/public_only_test.go`.
 
 `platform.targetSet` owns a session's open pages (S15, aceteam#13503): popups
 and new tabs. A manager opts in with `EnableTargetTracking`;
