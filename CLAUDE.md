@@ -2750,6 +2750,16 @@ citadel mesh chat --model M "hi"    # one-shot chat to a uniquely-named model
 citadel mesh chat --node N "hi"     # pick a node (hostname or mesh IP) explicitly
 ```
 
+`citadel mesh status [--json]` (citadel-cli#2212, first slice) is this node's own
+tunnel and per-peer view for the desktop app. `network.BuildMeshStatus` owns the
+fixed JSON schema (`MeshStatusSchemaVersion`; add fields, never rename them), the
+same-owner peer filter and the path rule (a peer's `Relay` is its home region even
+while direct, so it is reported only when no direct or peer-relay path is in use).
+The control-plane state comes from the worker's marker, not this process, and
+`cmd.collectMeshStatus` reports a down tunnel with a closed-set detail, never error
+text. Rate is the caller's job from two readings; ping, the panel and the tray are
+later slices.
+
 ### On-node SOCKS5 egress relay + relay-only mode (`citadel egress-relay`, #787/#980/#1033)
 
 The egress relay (`internal/egressrelay`) lets ANOTHER same-org citadel node on
