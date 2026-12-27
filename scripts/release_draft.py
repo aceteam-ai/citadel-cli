@@ -37,7 +37,7 @@ SIGNED_STATUS = (
 )
 APPLE_RECEIPT = 'macos-stage-a.json'
 APPLE_ATTESTATION = 'macos-stage-a.json.sig'
-APPLE_RECEIPT_VERSION = 2
+APPLE_RECEIPT_VERSION = 3
 PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
 WINDOWS_RECEIPT = 'windows-stage.json'
 WINDOWS_RECEIPT_VERSION = 3
@@ -102,12 +102,17 @@ def installer_names(tag):
     return [f'citadel_{tag}_windows_{arch}_setup.exe' for arch in ('amd64', 'arm64')]
 
 
+def dmg_names(tag):
+    archive_names(tag)
+    return [f'citadel_{tag}_darwin_{arch}.dmg' for arch in ('amd64', 'arm64')]
+
+
 def release_asset_names(tag):
-    return archive_names(tag) + installer_names(tag)
+    return archive_names(tag) + installer_names(tag) + dmg_names(tag)
 
 
 def darwin_asset_names(tag):
-    return [n for n in archive_names(tag) if '_darwin_' in n]
+    return [n for n in archive_names(tag) if '_darwin_' in n] + dmg_names(tag)
 
 
 def windows_asset_names(tag):
@@ -554,12 +559,31 @@ def fetch_desktop_app(runner, commit, ci_run, branch, directory):
     return app
 
 
-def build_archives(runner, tag, directory, desktop):
+def copy_macos_inputs(source, directory, tag):
+    """Accept only the two unsigned DMGs and their matching CLI archives."""
+    require(source and pathlib.Path(source).is_absolute(), 'macOS CI input directory is unavailable')
+    source = pathlib.Path(source)
+    names = darwin_asset_names(tag)
+    require(source.is_dir() and not source.is_symlink()
+            and {entry.name for entry in source.iterdir()} == set(names),
+            'macOS CI inputs are incomplete or unexpected')
+    for name in names:
+        candidate = source / name
+        require(candidate.is_file() and not candidate.is_symlink(),
+                'macOS CI input is not a regular file')
+        shutil.copyfile(candidate, directory / name)
+        digest(directory / name)
+
+
+def build_archives(runner, tag, directory, desktop, macos_inputs):
     names = archive_names(tag)
+    copy_macos_inputs(macos_inputs, directory, tag)
     # Same gentle Go limits as release.sh, plus the CI container's hard CPU cap.
     environment = dict(os.environ, GOMAXPROCS='4', GOFLAGS='-p=4', CGO_ENABLED='0')
     for platform, name in zip(PLATFORMS, names):
         system, arch = platform.split('_')
+        if system == 'darwin':
+            continue
         with tempfile.TemporaryDirectory(prefix='citadel-build-') as temporary:
             temporary = pathlib.Path(temporary)
             members = (
@@ -689,7 +713,8 @@ def ci_draft(runner, commit, ci_run, run_id):
         staging.mkdir(mode=0o700)
         desktop = fetch_desktop_app(runner, commit, ci_run, branch, staging)
         desktop_digest = digest(desktop)
-        build_archives(runner, tag, directory, desktop)
+        build_archives(runner, tag, directory, desktop,
+                       os.environ.get('CITADEL_CI_MACOS_INPUT_DIR'))
         require(
             clean_release_branch(runner, tag) == commit,
             f'{branch} moved during the build; draft refused',
@@ -1036,7 +1061,7 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
         return result
     record = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
     require(isinstance(record, dict) and set(record) == {
-        'version', 'tag', 'commit', 'release_id', 'original_digests', 'darwin'
+        'version', 'tag', 'commit', 'release_id', 'original_digests', 'darwin', 'dmg'
     }, 'invalid stage A receipt')
     require(type(record['version']) is int and record['version'] == APPLE_RECEIPT_VERSION
             and record['tag'] == tag and record['commit'] == source
@@ -1051,6 +1076,8 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
             'stage A original digests differ from the successful CI build')
     require(isinstance(record['darwin'], dict) and set(record['darwin']) == {'amd64', 'arm64'},
             'invalid stage A architecture set')
+    require(isinstance(record['dmg'], dict) and set(record['dmg']) == {'amd64', 'arm64'},
+            'stage A DMG record is missing')
     for platform, name in zip(PLATFORMS, archive_names(tag)):
         if platform.startswith('darwin_'):
             row = record['darwin'][platform.split('_')[1]]
@@ -1088,6 +1115,27 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
     for name in installer_names(tag):
         require(digest(directory / name) in (old[name], other_new.get(name)),
                 'Windows installer changed after CI')
+    for arch, name in zip(('amd64', 'arm64'), dmg_names(tag)):
+        row = record['dmg'][arch]
+        require(isinstance(row, dict) and set(row) == {
+            'old_sha256', 'new_sha256', 'bundled_binary_sha256',
+            'app_notary_submission_id', 'dmg_notary_submission_id',
+            'app_notary_status', 'dmg_notary_status', 'app_codesign_verified',
+            'dmg_codesign_verified', 'app_stapled', 'dmg_stapled',
+            'app_assessed', 'hardened_runtime', 'timestamp_requested', 'team_id',
+        }, 'invalid stage A DMG assessment')
+        require(row['old_sha256'] == old[name]
+                and row['new_sha256'] == digest(directory / name)
+                and row['bundled_binary_sha256'] == record['darwin'][arch]['binary_sha256']
+                and row['team_id'] == record['darwin'][arch]['team_id']
+                and all(row[key] is True for key in (
+                    'app_codesign_verified', 'dmg_codesign_verified', 'app_stapled',
+                    'dmg_stapled', 'app_assessed', 'hardened_runtime', 'timestamp_requested'))
+                and row['app_notary_status'] == row['dmg_notary_status'] == 'Accepted'
+                and all(isinstance(row[key], str) and re.fullmatch(
+                    r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', row[key])
+                    for key in ('app_notary_submission_id', 'dmg_notary_submission_id')),
+                'stage A DMG assessment was not accepted')
     require(record['darwin']['amd64']['team_id'] == record['darwin']['arm64']['team_id'],
             'stage A signing teams differ')
     return record
@@ -1210,8 +1258,11 @@ def receipt_claims(directory, kind):
     try:
         record = json.loads(path.read_text(encoding='utf-8'))
         if kind == 'apple':
-            return {f'citadel_{record["tag"]}_darwin_{arch}.tar.gz': row['new_sha256']
-                    for arch, row in record['darwin'].items()}
+            archives = {f'citadel_{record["tag"]}_darwin_{arch}.tar.gz': row['new_sha256']
+                        for arch, row in record['darwin'].items()}
+            dmgs = {f'citadel_{record["tag"]}_darwin_{arch}.dmg': row['new_sha256']
+                    for arch, row in record['dmg'].items()}
+            return archives | dmgs
         return {name: row['new_sha256'] for name, row in record['windows'].items()}
     except (ValueError, KeyError, TypeError, AttributeError):
         return {}
@@ -1481,12 +1532,14 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             print('WINDOWS_STAGE_SHA256=' + digest(directory / WINDOWS_RECEIPT))
             return
         if notarize:
-            metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
+            metadata = notary.notarize_release_assets(runner, directory, tag, notary_profile)
             record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
-                      'original_digests': originals, 'darwin': metadata}
+                      'original_digests': originals, **metadata}
             for arch in ('amd64', 'arm64'):
                 name = f'citadel_{tag}_darwin_{arch}.tar.gz'
                 record['darwin'][arch].update(old_sha256=originals[name], new_sha256=digest(directory / name))
+                dmg = f'citadel_{tag}_darwin_{arch}.dmg'
+                record['dmg'][arch].update(old_sha256=originals[dmg], new_sha256=digest(directory / dmg))
             (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
             apple_receipt_from(directory, tag, source, release['id'], receipt,
                                receipt_claims(directory, 'windows'))

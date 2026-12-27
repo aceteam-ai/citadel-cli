@@ -127,6 +127,15 @@ func draftFixture(t *testing.T, tag string) (string, string, []string) {
 		names = append(names, name)
 	}
 	for _, arch := range []string{"amd64", "arm64"} {
+		name := "citadel_" + tag + "_darwin_" + arch + ".dmg"
+		data := []byte("synthetic disk image for " + arch)
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, fmt.Sprintf("%x  %s\n", sha256.Sum256(data), name))
+		names = append(names, name)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
 		name := "citadel_" + tag + "_windows_" + arch + "_setup.exe"
 		data := fixtureExecutable(t, tag, "windows", arch)
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {

@@ -51,8 +51,12 @@ func verifyDraftAssets(checksumsPath, archiveDir, tag string) error {
 		prefix + "windows_amd64_setup.exe",
 		prefix + "windows_arm64_setup.exe",
 	}
-	if len(checksums) != len(names)+len(installers) {
-		return fmt.Errorf("draft must list exactly %d platform assets", len(names)+len(installers))
+	dmgs := []string{
+		prefix + "darwin_amd64.dmg",
+		prefix + "darwin_arm64.dmg",
+	}
+	if len(checksums) != len(names)+len(installers)+len(dmgs) {
+		return fmt.Errorf("draft must list exactly %d platform assets", len(names)+len(installers)+len(dmgs))
 	}
 	root, err := os.OpenRoot(archiveDir)
 	if err != nil {
@@ -72,6 +76,15 @@ func verifyDraftAssets(checksumsPath, archiveDir, tag string) error {
 		digest, ok := checksums[name]
 		if !ok {
 			return fmt.Errorf("draft is missing required Windows installer %s", name)
+		}
+		if err := verifyDraftInstaller(root, name, digest); err != nil {
+			return err
+		}
+	}
+	for _, name := range dmgs {
+		digest, ok := checksums[name]
+		if !ok {
+			return fmt.Errorf("draft is missing required macOS disk image %s", name)
 		}
 		if err := verifyDraftInstaller(root, name, digest); err != nil {
 			return err

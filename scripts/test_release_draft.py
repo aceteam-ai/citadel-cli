@@ -59,7 +59,7 @@ def stage_a(fake):
     """Synthetic maintainer attestation, never Apple or signing commands."""
     old = {name: hashlib.sha256(fake.original_bytes[name]).hexdigest()
            for name in release.release_asset_names(TAG)}
-    rows = {}
+    rows, dmgs = {}, {}
     for arch in ('amd64', 'arm64'):
         name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
         binary = darwin_pair(arch)[1]
@@ -69,7 +69,19 @@ def stage_a(fake):
                          notary_submission_id='11111111-2222-3333-4444-555555555555',
                          notary_status='Accepted', codesign_verified=True, hardened_runtime=True,
                          timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
-    record = dict(version=release.APPLE_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8, original_digests=old, darwin=rows)
+        dmg = f'citadel_{TAG}_darwin_{arch}.dmg'
+        fake.bytes[dmg] = ('signed ' + dmg).encode()
+        dmgs[arch] = dict(
+            old_sha256=old[dmg], new_sha256=hashlib.sha256(fake.bytes[dmg]).hexdigest(),
+            bundled_binary_sha256=hashlib.sha256(binary).hexdigest(),
+            app_notary_submission_id='11111111-2222-3333-4444-555555555555',
+            dmg_notary_submission_id='11111111-2222-3333-4444-555555555555',
+            app_notary_status='Accepted', dmg_notary_status='Accepted',
+            app_codesign_verified=True, dmg_codesign_verified=True,
+            app_stapled=True, dmg_stapled=True, app_assessed=True,
+            hardened_runtime=True, timestamp_requested=True, team_id='TESTTEAM01')
+    record = dict(version=release.APPLE_RECEIPT_VERSION, tag=TAG, commit=SHA,
+                  release_id=8, original_digests=old, darwin=rows, dmg=dmgs)
     fake.bytes[release.APPLE_RECEIPT] = json.dumps(record).encode()
     fake.bytes[release.APPLE_ATTESTATION] = fake_attestation(fake.bytes[release.APPLE_RECEIPT])
     os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(fake.bytes[release.APPLE_RECEIPT]).hexdigest()
@@ -510,12 +522,17 @@ class ReleaseDraftTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='draft-proof-')
         self.addCleanup(self.tmp.cleanup)
         self.fake = Fake(pathlib.Path(self.tmp.name))
+        macos_inputs = pathlib.Path(self.tmp.name) / 'macos-inputs'
+        macos_inputs.mkdir()
+        for name in release.darwin_asset_names(TAG):
+            (macos_inputs / name).write_bytes(self.fake.bytes[name])
         protocol = pathlib.Path(self.tmp.name) / 'internal/protocol'
         protocol.mkdir(parents=True)
         (protocol / 'protocol.go').write_text('const FabricProtocolVersion = 1\n')
         self.env = mock.patch.dict(
             os.environ,
-            {'CITADEL_RELEASE_SIGNING_KEY': '/synthetic/key.pem'},
+            {'CITADEL_RELEASE_SIGNING_KEY': '/synthetic/key.pem',
+             'CITADEL_CI_MACOS_INPUT_DIR': str(macos_inputs)},
             clear=True,
         )
         self.env.start()
@@ -570,7 +587,7 @@ class ReleaseDraftTests(unittest.TestCase):
 
         def transform(_runner, directory, tag, profile):
             self.assertEqual((tag, profile), (TAG, 'citadel-notary'))
-            metadata = {}
+            metadata, dmgs = {}, {}
             for arch in ('amd64', 'arm64'):
                 archive = directory / f'citadel_{tag}_darwin_{arch}.tar.gz'
                 binary = darwin_pair(arch)[1]
@@ -579,7 +596,17 @@ class ReleaseDraftTests(unittest.TestCase):
                     notary_submission_id='11111111-2222-3333-4444-555555555555',
                     notary_status='Accepted', codesign_verified=True, hardened_runtime=True,
                     timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
-            return metadata
+                dmg = directory / f'citadel_{tag}_darwin_{arch}.dmg'
+                dmg.write_bytes(b'signed disk image')
+                dmgs[arch] = dict(
+                    bundled_binary_sha256=hashlib.sha256(binary).hexdigest(),
+                    app_notary_submission_id='11111111-2222-3333-4444-555555555555',
+                    dmg_notary_submission_id='11111111-2222-3333-4444-555555555555',
+                    app_notary_status='Accepted', dmg_notary_status='Accepted',
+                    app_codesign_verified=True, dmg_codesign_verified=True,
+                    app_stapled=True, dmg_stapled=True, app_assessed=True,
+                    hardened_runtime=True, timestamp_requested=True, team_id='TESTTEAM01')
+            return {'darwin': metadata, 'dmg': dmgs}
 
         class AppleEnvironment(dict):
             def get(self, key, default=None):
@@ -587,7 +614,7 @@ class ReleaseDraftTests(unittest.TestCase):
                     raise AssertionError('Apple-only stage read manifest-key configuration')
                 return super().get(key, default)
         apple_output = io.StringIO()
-        with mock.patch.object(release.notary, 'notarize_archives', side_effect=transform), \
+        with mock.patch.object(release.notary, 'notarize_release_assets', side_effect=transform), \
              mock.patch.object(release.sys, 'platform', 'darwin'), \
              mock.patch.object(release.os, 'environ', AppleEnvironment(os.environ)), \
              mock.patch.object(pathlib.Path, 'home', side_effect=AssertionError('Apple stage resolved key home')):
@@ -608,7 +635,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(len(uploads), 1)
         self.assertEqual({pathlib.Path(p).name for p in uploads[0][4:uploads[0].index('--repo')]},
                          {release.APPLE_RECEIPT, release.APPLE_ATTESTATION,
-                          f'citadel_{TAG}_darwin_amd64.tar.gz', f'citadel_{TAG}_darwin_arm64.tar.gz'})
+                          *release.darwin_asset_names(TAG)})
         self.assertEqual(self.fake.bytes['citadel_' + TAG + '_linux_amd64.tar.gz'],
                          original['citadel_' + TAG + '_linux_amd64.tar.gz'])
         os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(self.fake.bytes[release.APPLE_RECEIPT]).hexdigest()

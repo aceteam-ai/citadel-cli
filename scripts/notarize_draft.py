@@ -9,6 +9,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shutil
 import stat
 import struct
 import sys
@@ -309,3 +310,133 @@ def notarize_archives(runner, directory, tag, profile='citadel-notary'):
             profile, keychain, identity,
         )
     return results
+
+
+def archive_binary(archive_path):
+    """Read the sole bounded CLI member from a Darwin release archive."""
+    require(archive_path.is_file() and not archive_path.is_symlink(),
+            'macOS archive is unavailable')
+    with tarfile.open(archive_path, 'r:gz') as archive:
+        members = archive.getmembers()
+        require(len(members) == 1 and members[0].name == 'citadel'
+                and members[0].isfile() and 32 <= members[0].size <= 512 << 20,
+                'macOS archive has an unexpected member')
+        with archive.extractfile(members[0]) as source:
+            data = source.read((512 << 20) + 1)
+        require(len(data) == members[0].size, 'macOS archive is truncated')
+        return data
+
+
+def accepted_submission(runner, path, profile, keychain):
+    raw = runner.run(
+        ['xcrun', 'notarytool', 'submit', str(path), '--keychain-profile', profile,
+         *notary_keychain_args(keychain), '--wait', '--output-format', 'json'],
+        timeout=3600,
+    )
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, 'notary response was invalid')
+            result[key] = value
+        return result
+    try:
+        outcome = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, TypeError):
+        raise Refused('notary response was invalid') from None
+    require(isinstance(outcome, dict) and outcome.get('status') == 'Accepted',
+            'notary submission was not accepted')
+    submission_id = outcome.get('id')
+    require(isinstance(submission_id, str) and re.fullmatch(
+        r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', submission_id),
+        'notary submission id is invalid')
+    return submission_id
+
+
+def notarize_dmg(runner, dmg_path, unsigned_binary_sha256, signed_binary, profile,
+                 keychain, identity, team_id):
+    """Sign and staple the app, then sign, notarize and staple its disk image."""
+    require(dmg_path.is_file() and not dmg_path.is_symlink() and dmg_path.stat().st_size > 0,
+            'macOS disk image is unavailable')
+    with tempfile.TemporaryDirectory(prefix='citadel-dmg-notary-') as temporary:
+        temporary = pathlib.Path(temporary)
+        mount = temporary / 'mount'
+        mount.mkdir()
+        contents = temporary / 'contents'
+        contents.mkdir()
+        runner.run(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noautoopen',
+                    '-mountpoint', str(mount), str(dmg_path)], timeout=300)
+        try:
+            source_app = mount / 'Citadel.app'
+            require(source_app.is_dir() and not source_app.is_symlink(),
+                    'macOS disk image has no regular app bundle')
+            shutil.copytree(source_app, contents / 'Citadel.app', symlinks=True)
+        finally:
+            runner.run(['hdiutil', 'detach', str(mount)], timeout=300)
+        app = contents / 'Citadel.app'
+        helper = app / 'Contents/MacOS/citadel'
+        desktop = app / 'Contents/MacOS/citadel-desktop'
+        require(helper.is_file() and not helper.is_symlink()
+                and desktop.is_file() and not desktop.is_symlink(),
+                'macOS app executables are unavailable')
+        with helper.open('rb') as file:
+            require(hashlib.file_digest(file, 'sha256').hexdigest() == unsigned_binary_sha256,
+                    'bundled helper differs from the CI Darwin archive')
+        helper.write_bytes(signed_binary)
+        helper.chmod(0o755)
+        sign = ['codesign', '--force', '--sign', identity, '--keychain', keychain,
+                '--options', 'runtime', '--timestamp']
+        runner.run([*sign, str(desktop)], timeout=300)
+        runner.run([*sign, str(app)], timeout=300)
+        runner.run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', str(app)],
+                   timeout=120)
+        app_zip = temporary / 'app.zip'
+        runner.run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent',
+                    str(app), str(app_zip)], timeout=300)
+        app_submission = accepted_submission(runner, app_zip, profile, keychain)
+        runner.run(['xcrun', 'stapler', 'staple', str(app)], timeout=300)
+        runner.run(['xcrun', 'stapler', 'validate', str(app)], timeout=120)
+        runner.run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', str(app)],
+                   timeout=120)
+        runner.run(['spctl', '--assess', '--type', 'execute', str(app)], timeout=120)
+        os.symlink('/Applications', contents / 'Applications')
+        replacement = temporary / 'signed.dmg'
+        runner.run(['hdiutil', 'create', '-volname', 'Citadel', '-srcfolder', str(contents),
+                    '-format', 'UDZO', '-ov', '-o', str(replacement)], timeout=600)
+        require(replacement.is_file() and replacement.stat().st_size > 0,
+                'signed macOS disk image was not created')
+        runner.run(['codesign', '--force', '--sign', identity, '--keychain', keychain,
+                    '--timestamp', str(replacement)], timeout=300)
+        runner.run(['codesign', '--verify', '--strict', '--verbose=2', str(replacement)],
+                   timeout=120)
+        dmg_submission = accepted_submission(runner, replacement, profile, keychain)
+        runner.run(['xcrun', 'stapler', 'staple', str(replacement)], timeout=300)
+        runner.run(['xcrun', 'stapler', 'validate', str(replacement)], timeout=120)
+        runner.run(['codesign', '--verify', '--strict', '--verbose=2', str(replacement)],
+                   timeout=120)
+        replacement.replace(dmg_path)
+        return {
+            'bundled_binary_sha256': hashlib.sha256(signed_binary).hexdigest(),
+            'app_notary_submission_id': app_submission,
+            'dmg_notary_submission_id': dmg_submission,
+            'app_notary_status': 'Accepted', 'dmg_notary_status': 'Accepted',
+            'app_codesign_verified': True, 'dmg_codesign_verified': True,
+            'app_stapled': True, 'dmg_stapled': True, 'app_assessed': True,
+            'hardened_runtime': True, 'timestamp_requested': True, 'team_id': team_id,
+        }
+
+
+def notarize_release_assets(runner, directory, tag, profile='citadel-notary'):
+    valid_profile(profile)
+    keychain, identity = login_identity(runner, selected_keychain(runner))
+    archives, dmgs = {}, {}
+    for arch in ('amd64', 'arm64'):
+        archive_path = directory / f'citadel_{tag}_darwin_{arch}.tar.gz'
+        unsigned_digest = hashlib.sha256(archive_binary(archive_path)).hexdigest()
+        archives[arch] = notarize_archive(runner, archive_path, profile, keychain, identity)
+        signed_binary = archive_binary(archive_path)
+        require(hashlib.sha256(signed_binary).hexdigest() == archives[arch]['binary_sha256'],
+                'signed macOS archive changed before disk image signing')
+        dmgs[arch] = notarize_dmg(
+            runner, directory / f'citadel_{tag}_darwin_{arch}.dmg', unsigned_digest,
+            signed_binary, profile, keychain, identity, archives[arch]['team_id'])
+    return {'darwin': archives, 'dmg': dmgs}
