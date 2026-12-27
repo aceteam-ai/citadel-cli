@@ -55,6 +55,9 @@ func savePermissionsChecked(dir string, p *config.Permissions) error {
 	next.ComputerUse = cur.ComputerUse
 	// And for WorkspaceUncappedDisk: only its own local command changes it.
 	next.WorkspaceUncappedDisk = cur.WorkspaceUncappedDisk
+	// And for ShareCompute: only the setup page, the viewer and
+	// `citadel permission share-compute` change it (setNodeSurface).
+	next.ShareCompute = cur.ShareCompute
 	return config.SavePermissions(dir, &next)
 }
 

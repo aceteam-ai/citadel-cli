@@ -8,10 +8,11 @@ import (
 
 // Node permission toggles (citadel-cli#1867 C5). A PC connected to AceTeam from
 // the setup page runs co-browse only; these routes let the human at this PC
-// allow Files or Shell when a task needs it. They are served by the setup page
-// and the local viewer, behind the same guard, cookie and bearer as every other
-// state change, and need a JSON confirmation; turning Shell on needs a second,
-// separate confirmation field. The passcode route is open only when a page
+// allow Files or Shell when a task needs it, or share compute (#1932). They are
+// served by the setup page and the local viewer, behind the same guard, cookie
+// and bearer as every other state change, and need a JSON confirmation; turning
+// Shell or compute sharing on needs a second, separate confirmation field. The
+// passcode route is open only when a page
 // supplies SetPasscode (the setup page does; the viewer clears it). No MCP tool
 // and no remote job reaches either kind of route.
 
@@ -19,6 +20,9 @@ import (
 const (
 	SurfaceFiles = "files"
 	SurfaceShell = "shell"
+	// SurfaceCompute is the share-compute grant: on a setup-page PC the
+	// worker may run embeddings and local inference for AceTeam.
+	SurfaceCompute = "compute"
 )
 
 // NodePermissionState is what the page shows of this PC's AceTeam permissions.
@@ -28,6 +32,8 @@ type NodePermissionState struct {
 	Available bool `json:"available"`
 	Files     bool `json:"files"`
 	Shell     bool `json:"shell"`
+	// Compute is the share-compute grant.
+	Compute bool `json:"compute"`
 	// Console (terminal) and Desktop (screen) are shown, not changed here.
 	Console bool `json:"console"`
 	Desktop bool `json:"desktop"`
@@ -86,8 +92,9 @@ func (s *Server) handleNodePermissions(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNodePermissionSet changes one surface. The body must carry
-// "confirm": true, and turning Shell on also "confirm_shell": true, which only
-// the page's second confirmation sends.
+// "confirm": true, turning Shell on also "confirm_shell": true and sharing
+// compute "confirm_compute": true, which only the page's second confirmation
+// sends.
 func (s *Server) handleNodePermissionSet(w http.ResponseWriter, r *http.Request) {
 	h := s.cfg.NodePermissions
 	if !h.available() {
@@ -99,21 +106,26 @@ func (s *Server) handleNodePermissionSet(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		Confirm      bool   `json:"confirm"`
-		ConfirmShell bool   `json:"confirm_shell"`
-		Surface      string `json:"surface"`
-		Enabled      *bool  `json:"enabled"`
+		Confirm        bool   `json:"confirm"`
+		ConfirmShell   bool   `json:"confirm_shell"`
+		ConfirmCompute bool   `json:"confirm_compute"`
+		Surface        string `json:"surface"`
+		Enabled        *bool  `json:"enabled"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || !body.Confirm || body.Enabled == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the click must confirm the change"})
 		return
 	}
-	if body.Surface != SurfaceFiles && body.Surface != SurfaceShell {
+	if body.Surface != SurfaceFiles && body.Surface != SurfaceShell && body.Surface != SurfaceCompute {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown permission"})
 		return
 	}
 	if body.Surface == SurfaceShell && *body.Enabled && !body.ConfirmShell {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "allowing commands needs the second confirmation"})
+		return
+	}
+	if body.Surface == SurfaceCompute && *body.Enabled && !body.ConfirmCompute {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sharing compute needs the second confirmation"})
 		return
 	}
 	s.setupMu.Lock()
