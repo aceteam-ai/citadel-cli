@@ -1362,14 +1362,15 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 	// Persist the authenticated owner pin beside org_id (citadel-cli#2030).
 	// SESSION_SEARCH requires it to match the server-attested owner. The pin is
 	// only ever taken from this authenticated response: when the response omits
-	// it, keep an existing pin only while the response still names the same
-	// account. A response naming a different org or user removes the old pin
-	// rather than letting a changed owner inherit it silently.
+	// it, keep an existing pin only if the response still names the same
+	// account -- both org and user email present and equal to the stored org_id
+	// and user_email. Anything less deletes the pin, so a changed owner (or a
+	// response that no longer identifies one) cannot inherit it silently.
 	switch {
 	case token.OwnerUserID != "":
 		config["owner_user_id"] = token.OwnerUserID
 	case ownerPinAccountsForResponse(config, token):
-		// same authenticated account (or no pin saved yet): keep it
+		// same account confirmed by both org and user email: keep the pin
 	default:
 		delete(config, "owner_user_id")
 	}
@@ -1426,23 +1427,21 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 
 // ownerPinAccountsForResponse reports whether an owner_user_id already in
 // config may be kept when an authenticated device-auth response does not carry
-// one. It is true only while every identity field the response does supply
-// still matches the stored value (same org, same user), so a response that
-// names a different account cannot leave the previous owner's pin behind.
+// one. It is true only when the response still names the same account: both
+// its org and user email are non-empty and equal the stored org_id and
+// user_email. A missing field, or a different org or user, means the response
+// no longer confirms the pinned account, so the pin must go rather than let a
+// changed owner inherit it silently.
 func ownerPinAccountsForResponse(config map[string]interface{}, token *nexus.TokenResponse) bool {
 	if _, pinned := config["owner_user_id"]; !pinned {
 		return true
 	}
-	for key, supplied := range map[string]string{"org_id": token.OrgID, "user_email": token.UserEmail} {
-		if supplied == "" {
-			continue
-		}
-		stored, _ := config[key].(string)
-		if stored != supplied {
-			return false
-		}
+	if token.OrgID == "" || token.UserEmail == "" {
+		return false
 	}
-	return true
+	storedOrg, _ := config["org_id"].(string)
+	storedEmail, _ := config["user_email"].(string)
+	return storedOrg == token.OrgID && storedEmail == token.UserEmail
 }
 
 // seedAceteamAPIKeyFromLegacyFile carries aceteam_api_key forward from

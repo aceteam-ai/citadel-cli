@@ -186,6 +186,53 @@ func TestSaveDeviceConfigDropsPinWhenAuthenticatedAccountChanges(t *testing.T) {
 	}
 }
 
+func TestSaveDeviceConfigDropsPinWhenResponseOmitsAccount(t *testing.T) {
+	cases := []struct {
+		name         string
+		storedEmail  string
+		responseOrg  string
+		responseMail string
+	}{
+		{
+			name:        "same org, empty email",
+			storedEmail: "user@example.test",
+			responseOrg: "org-test",
+		},
+		{
+			name:         "empty org, same email",
+			storedEmail:  "user@example.test",
+			responseMail: "user@example.test",
+		},
+		{
+			name:        "both empty",
+			storedEmail: "user@example.test",
+		},
+		{
+			name:        "stored without email, same org and no email",
+			storedEmail: "",
+			responseOrg: "org-test",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeOwnerPinFixture(t, dir, ownerPinA, "org-test", tc.storedEmail)
+			token := &nexus.TokenResponse{
+				DeviceAPIToken: "bearer",
+				APIBaseURL:     "https://api.example.test",
+				OrgID:          tc.responseOrg,
+				UserEmail:      tc.responseMail,
+			}
+			if err := saveDeviceConfigToDir(dir, token); err != nil {
+				t.Fatal(err)
+			}
+			if got := readOwnerPin(t, dir); got != "" {
+				t.Fatalf("pin kept without a fully matching authenticated account: %q", got)
+			}
+		})
+	}
+}
+
 func TestSaveRedisURLDropsOwnerPin(t *testing.T) {
 	dir := t.TempDir()
 	if err := saveDeviceConfigToDir(dir, &nexus.TokenResponse{
