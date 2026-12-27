@@ -3,6 +3,7 @@ package housekeeping
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -221,8 +222,45 @@ func TestInspectTreeCanceledAndClosedRootsReturnFiniteErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := InspectTree(context.Background(), root, limits)
-	if err != ErrTreeRead || got != (TreeInventory{}) || strings.Contains(fmt.Sprint(err), dir) {
+	if !errors.Is(err, ErrTreeRead) || got != (TreeInventory{}) || strings.Contains(fmt.Sprint(err), dir) {
 		t.Fatal("closed root error exposed input", got, err)
+	}
+	if !strings.Contains(err.Error(), "stat_root at depth 0") {
+		t.Fatal("closed root error does not name the failing read", err)
+	}
+}
+
+// A read that fails below the root names its stage and depth, never the
+// entry (#2470).
+func TestInspectTreeReadErrorNamesStageNotPath(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "secret-name")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "file"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nested, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(nested, 0700) })
+	if f, err := os.Open(nested); err == nil {
+		f.Close()
+		t.Skip("running with privileges that ignore directory modes")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	got, err := InspectTree(context.Background(), root, TreeLimits{MaxEntries: 8, MaxDepth: 4})
+	if !errors.Is(err, ErrTreeRead) || got != (TreeInventory{}) {
+		t.Fatal("unreadable child accepted", got, err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "at depth 0") || strings.Contains(msg, "secret-name") || strings.Contains(msg, dir) {
+		t.Fatal("read error does not name its stage, or names a path:", msg)
 	}
 }
 
