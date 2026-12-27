@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
@@ -284,23 +285,27 @@ func setContainerCredential(store containersession.CredentialStore, d declaredse
 // reconcileContainerSessions wakes declared container sessions the engine shows
 // were interrupted (a reboot killed them). Called once at worker start by the
 // single-instance worker; it never blocks startup and never fails the worker.
-func reconcileContainerSessions(nodeDir string) {
+// The result reads the last container session report for the heartbeat (a
+// memory read, refreshed by the same loop); it is nil when the node declared no
+// container session at worker start.
+func reconcileContainerSessions(nodeDir string) func() []declaredsession.SessionReport {
 	snapshot, err := declaredsession.LoadConfig(nodeDir)
 	if err != nil {
-		return // no declarations (or not Linux): nothing to wake
+		return nil // no declarations (or not Linux): nothing to wake
 	}
 	has := false
 	for _, d := range snapshot.Sessions {
 		has = has || d.IsContainer()
 	}
 	if !has {
-		return
+		return nil
 	}
 	runner, err := newContainerSessionRunner(nodeDir, false)
 	if err != nil {
 		Debug("container sessions: reconcile skipped: %v", err)
-		return
+		return nil
 	}
+	cache := &containerReportCache{}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
@@ -311,6 +316,7 @@ func reconcileContainerSessions(nodeDir string) {
 				Log("container session %s woken (%s)", o.Decision.Name, o.Decision.Reason)
 			}
 		}
+		cache.refresh(runner, snapshot)
 		// Re-seal rotated tokens while sessions are awake, for the life of the
 		// worker: tmpfs does not survive a reboot and sleep may never run. This
 		// covers sessions woken here, by hand, or already running. ResealOnce
@@ -318,7 +324,7 @@ func reconcileContainerSessions(nodeDir string) {
 		for range time.Tick(containerSessionResealEvery) {
 			current, err := declaredsession.LoadConfig(nodeDir)
 			if err != nil {
-				continue
+				continue // keep the last good report, as the host reconciler does
 			}
 			for _, d := range current.Sessions {
 				if d.IsContainer() {
@@ -327,6 +333,74 @@ func reconcileContainerSessions(nodeDir string) {
 					}
 				}
 			}
+			cache.refresh(runner, current)
 		}
 	}()
+	return cache.latest
+}
+
+// containerReportCache holds the last container session report, so the
+// heartbeat never waits on the engine.
+type containerReportCache struct {
+	reports atomic.Pointer[[]declaredsession.SessionReport]
+}
+
+func (c *containerReportCache) refresh(runner *containersession.Runner, snapshot declaredsession.Snapshot) {
+	ctx, cancel := context.WithTimeout(context.Background(), containerSessionResealEvery)
+	defer cancel()
+	reports := runner.Report(ctx, snapshot)
+	if ctx.Err() != nil {
+		return // a cut-short observation is not a state
+	}
+	c.reports.Store(&reports)
+}
+
+func (c *containerReportCache) latest() []declaredsession.SessionReport {
+	if p := c.reports.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// mergeDeclaredReports joins the host reconciler's report and the container
+// session report into the one heartbeat block. Either side may be nil.
+func mergeDeclaredReports(host func() *declaredsession.Report, container func() []declaredsession.SessionReport) func() *declaredsession.Report {
+	if host == nil && container == nil {
+		return nil
+	}
+	return func() *declaredsession.Report {
+		var base *declaredsession.Report
+		if host != nil {
+			base = host()
+		}
+		if container == nil {
+			return base
+		}
+		return base.WithSessions(container())
+	}
+}
+
+// containerSessionReports is the `citadel sessions status` view of the
+// container sessions declared in nodeDir. It is a seam so command tests need no
+// engine. When no runner can be built (root, no executable) every container
+// session reports observe_failed rather than being left out.
+var containerSessionReports = func(ctx context.Context, nodeDir string) []declaredsession.SessionReport {
+	snapshot, err := declaredsession.LoadConfig(nodeDir)
+	if err != nil {
+		return nil // the host report already says config_error
+	}
+	runner, err := newContainerSessionRunner(nodeDir, false)
+	if err != nil {
+		var out []declaredsession.SessionReport
+		for _, d := range snapshot.Sessions {
+			if d.IsContainer() {
+				out = append(out, declaredsession.SessionReport{
+					Name: d.Name, Harness: d.Harness, Class: d.Class, Mode: d.Mode,
+					Runtime: containersession.RuntimeContainer, State: containersession.StateObserveFailed,
+				})
+			}
+		}
+		return out
+	}
+	return runner.Report(ctx, snapshot)
 }

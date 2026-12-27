@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/nodevault"
@@ -312,19 +313,50 @@ func runPasscodeRotate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	policy := nodevault.LoadPolicy(network.GetNodeConfigDir())
-	if err := v.ChangePIN(oldPIN, newPIN, policy, true); err != nil {
+	nodeDir := network.GetNodeConfigDir()
+	policy := nodevault.LoadPolicy(nodeDir)
+	rekeyed, pending, err := rotateMasterPIN(nodeDir, oldPIN, newPIN, policy)
+	if err != nil {
 		if errors.Is(err, nodevault.ErrWrongPIN) {
 			return fmt.Errorf("current master PIN is incorrect")
 		}
 		if nodevault.IsLockedOut(err) {
 			return err
 		}
+		if errors.Is(err, cobrowseprofile.ErrProfilesInUse) {
+			return fmt.Errorf("rotate master PIN: a saved browser profile is open in a running session; stop it and try again")
+		}
 		return fmt.Errorf("rotate master PIN: %w", err)
 	}
-	fmt.Println("Master PIN rotated. Existing encrypted data was re-keyed without re-encryption.")
+	if rekeyed {
+		fmt.Println("Master PIN rotated. The old PIN was too short to protect data on disk, so a new encryption key was generated and saved browser profiles were re-encrypted under it.")
+		if pending {
+			fmt.Println("Some saved profiles finish switching to the new key the next time they are opened.")
+		}
+	} else {
+		fmt.Println("Master PIN rotated. Existing encrypted data was re-keyed without re-encryption.")
+	}
 	printBadgeLine(v.Status())
 	return nil
+}
+
+// rotateMasterPIN changes the master secret of the vault in nodeDir (#1649).
+// When the current secret is below the at-rest threshold the vault key may
+// already be exposed to an offline guess against an old copy of the vault, so
+// cobrowseprofile.RotateSecret replaces it and re-seals the node's saved
+// profiles; rekeyed reports that. pending reports a re-key whose profiles
+// finish switching on their next open (cobrowseprofile.ErrRekeyPending), which
+// is a success.
+func rotateMasterPIN(nodeDir, oldPIN, newPIN string, policy nodevault.Policy) (rekeyed, pending bool, err error) {
+	rekeyed = !nodevault.MeetsAtRest(oldPIN, policy)
+	err = cobrowseprofile.RotateSecret(nodeDir, oldPIN, newPIN, policy, true)
+	if errors.Is(err, cobrowseprofile.ErrRekeyPending) {
+		return rekeyed, true, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return rekeyed, false, nil
 }
 
 func runPasscodeStatus(cmd *cobra.Command, args []string) error {

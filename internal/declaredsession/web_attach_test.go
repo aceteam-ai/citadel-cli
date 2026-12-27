@@ -14,7 +14,7 @@ func webAttachFrame(h *holder, readonly, takeControl bool) wireFrame {
 	return f
 }
 
-func activeTerminal(h *holder) {
+func activeWebTerminal(h *holder) {
 	h.terminal = &terminalIO{queue: make(chan inputOperation, viewerQueueSize), done: make(chan struct{}), generation: h.state.ChildGeneration}
 }
 
@@ -23,7 +23,7 @@ func TestWebAttachDefaultsToReadonlyEvenWhenLocalIsInteractive(t *testing.T) {
 	if h.declaration.Attach.Web != "readonly" || h.declaration.Attach.Local != "interactive" {
 		t.Fatalf("fixture defaults changed: %+v", h.declaration.Attach)
 	}
-	activeTerminal(h)
+	activeWebTerminal(h)
 	viewer := testViewer("web", false)
 	reply := h.attach(holderRequest{viewer: viewer, frame: webAttachFrame(h, false, true)})
 	if reply.err != nil || !reply.frame.ReadOnly || !viewer.ceiling || !viewer.web {
@@ -45,6 +45,19 @@ func TestWebAttachDefaultsToReadonlyEvenWhenLocalIsInteractive(t *testing.T) {
 	f.Data = []byte("typed")
 	if got := h.viewerOperation(holderRequest{viewer: viewer, frame: f}); !errors.Is(got.err, ErrRole) || len(h.terminal.queue) != 0 {
 		t.Fatal("readonly web input reached the terminal")
+	}
+}
+
+func TestHeadlessWebAttachRemainsReadonlyWhenWebPolicyIsInteractive(t *testing.T) {
+	h, _ := headlessFixture()
+	h.declaration.Attach.Web = "interactive"
+	viewer := testViewer("web", false)
+	reply := h.attach(holderRequest{viewer: viewer, frame: webAttachFrame(h, false, true)})
+	if reply.err != nil || !reply.frame.ReadOnly || !viewer.ceiling || h.controlPending {
+		t.Fatalf("headless web viewer granted control: %+v", reply)
+	}
+	if got := h.viewerOperation(holderRequest{viewer: viewer, frame: frame("take_control")}); !errors.Is(got.err, ErrRole) {
+		t.Fatalf("headless web viewer took control: %v", got.err)
 	}
 }
 
@@ -78,7 +91,7 @@ func TestWebAttachDenyRefusesWithStableReason(t *testing.T) {
 func TestWebInteractiveOnlyWhenDeclaredAndClientMayOnlyNarrow(t *testing.T) {
 	h, _ := holderFixture()
 	h.declaration.Attach.Web = "interactive"
-	activeTerminal(h)
+	activeWebTerminal(h)
 	viewer := testViewer("web", false)
 	reply := h.attach(holderRequest{viewer: viewer, frame: webAttachFrame(h, false, false)})
 	if reply.err != nil || viewer.ceiling || !h.controlPending {

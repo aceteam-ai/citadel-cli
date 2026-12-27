@@ -269,7 +269,7 @@ func OpenHandle(baseDir, name, pin string, v *nodevault.Vault) (*Handle, error) 
 // unseal/extract error returns without leaving a partial profile the caller might
 // treat as authentic.
 func (h *Handle) Materialize(dir string) error {
-	blob, err := readSealedBlob(h.storePath)
+	blob, err := h.readBlob()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // first use: fresh empty profile
@@ -316,7 +316,21 @@ func (h *Handle) Persist(dir string) error {
 	if err := writeFileAtomic(h.storePath, blob, 0o600); err != nil {
 		return fmt.Errorf("cobrowseprofile: write store: %w", err)
 	}
+	// A staged re-keyed copy was settled when the profile was materialized; one
+	// left now is stale and must never replace what was just written.
+	if err := removeStaged(h.storePath); err != nil {
+		return fmt.Errorf("cobrowseprofile: remove stale re-keyed profile: %w", err)
+	}
 	return nil
+}
+
+// readBlob reads the stored blob after settling any copy an interrupted vault
+// re-key left beside it (settleStaged). The handle holds the profile lock.
+func (h *Handle) readBlob() ([]byte, error) {
+	if err := settleStaged(h.storePath, h.context, h.sess); err != nil {
+		return nil, err
+	}
+	return readSealedBlob(h.storePath)
 }
 
 // ProfileIdentity names the sealed profile this handle decrypts: the absolute
@@ -361,6 +375,9 @@ func Reset(baseDir, name string) error {
 	}
 	defer releaseProfileLock(sp)
 	if err := os.Remove(sp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cobrowseprofile: reset: %w", err)
+	}
+	if err := removeStaged(sp); err != nil {
 		return fmt.Errorf("cobrowseprofile: reset: %w", err)
 	}
 	return nil

@@ -20,3 +20,8 @@ func serveCIRunner(ciServeOptions) error         { return cirunner.ErrUnsupporte
 func applyCIFirewall(string) error               { return cirunner.ErrUnsupportedPlatform }
 func provisionCIRunner(ciProvisionOptions) error { return cirunner.ErrUnsupportedPlatform }
 func unprovisionCIRunner() error                 { return cirunner.ErrUnsupportedPlatform }
+func setCIHostOnLink(string) error               { return cirunner.ErrUnsupportedPlatform }
+
+func ciSupervisorClient() cirunner.SupervisorClient {
+	return cirunner.SocketClient{Path: ciHandoffSocket}
+}
