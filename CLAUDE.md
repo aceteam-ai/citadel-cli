@@ -486,7 +486,12 @@ bound over the whole harness config dir, and `declaredsession.HarnessConfigFor` 
 on tmpfs. `ResealBundle` captures a rotated token before `Wipe`; the worker re-seals awake sessions
 on a poll (`ResealOnce`) so a reboot does not lose a rotation; a failed re-seal keeps the secrets
 for a retry. `nodevault.KeyCompartment` is deliberately not a `Session`, so it cannot satisfy an
-at-rest passphrase-floor consumer. `containersession.Decide` is the boot wake rule (`cmd.reconcileContainerSessions`, run by
+at-rest passphrase-floor consumer. `SealedFileStore` binds a per-session compartment identity
+(created by the first `Save`, so it exists before the first wake) into the AEAD context, and
+`SealedFileStore.Erase` removes it before the bundle. `Runner.Destroy` (`citadel sessions destroy`,
+refused by `cmd.refuseDestroyDeclared` while the name is still declared) erases the container,
+volume, compartment, intent and view dir, so a name declared again inherits nothing (#1834).
+`containersession.Decide` is the boot wake rule (`cmd.reconcileContainerSessions`, run by
 the single-instance worker): a stopped container exiting non-zero is woken, exit 0 stays down
 (`declaredsession.RunContainerHolder` exits non-zero whenever signalled, so a reboot-killed
 session never looks like a clean exit), and no container with a volume is a deliberate sleep.
