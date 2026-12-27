@@ -89,3 +89,15 @@ func TestBrowserHeartbeatReportsLivePermission(t *testing.T) {
 		t.Fatal("revocation not reported")
 	}
 }
+
+func TestBrowserStartupPasscodeWarning(t *testing.T) {
+	p := config.DefaultPermissions()
+	p.Browser = true
+	if got := sensitiveCapabilityPasscodeWarning(p); !strings.Contains(got, "Browser") {
+		t.Fatalf("missing Browser passcode reminder: %q", got)
+	}
+	p.SetupPosture = config.SetupPostureCobrowseOnly
+	if got := sensitiveCapabilityPasscodeWarning(p); got != "" {
+		t.Fatalf("setup session does not need a passcode: %q", got)
+	}
+}

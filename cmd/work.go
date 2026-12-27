@@ -3695,6 +3695,9 @@ func sensitiveCapabilityPasscodeWarning(perms *config.Permissions) string {
 	if perms.Desktop {
 		enabled = append(enabled, "Desktop")
 	}
+	if perms.Browser && perms.SetupPosture == "" {
+		enabled = append(enabled, "Browser")
+	}
 	if perms.Files {
 		enabled = append(enabled, "Files")
 	}
