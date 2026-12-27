@@ -10,6 +10,7 @@ import (
 const (
 	maxIFDEntries = 256
 	maxSubIFDs    = 16
+	maxIFDs       = 16
 )
 
 type tiffReader struct {
@@ -36,6 +37,7 @@ type ifd struct {
 	exifIFD     uint32
 	jpegOffset  uint32
 	jpegLength  uint32
+	nextIFD     uint32
 }
 
 func (t tiffReader) parseIFD(offset uint32) (ifd, error) {
@@ -65,8 +67,8 @@ func (t tiffReader) parseIFD(offset uint32) (ifd, error) {
 			if out.orientation < 1 || out.orientation > 8 {
 				return out, ErrInvalidImage
 			}
-		case 0x014a: // SubIFDs
-			if typ != 4 || n == 0 || n > maxSubIFDs || len(out.subIFDs) != 0 {
+		case 0x014a: // SubIFDs (LONG or IFD pointer)
+			if (typ != 4 && typ != 13) || n == 0 || n > maxSubIFDs || len(out.subIFDs) != 0 {
 				return out, ErrInvalidImage
 			}
 			if n == 1 {
@@ -116,6 +118,7 @@ func (t tiffReader) parseIFD(offset uint32) (ifd, error) {
 	if (out.jpegOffset == 0) != (out.jpegLength == 0) {
 		return out, ErrInvalidImage
 	}
+	out.nextIFD = t.order.Uint32(entries[count*12:])
 	return out, nil
 }
 
@@ -176,8 +179,16 @@ func rawPreview(source io.ReaderAt, size int64) ([]byte, int, string, error) {
 	}
 	ifds := []ifd{root}
 	visited := map[uint32]bool{rootOffset: true}
-	for _, offset := range root.subIFDs {
+	pending := append([]uint32{root.nextIFD}, root.subIFDs...)
+	for i := 0; i < len(pending); i++ {
+		offset := pending[i]
+		if offset == 0 {
+			continue
+		}
 		if visited[offset] {
+			return nil, 0, "", ErrInvalidImage
+		}
+		if len(ifds) >= maxIFDs {
 			return nil, 0, "", ErrInvalidImage
 		}
 		visited[offset] = true
@@ -186,18 +197,20 @@ func rawPreview(source io.ReaderAt, size int64) ([]byte, int, string, error) {
 			return nil, 0, "", err
 		}
 		ifds = append(ifds, child)
+		pending = append(pending, child.nextIFD)
+		pending = append(pending, child.subIFDs...)
 	}
-	var best []byte
+	var best ifd
 	var bestArea int64
 	for _, candidate := range ifds {
 		if candidate.jpegLength == 0 {
 			continue
 		}
-		data, err := readRange(source, size, int64(candidate.jpegOffset), int64(candidate.jpegLength))
-		if err != nil {
-			return nil, 0, "", err
+		offset, length := int64(candidate.jpegOffset), int64(candidate.jpegLength)
+		if offset < 0 || length < 1 || length > maxJPEGBytes || offset > size || length > size-offset {
+			return nil, 0, "", ErrInvalidImage
 		}
-		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		cfg, err := jpeg.DecodeConfig(io.NewSectionReader(source, offset, length))
 		if err != nil {
 			continue
 		}
@@ -206,14 +219,24 @@ func rawPreview(source io.ReaderAt, size int64) ([]byte, int, string, error) {
 			return nil, 0, "", ErrInvalidImage
 		}
 		if area > bestArea {
-			best, bestArea = data, area
+			best, bestArea = candidate, area
 		}
 	}
-	if best == nil {
+	if bestArea == 0 {
 		return nil, 0, "", ErrNoPreview
 	}
+	data, err := readRange(source, size, int64(best.jpegOffset), int64(best.jpegLength))
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if root.orientation == 0 {
+		root.orientation = best.orientation
+	}
+	if root.captureTime == "" {
+		root.captureTime = best.captureTime
+	}
 	if root.orientation == 0 || root.captureTime == "" {
-		previewOrientation, previewTime := jpegMetadata(best)
+		previewOrientation, previewTime := jpegMetadata(data)
 		if root.orientation == 0 {
 			root.orientation = previewOrientation
 		}
@@ -221,7 +244,7 @@ func rawPreview(source io.ReaderAt, size int64) ([]byte, int, string, error) {
 			root.captureTime = previewTime
 		}
 	}
-	return best, root.orientation, root.captureTime, nil
+	return data, root.orientation, root.captureTime, nil
 }
 
 // jpegMetadata reads only the APP segments before the image scan.

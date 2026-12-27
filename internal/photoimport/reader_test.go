@@ -40,16 +40,18 @@ func putEntry(b []byte, offset int, tag, typ uint16, count, value uint32) {
 // generated in memory, with no camera file in the test tree.
 func rawFixture(orientation int) []byte {
 	small, large := syntheticJPEG(4, 6), syntheticJPEG(8, 12)
-	const root, child, smallAt, largeAt = 8, 64, 128, 2048
+	const root, child, captureAt, smallAt, largeAt = 8, 96, 160, 256, 2048
 	b := make([]byte, largeAt+len(large))
 	copy(b, "II")
 	binary.LittleEndian.PutUint16(b[2:], 42)
 	binary.LittleEndian.PutUint32(b[4:], root)
-	binary.LittleEndian.PutUint16(b[root:], 4)
+	binary.LittleEndian.PutUint16(b[root:], 5)
 	putEntry(b, root+2, 0x0112, 3, 1, uint32(orientation))
 	putEntry(b, root+14, 0x014a, 4, 1, child)
 	putEntry(b, root+26, 0x0201, 4, 1, smallAt)
 	putEntry(b, root+38, 0x0202, 4, 1, uint32(len(small)))
+	putEntry(b, root+50, 0x0132, 2, 20, captureAt)
+	copy(b[captureAt:], "2026:12:25 12:34:56\x00")
 	binary.LittleEndian.PutUint16(b[child:], 2)
 	putEntry(b, child+2, 0x0201, 4, 1, largeAt)
 	putEntry(b, child+14, 0x0202, 4, 1, uint32(len(large)))
@@ -71,7 +73,7 @@ func TestRAWPreviewAndManifest(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if entry.Width != 8 || entry.Height != 5 || entry.OrientationApplied != 6 {
+			if entry.Width != 8 || entry.Height != 5 || entry.OrientationApplied != 6 || entry.CaptureTime != "2026:12:25 12:34:56" {
 				t.Fatalf("wrong preview or orientation: %+v", entry)
 			}
 			out, err := os.ReadFile(output)
@@ -162,7 +164,7 @@ func TestBoundsAndUnsupported(t *testing.T) {
 	for name, mutate := range map[string]func([]byte) []byte{
 		"truncated":        func(b []byte) []byte { return b[:12] },
 		"ifd_loop":         func(b []byte) []byte { binary.LittleEndian.PutUint32(b[8+14+8:], 8); return b },
-		"hostile_offset":   func(b []byte) []byte { binary.LittleEndian.PutUint32(b[64+2+8:], 0xffffffff); return b },
+		"hostile_offset":   func(b []byte) []byte { binary.LittleEndian.PutUint32(b[96+2+8:], 0xffffffff); return b },
 		"too_many_entries": func(b []byte) []byte { binary.LittleEndian.PutUint16(b[8:], 257); return b },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -180,5 +182,29 @@ func TestBoundsAndUnsupported(t *testing.T) {
 	_, _, err = Render(bytes.NewReader(valid), int64(len(valid)), ".heic", 4)
 	if !errors.Is(err, ErrUnsupportedFormat) {
 		t.Fatalf("got %v, want unsupported", err)
+	}
+}
+
+func TestTIFFNextIFDAndIFDPointer(t *testing.T) {
+	for name, mutate := range map[string]func([]byte){
+		"next_ifd": func(b []byte) {
+			binary.LittleEndian.PutUint16(b[8+14:], 0x9999)
+			binary.LittleEndian.PutUint32(b[8+2+5*12:], 96)
+		},
+		"ifd_pointer": func(b []byte) {
+			binary.LittleEndian.PutUint16(b[8+14+2:], 13)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := rawFixture(1)
+			mutate(b)
+			entry, _, err := Render(bytes.NewReader(b), int64(len(b)), ".cr2", 12)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entry.Width != 8 || entry.Height != 12 {
+				t.Fatalf("selected wrong preview: %+v", entry)
+			}
+		})
 	}
 }
