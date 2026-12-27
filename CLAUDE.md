@@ -3431,6 +3431,18 @@ guard in `internal/reconcile/loop.go` refuses the destructive converge and still
 reports, deliberately leaving `AppliedRevision` empty because nothing was
 applied. `TestRefuseFullWipeReportOmitsAppliedRevision` pins that.
 
+### Local module supervision (citadel-cli#2535, first slice)
+
+`supervise.Prober` owns the health probes (http and tcp dial loopback only with no proxy
+or redirect; command is an argv through a `CommandRunner`, `ContainerCommandRunner` for
+the runtime seam) and fails closed on any error, timeout or missing seam;
+`HealthCheck.Validate` decides what a check may name. `supervise.Supervisor.Step` owns
+the restart decision per `RestartPolicy`, the burst budget (`Backoff`, reset by
+`HealthyResetAfter` of healthy uptime, lifetime `RestartCount` kept), the crash record
+and the immediate, rate-limited unresponsive push. A container target must run with the
+engine restart policy `no`. Nothing wires it yet: the wire fields wait on the control
+plane freezing the proto field numbers. Tests: `internal/supervise`.
+
 ### Provenance-scoped uninstall + the WhatsApp bridge as a module (citadel#624 Part 1)
 
 `reconcile.Reconcile`'s tombstone branch (`internal/reconcile/engine.go`)
