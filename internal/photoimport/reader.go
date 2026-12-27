@@ -5,13 +5,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"image"
 	"image/jpeg"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/image/draw"
@@ -30,8 +27,6 @@ var (
 
 // ManifestEntry describes a rendered JPEG without recording source paths.
 type ManifestEntry struct {
-	SourceName         string `json:"source_name"`
-	OutputName         string `json:"output_name"`
 	Width              int    `json:"width"`
 	Height             int    `json:"height"`
 	Bytes              int    `json:"bytes"`
@@ -40,59 +35,9 @@ type ManifestEntry struct {
 	CaptureTime        string `json:"capture_time,omitempty"`
 }
 
-// ConvertFile writes a metadata-free JPEG and a JSON manifest entry beside it.
-// An empty target edge uses half the source rendition's long edge.
-func ConvertFile(sourcePath, outputPath string, targetLongEdge int) (ManifestEntry, error) {
-	var entry ManifestEntry
-	f, err := os.Open(sourcePath)
-	if err != nil {
-		return entry, err
-	}
-	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil {
-		return entry, err
-	}
-	if !stat.Mode().IsRegular() {
-		return entry, ErrInvalidImage
-	}
-	entry, rendered, err := Render(f, stat.Size(), filepath.Ext(sourcePath), targetLongEdge)
-	if err != nil {
-		return entry, err
-	}
-	entry.SourceName, entry.OutputName = filepath.Base(sourcePath), filepath.Base(outputPath)
-	manifest, err := json.MarshalIndent(entry, "", "  ")
-	if err != nil {
-		return entry, err
-	}
-	manifest = append(manifest, '\n')
-	if err := writeExclusive(outputPath, rendered); err != nil {
-		return entry, err
-	}
-	if err := writeExclusive(outputPath+".json", manifest); err != nil {
-		_ = os.Remove(outputPath)
-		return entry, err
-	}
-	return entry, nil
-}
-
-func writeExclusive(path string, content []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	if _, err = f.Write(content); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err = f.Close(); err != nil {
-		_ = os.Remove(path)
-	}
-	return err
-}
-
-// Render reads only the selected JPEG range from a RAW source.
+// Render returns a metadata-free JPEG and a manifest entry in memory. It reads
+// only the selected JPEG range from a RAW source. An empty target edge uses
+// half the source rendition's long edge.
 func Render(source io.ReaderAt, size int64, extension string, targetLongEdge int) (ManifestEntry, []byte, error) {
 	var entry ManifestEntry
 	if size < 4 || targetLongEdge < 0 {

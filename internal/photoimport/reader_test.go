@@ -5,13 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -63,22 +60,13 @@ func rawFixture(orientation int) []byte {
 func TestRAWPreviewAndManifest(t *testing.T) {
 	for _, ext := range []string{".nef", ".cr2", ".arw", ".dng"} {
 		t.Run(ext, func(t *testing.T) {
-			dir := t.TempDir()
-			source := filepath.Join(dir, "source"+ext)
-			output := filepath.Join(dir, "result.jpg")
-			if err := os.WriteFile(source, rawFixture(6), 0600); err != nil {
-				t.Fatal(err)
-			}
-			entry, err := ConvertFile(source, output, 8)
+			source := rawFixture(6)
+			entry, out, err := Render(bytes.NewReader(source), int64(len(source)), ext, 8)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if entry.Width != 8 || entry.Height != 5 || entry.OrientationApplied != 6 || entry.CaptureTime != "2026:12:25 12:34:56" {
 				t.Fatalf("wrong preview or orientation: %+v", entry)
-			}
-			out, err := os.ReadFile(output)
-			if err != nil {
-				t.Fatal(err)
 			}
 			if bytes.Contains(out, []byte("Exif")) {
 				t.Fatal("output retained EXIF")
@@ -86,17 +74,6 @@ func TestRAWPreviewAndManifest(t *testing.T) {
 			digest := sha256.Sum256(out)
 			if entry.Bytes != len(out) || entry.SHA256 != hex.EncodeToString(digest[:]) {
 				t.Fatal("manifest digest or length differs")
-			}
-			manifest, err := os.ReadFile(output + ".json")
-			if err != nil {
-				t.Fatal(err)
-			}
-			var saved ManifestEntry
-			if err := json.Unmarshal(manifest, &saved); err != nil {
-				t.Fatal(err)
-			}
-			if saved != entry || saved.SourceName != "source"+ext || saved.OutputName != "result.jpg" {
-				t.Fatalf("manifest mismatch: %+v", saved)
 			}
 		})
 	}
@@ -166,6 +143,24 @@ func TestBoundsAndUnsupported(t *testing.T) {
 		"ifd_loop":         func(b []byte) []byte { binary.LittleEndian.PutUint32(b[8+14+8:], 8); return b },
 		"hostile_offset":   func(b []byte) []byte { binary.LittleEndian.PutUint32(b[96+2+8:], 0xffffffff); return b },
 		"too_many_entries": func(b []byte) []byte { binary.LittleEndian.PutUint16(b[8:], 257); return b },
+		"subifd_count_cap": func(b []byte) []byte {
+			binary.LittleEndian.PutUint32(b[8+14+4:], maxSubIFDs+1)
+			return b
+		},
+		"raw_jpeg_byte_cap": func(b []byte) []byte {
+			binary.LittleEndian.PutUint32(b[96+14+8:], maxJPEGBytes+1)
+			return b
+		},
+		"pixel_area_cap": func(b []byte) []byte {
+			const largeAt = 2048
+			sof := bytes.Index(b[largeAt:], []byte{0xff, 0xc0})
+			if sof < 0 {
+				t.Fatal("synthetic JPEG has no SOF0 marker")
+			}
+			binary.BigEndian.PutUint16(b[largeAt+sof+5:], 10001)
+			binary.BigEndian.PutUint16(b[largeAt+sof+7:], 10000)
+			return b
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := mutate(bytes.Clone(valid))
@@ -175,7 +170,12 @@ func TestBoundsAndUnsupported(t *testing.T) {
 			}
 		})
 	}
-	_, _, err := Render(bytes.NewReader(valid), int64(len(valid)), ".dng", 100)
+	jpegData := syntheticJPEG(4, 6)
+	_, _, err := Render(bytes.NewReader(jpegData), maxJPEGBytes+1, ".jpg", 4)
+	if !errors.Is(err, ErrInvalidImage) {
+		t.Fatalf("direct JPEG byte cap: got %v, want invalid image", err)
+	}
+	_, _, err = Render(bytes.NewReader(valid), int64(len(valid)), ".dng", 100)
 	if !errors.Is(err, ErrNoPreview) {
 		t.Fatalf("got %v, want no preview", err)
 	}
