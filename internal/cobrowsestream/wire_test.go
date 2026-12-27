@@ -44,6 +44,10 @@ func TestParseInputMessage(t *testing.T) {
 
 		{"select probe", `{"type":"select_probe","x":0.5,"y":0.25,"probe_id":"probe-one"}`, true, InputTypeSelectProbe},
 		{"select", `{"type":"select","x":0.5,"y":0.25,"value":"VT"}`, true, InputTypeSelect},
+		{"selection read", `{"type":"selection_read","request_id":"copy_1"}`, true, InputTypeSelectionRead},
+		{"selection read without id", `{"type":"selection_read"}`, false, ""},
+		{"selection read bad id", `{"type":"selection_read","request_id":"bad text"}`, false, ""},
+		{"selection read long id", `{"type":"selection_read","request_id":"` + strings.Repeat("x", 65) + `"}`, false, ""},
 		{"unknown type", `{"type":"scroll"}`, false, ""},
 		{"no type", `{"x":0.5}`, false, ""},
 		{"garbage", `not json`, false, ""},
@@ -62,6 +66,10 @@ func TestParseInputMessage(t *testing.T) {
 	probe, ok := parseInputMessage([]byte(`{"type":"select_probe","probe_id":"probe-one"}`))
 	if !ok || probe.ProbeID != "probe-one" {
 		t.Fatalf("probe id was not parsed: %#v, ok=%v", probe, ok)
+	}
+	selection, ok := parseInputMessage([]byte(`{"type":"selection_read","request_id":"copy_1"}`))
+	if !ok || selection.RequestID != "copy_1" {
+		t.Fatalf("selection request id was not parsed: %#v, ok=%v", selection, ok)
 	}
 }
 

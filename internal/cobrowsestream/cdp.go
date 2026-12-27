@@ -677,6 +677,78 @@ func (c *cdpClient) selectAt(m InputMessage) (map[string]any, error) {
 	return value, nil
 }
 
+// readSelection reads only the current, visible DOM selection. It never reads
+// the browser clipboard or an input value. Error codes are fixed so neither
+// logs nor audit can accidentally carry page text.
+func (c *cdpClient) readSelection() (string, string) {
+	const expr = `(function(){
+		const selection = window.getSelection();
+		if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return {error:"empty"};
+		const active = document.activeElement;
+		if (active && /^(INPUT|TEXTAREA)$/.test(active.tagName)) return {error:"forbidden"};
+		const range = selection.getRangeAt(0);
+		if (range.startContainer.getRootNode() !== document ||
+			range.endContainer.getRootNode() !== document) return {error:"hidden"};
+		const text = selection.toString();
+		if (!text) return {error:"empty"};
+		if (text.length > 4096 || new TextEncoder().encode(text).length > 4096) return {error:"too_large"};
+		const onScreen = rects => Array.from(rects).some(r =>
+			r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 &&
+			r.left < innerWidth && r.top < innerHeight);
+		if (!onScreen(range.getClientRects())) return {error:"hidden"};
+		const blocked = node => {
+			for (let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement; el; el = el.parentElement) {
+				if (el.hidden || el.inert || el.getAttribute("aria-hidden") === "true" ||
+					/^(INPUT|TEXTAREA)$/.test(el.tagName) || el.getAttribute("type") === "password") return true;
+				const style = getComputedStyle(el);
+				if (style.display === "none" || style.visibility !== "visible" ||
+					style.contentVisibility === "hidden" || Number(style.opacity) === 0) return true;
+			}
+			return false;
+		};
+		const root = range.commonAncestorContainer;
+		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+		let node = root.nodeType === Node.TEXT_NODE ? root : walker.nextNode();
+		let count = 0;
+		for (; node; node = walker.nextNode()) {
+			if (!range.intersectsNode(node)) continue;
+			if (++count > 256) return {error:"too_complex"};
+			if (blocked(node)) return {error:"hidden"};
+			const rect = document.createRange();
+			rect.selectNodeContents(node);
+			if (!onScreen(rect.getClientRects())) return {error:"hidden"};
+		}
+		return count ? {text} : {error:"hidden"};
+	})()`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := c.command(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true})
+	if err != nil || res["exceptionDetails"] != nil {
+		return "", "unavailable"
+	}
+	remote, ok := res["result"].(map[string]any)
+	if !ok {
+		return "", "unavailable"
+	}
+	value, ok := remote["value"].(map[string]any)
+	if !ok {
+		return "", "unavailable"
+	}
+	if code, ok := value["error"].(string); ok {
+		switch code {
+		case "empty", "forbidden", "hidden", "too_large", "too_complex":
+			return "", code
+		default:
+			return "", "unavailable"
+		}
+	}
+	text, ok := value["text"].(string)
+	if !ok || text == "" || len(text) > maxSelectionBytes {
+		return "", "too_large"
+	}
+	return text, ""
+}
+
 // mouseButton defaults an empty/unknown button to "none" so a bare mouseMoved
 // (no button) is valid CDP.
 func mouseButton(b string) string {
