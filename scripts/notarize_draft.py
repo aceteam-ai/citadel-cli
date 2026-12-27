@@ -352,6 +352,20 @@ def accepted_submission(runner, path, profile, keychain):
     return submission_id
 
 
+def app_executable(app, name):
+    """Refuse links at every bundle component before reading or replacing code."""
+    path = app
+    for component in ('Contents', 'MacOS', name):
+        path = path / component
+        require(not path.is_symlink(), 'macOS app executable path contains a symlink')
+    require(path.is_file(), 'macOS app executables are unavailable')
+    try:
+        path.resolve(strict=True).relative_to(app.resolve(strict=True))
+    except (OSError, ValueError, RuntimeError):
+        raise Refused('macOS app executable escapes the bundle') from None
+    return path
+
+
 def notarize_dmg(runner, dmg_path, unsigned_binary_sha256, signed_binary, profile,
                  keychain, identity, team_id):
     """Sign and staple the app, then sign, notarize and staple its disk image."""
@@ -373,11 +387,8 @@ def notarize_dmg(runner, dmg_path, unsigned_binary_sha256, signed_binary, profil
         finally:
             runner.run(['hdiutil', 'detach', str(mount)], timeout=300)
         app = contents / 'Citadel.app'
-        helper = app / 'Contents/MacOS/citadel'
-        desktop = app / 'Contents/MacOS/citadel-desktop'
-        require(helper.is_file() and not helper.is_symlink()
-                and desktop.is_file() and not desktop.is_symlink(),
-                'macOS app executables are unavailable')
+        helper = app_executable(app, 'citadel')
+        desktop = app_executable(app, 'citadel-desktop')
         with helper.open('rb') as file:
             require(hashlib.file_digest(file, 'sha256').hexdigest() == unsigned_binary_sha256,
                     'bundled helper differs from the CI Darwin archive')

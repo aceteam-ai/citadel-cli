@@ -605,6 +605,47 @@ class ReleaseDraftTests(unittest.TestCase):
                 'test-profile', 'test-keychain', 'test-identity', 'TESTTEAM01')
         self.assertFalse(any(argv[0] == 'codesign' for argv in refused.calls))
 
+    def test_dmg_stage_refuses_symlinked_executable_directories(self):
+        unsigned = b'unsigned helper'
+        signed = b'signed helper'
+        image = pathlib.Path(self.tmp.name) / 'unsigned.dmg'
+        image.write_bytes(b'unsigned disk image')
+
+        for linked_dir in ('Contents', 'MacOS'):
+            with self.subTest(linked_dir=linked_dir):
+                outside = pathlib.Path(self.tmp.name) / f'outside-{linked_dir}'
+                executables = outside / 'MacOS' if linked_dir == 'Contents' else outside
+                executables.mkdir(parents=True)
+                helper = executables / 'citadel'
+                helper.write_bytes(unsigned)
+                (executables / 'citadel-desktop').write_bytes(b'desktop')
+
+                class DmgRunner:
+                    def __init__(self):
+                        self.calls = []
+
+                    def run(self, argv, *, timeout=60):
+                        self.calls.append(argv)
+                        if argv[:2] == ['hdiutil', 'attach']:
+                            mount = pathlib.Path(argv[argv.index('-mountpoint') + 1])
+                            app = mount / 'Citadel.app'
+                            if linked_dir == 'Contents':
+                                app.mkdir()
+                                (app / 'Contents').symlink_to(outside, target_is_directory=True)
+                            else:
+                                contents = app / 'Contents'
+                                contents.mkdir(parents=True)
+                                (contents / 'MacOS').symlink_to(outside, target_is_directory=True)
+                        return ''
+
+                runner = DmgRunner()
+                with self.assertRaisesRegex(release.notary.Refused, 'symlink'):
+                    release.notary.notarize_dmg(
+                        runner, image, hashlib.sha256(unsigned).hexdigest(), signed,
+                        'test-profile', 'test-keychain', 'test-identity', 'TESTTEAM01')
+                self.assertEqual(helper.read_bytes(), unsigned)
+                self.assertFalse(any(argv[0] == 'codesign' for argv in runner.calls))
+
     def test_platform_contract_is_exact(self):
         names = release.archive_names('v2.242.0')
         self.assertEqual(len(names), 6)
