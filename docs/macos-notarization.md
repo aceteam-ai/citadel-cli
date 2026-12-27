@@ -50,8 +50,11 @@ draft; publication remains a third, explicit human decision.
    `~/.config/citadel-release/stage-a-attestation-ed25519.pem` on the Mac.
    The release machine pins its matching public key at
    `~/.config/citadel-release/stage-a-attestation-ed25519.pub.pem`, outside
-   the repository. Neither key may be an updater-trusted release key. The
-   private file must be regular and accessible only to its owner. Provision
+   the repository. Neither key may be an updater-trusted release key. Each
+   file must be a regular file (not a symlink) owned by the user running the
+   command; the private file must be accessible only to that user and the
+   public file must not be writable by group or others. Each is opened once
+   and judged on the open file (`releasesign.readKeyFile`). Provision
    these files manually until the setup helper lands; the release command
    does not create keys.
 5. On the release machine, pin the expected 10-character Apple team ID in
@@ -77,9 +80,10 @@ scripts/stage-a-preflight.sh --profile alternate-profile
 It checks the selected keychain's owner and unlock state, its one valid
 Developer ID Application identity, signing and verification of a temporary
 copy of a system binary, a read-only notary history query, GitHub release-read
-access and the local Go version against `go.mod` with automatic toolchain
-download disabled. It removes the temporary copy and never selects or changes
-a draft release. Each failure reports a fixed reason without tool output.
+access, the local Go version against `go.mod` with automatic toolchain
+download disabled, and that the stage A attestation private key loads
+(`releasesign check-attest-key`, which prints only the key id). It removes
+the temporary copy and never selects or changes a draft release. Each failure reports a fixed reason without tool output.
 The Apple-only path also takes a fixed per-user stage A lock before it can
 make a network write; a concurrent manual or agent run refuses without
 touching the draft.
@@ -90,8 +94,10 @@ scripts/notarize-draft.sh vX.Y.Z --apple-only --profile alternate-profile
 ```
 
 The command checks the CI receipt and all six original archive digests before
-opening the Darwin archives. It signs each `citadel` Mach-O with hardened
-runtime and a timestamp, verifies the code signature, submits a temporary ZIP
+opening the Darwin archives, and checks the attestation private key before
+any notary submission, so a missing or invalid key refuses before Apple sees
+the archives. The key check and the attestation run Go with
+`GOTOOLCHAIN=local`. It signs each `citadel` Mach-O with hardened runtime and a timestamp, verifies the code signature, submits a temporary ZIP
 to `notarytool` using the stored profile, requires `Accepted`, and rechecks with
 `codesign --verify --strict --verbose=2`. For the bare CLI it then requires
 `codesign --verify --strict -R=notarized --check-notarization`, following

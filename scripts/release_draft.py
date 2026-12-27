@@ -1481,6 +1481,9 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             print('WINDOWS_STAGE_SHA256=' + digest(directory / WINDOWS_RECEIPT))
             return
         if notarize:
+            # Refuse before any Apple notary submission when the receipt
+            # could not be attested afterwards.
+            check_attestation_key(runner)
             metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
             record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
                       'original_digests': originals, 'darwin': metadata}
@@ -1495,6 +1498,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
                  '--tag', tag, '--release-id', str(release['id']),
                  '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
                  '--out', str(directory / APPLE_ATTESTATION)],
+                env=local_go_env(),
                 timeout=120,
             )
             replace_notarized_assets(runner, release, initial, directory, tag)
@@ -1649,6 +1653,20 @@ def stage_a_lock(path=None):
         os.close(descriptor)
 
 
+def local_go_env():
+    """Run Go with the installed toolchain only, never a downloaded one."""
+    return {**os.environ, 'GOTOOLCHAIN': 'local'}
+
+
+def check_attestation_key(runner):
+    """Require a usable stage A attestation private key; prints only a key id."""
+    try:
+        runner.run(['go', 'run', './scripts/releasesign', 'check-attest-key'],
+                   env=local_go_env(), timeout=120)
+    except Refused:
+        raise Refused('stage A attestation private key is unavailable or invalid') from None
+
+
 def stage_a_lock_path():
     return pathlib.Path('/tmp') / f'citadel-stage-a-{os.getuid()}.lock'
 
@@ -1709,8 +1727,7 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
                 require(match is not None, 'Go toolchain does not satisfy go.mod')
             if match:
                 required.append(tuple(int(part or 0) for part in match.groups()))
-        output = runner.run(['go', 'version'],
-                            env={**os.environ, 'GOTOOLCHAIN': 'local'}, timeout=15)
+        output = runner.run(['go', 'version'], env=local_go_env(), timeout=15)
         installed = re.fullmatch(r'go version go(\d+)\.(\d+)(?:\.(\d+))?\s+\S+\s*',
                                  output)
         require(installed is not None, 'Go toolchain does not satisfy go.mod')
@@ -1718,6 +1735,7 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
         require(actual >= max(required), 'Go toolchain does not satisfy go.mod')
 
     checked(go_requirement, 'Go toolchain does not satisfy go.mod')
+    check_attestation_key(runner)
     print('Apple stage A preflight passed; no draft was changed.')
 
 

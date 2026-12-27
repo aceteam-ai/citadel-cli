@@ -386,7 +386,13 @@ class Fake(release.Runner):
             pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(
                 b'synthetic signature'
             )
+        elif argv[:4] == ['go', 'run', './scripts/releasesign', 'check-attest-key']:
+            assert env['GOTOOLCHAIN'] == 'local'
+            if self.fault == 'attest-key':
+                raise release.Refused('SENTINEL PRIVATE DIAGNOSTIC')
+            return 'stage A attestation key ok: key_id=synthetic\n'
         elif argv[:4] == ['go', 'run', './scripts/releasesign', 'attest']:
+            assert env['GOTOOLCHAIN'] == 'local'
             receipt = pathlib.Path(argv[argv.index('--receipt') + 1]).read_bytes()
             pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(fake_attestation(
                 receipt, tag=argv[argv.index('--tag') + 1],
@@ -963,6 +969,19 @@ class ReleaseDraftTests(unittest.TestCase):
             with self.assertRaisesRegex(release.Refused, 'unsigned draft'):
                 release.sign_draft(self.fake, TAG, notarize=True)
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+
+    def test_stage_a_unusable_attestation_key_refuses_before_notary_submission(self):
+        self.fake.fault = 'attest-key'
+        notarize = mock.Mock(side_effect=AssertionError('notary submission made'))
+        with mock.patch.object(release.sys, 'platform', 'darwin'), \
+             mock.patch.object(release.notary, 'notarize_archives', notarize):
+            with self.assertRaises(release.Refused) as caught:
+                release.sign_draft(self.fake, TAG, notarize=True)
+        self.assertEqual(str(caught.exception),
+                         'stage A attestation private key is unavailable or invalid')
+        notarize.assert_not_called()
+        self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'attest']))
 
     def test_stage_a_changed_draft_refuses_before_replacement(self):
         self.fake.changed = True
