@@ -175,6 +175,7 @@ func TestPasscodeClearNeedsWarning(t *testing.T) {
 		{"nothing sensitive enabled", &config.Permissions{}, false},
 		{"console enabled", &config.Permissions{Console: true}, true},
 		{"desktop enabled", &config.Permissions{Desktop: true}, true},
+		{"browser enabled", &config.Permissions{Browser: true}, true},
 		{"files enabled", &config.Permissions{Files: true}, true},
 		{"shell enabled (citadel#763)", &config.Permissions{Shell: true}, true},
 		{"non-sensitive surfaces only", &config.Permissions{Services: true, SSH: true, Provision: true}, false},

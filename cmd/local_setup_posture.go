@@ -7,8 +7,8 @@
 // local appliance-profile command and
 // writes an explicit permissions file: the console, desktop, files and shell
 // surfaces off, services, SSH key sync and provisioning off, and remote
-// co-browse limited to public addresses (cobrowse_public_only). Co-browse has
-// no permission key of its own; it stays available. DefaultPermissions and
+// co-browse limited to public addresses (cobrowse_public_only). Browser is
+// explicitly enabled. DefaultPermissions and
 // every other enrollment path are unchanged.
 //
 // setNodeSurface is the one writer for the page's Files and Shell toggles and
@@ -67,6 +67,7 @@ func writeSetupPosture(permissionsDir, meetingDir string, source ...string) erro
 		return fmt.Errorf("the node permissions file must be readable before the co-browse-only setting is saved: %w", err)
 	}
 	p.Console, p.Desktop, p.Files, p.Shell = false, false, false, false
+	p.Browser = true
 	p.Harness = false
 	p.Streams = false
 	p.ComputerUse = false
@@ -165,10 +166,10 @@ func clearSetupPosture(permissionsDir string) error {
 	return nil
 }
 
-// errUnknownSurface is setNodeSurface's refusal of anything but files/shell.
-var errUnknownSurface = errors.New("only files and shell can be changed here")
+// errUnknownSurface is setNodeSurface's refusal of unsupported surfaces.
+var errUnknownSurface = errors.New("only browser, files and shell can be changed here")
 
-// setNodeSurface turns Files or Shell on or off in permissionsDir and logs the
+// setNodeSurface turns Browser, Files or Shell on or off and logs the
 // change as an audit line naming via (setup_page, viewer or cli).
 func setNodeSurface(permissionsDir, surface string, enabled bool, via string) (*config.Permissions, error) {
 	p, err := config.LoadPermissionsStrict(permissionsDir)
@@ -176,6 +177,8 @@ func setNodeSurface(permissionsDir, surface string, enabled bool, via string) (*
 		return nil, fmt.Errorf("the node permissions file must be readable before this setting can change: %w", err)
 	}
 	switch surface {
+	case "browser":
+		p.Browser = enabled
 	case localviewer.SurfaceFiles:
 		p.Files = enabled
 	case localviewer.SurfaceShell:

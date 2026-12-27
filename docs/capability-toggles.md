@@ -75,6 +75,7 @@ policy even when their users and home directories differ.
 | Permission  | Surface                                  | Default |
 |-------------|------------------------------------------|---------|
 | `console`   | Terminal/shell WebSocket access          | **OFF** |
+| `browser`   | Isolated co-browse sessions and tasks | **OFF** |
 | `desktop`   | Screen/VNC, screenshots, remote actions  | **OFF** |
 | `files`     | Filesystem browse/host (FILE_* jobs)     | **OFF** |
 | `shell`     | `SHELL_COMMAND` (arbitrary code as root)  | **OFF** |
@@ -112,11 +113,24 @@ actual access:
 - **Fail-closed:** a surface that is enabled but has **no passcode set** stays
   denied. Enablement without a passcode never silently opens the surface.
 
-Dispatched `COBROWSE` and `COBROWSE_TASK` jobs require live Desktop permission
-and a configured node passcode in the job payload. `COBROWSE_SESSION` has the
-same gate, except that a locally enrolled setup-page posture can run session
-jobs with its public-only browser policy. That setup exception does not admit
-legacy browser or task jobs.
+Dispatched `COBROWSE`, `COBROWSE_TASK`, and `COBROWSE_SESSION` jobs require live
+Browser permission and a configured node passcode in the job payload. A locally enrolled setup-page
+posture waives the passcode only for session jobs with its public-only browser
+policy; Browser permission is still required. Desktop controls real-screen
+capture and input independently.
+
+Use the Control Center Built-in Services **Browser** toggle or
+`citadel permission browser on|off`. Changes take effect on the next job and
+produce the standard `[permission] audit browser=on|off actor=human via=...` line.
+Remote `APPLY_DEVICE_CONFIG` accepts `browserEnabled` on the same per-node stream
+as `desktopEnabled`; setup posture blocks remote grants while allowing revocation.
+Heartbeats report `permissions.browser`, including the live applied value.
+A disabled Browser returns `browser_disabled` with instructions to enable it.
+
+When loading an older permissions file without `browser`, Browser inherits the
+stored `desktop` value. No previously denied node is automatically granted
+Browser access. Saving writes an explicit `browser` value, so later Desktop
+changes do not change Browser. Explicit `browser: false` always stays off.
 
 ### Enforcement points (all must hold; each fails closed)
 
