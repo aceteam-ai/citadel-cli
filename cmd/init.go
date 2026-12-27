@@ -1236,6 +1236,7 @@ func clearDeviceFieldsPreservingNodeConfigDirLocked(globalConfigFile string) {
 	delete(config, "redis_url")
 	delete(config, "user_email")
 	delete(config, "user_name")
+	delete(config, "owner_user_id")
 
 	// If only node_config_dir remains (or nothing), write it back
 	if hasNodeConfigDir {
@@ -1358,6 +1359,20 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 	if token.APIBaseURL != "" {
 		config["api_base_url"] = token.APIBaseURL
 	}
+	// Persist the authenticated owner pin beside org_id (citadel-cli#2030).
+	// SESSION_SEARCH requires it to match the server-attested owner. The pin is
+	// only ever taken from this authenticated response: when the response omits
+	// it, keep an existing pin only while the response still names the same
+	// account. A response naming a different org or user removes the old pin
+	// rather than letting a changed owner inherit it silently.
+	switch {
+	case token.OwnerUserID != "":
+		config["owner_user_id"] = token.OwnerUserID
+	case ownerPinAccountsForResponse(config, token):
+		// same authenticated account (or no pin saved yet): keep it
+	default:
+		delete(config, "owner_user_id")
+	}
 	if token.OrgID != "" {
 		config["org_id"] = token.OrgID
 	}
@@ -1407,6 +1422,27 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 	fixStatePermissionsFn()
 
 	return nil
+}
+
+// ownerPinAccountsForResponse reports whether an owner_user_id already in
+// config may be kept when an authenticated device-auth response does not carry
+// one. It is true only while every identity field the response does supply
+// still matches the stored value (same org, same user), so a response that
+// names a different account cannot leave the previous owner's pin behind.
+func ownerPinAccountsForResponse(config map[string]interface{}, token *nexus.TokenResponse) bool {
+	if _, pinned := config["owner_user_id"]; !pinned {
+		return true
+	}
+	for key, supplied := range map[string]string{"org_id": token.OrgID, "user_email": token.UserEmail} {
+		if supplied == "" {
+			continue
+		}
+		stored, _ := config[key].(string)
+		if stored != supplied {
+			return false
+		}
+	}
+	return true
 }
 
 // seedAceteamAPIKeyFromLegacyFile carries aceteam_api_key forward from
@@ -1521,6 +1557,9 @@ func saveRedisURLToDir(globalConfigDir, redisURL string) error {
 	delete(config, "user_email")
 	delete(config, "user_name")
 	delete(config, "fabric_node_id")
+	// The owner pin is API-mode identity: SESSION_SEARCH requires org_id from
+	// this same file, so a direct-Redis transport cannot keep it.
+	delete(config, "owner_user_id")
 
 	// Write back
 	newData, err := yaml.Marshal(config)

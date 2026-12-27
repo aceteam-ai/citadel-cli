@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
+	"github.com/aceteam-ai/citadel-cli/internal/sessionsearch"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 	"gopkg.in/yaml.v3"
 )
@@ -98,5 +99,44 @@ func TestSessionSearchPinReadAndRegistration(t *testing.T) {
 	result, err = handler.Execute(context.Background(), job, nil)
 	if err != nil || result.Output["code"] != jobs.ReasonPasscodeNotSet {
 		t.Fatalf("opted-in result without a passcode = %+v, %v", result, err)
+	}
+}
+
+func TestSessionSearchMismatchedOwnerRefusedAndPinUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	original := []byte("device_api_token: bearer\norg_id: org\nowner_user_id: " + ownerPinA + "\n")
+	if err := os.WriteFile(configPath, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	searched := false
+	handler := worker.NewSessionSearchHandler(worker.SessionSearchConfig{
+		OrgID: "org", NodeID: "node",
+		PinnedOwnerUserID: func(context.Context) (string, error) {
+			return loadSessionSearchOwnerPin(dir, "org")
+		},
+		Gate: jobs.ShellGate{
+			Enabled: func() bool { return true },
+			State: func() (jobs.PasscodeState, error) {
+				return jobs.PasscodeState{Set: true, Check: jobs.BoolCheck(func(pin string) bool { return pin == "1234-5678" })}, nil
+			},
+			Throttle: jobs.NewPasscodeThrottle(),
+		},
+		Enabled: func() bool { return true },
+		Search: func(context.Context, sessionsearch.Options) (sessionsearch.Report, error) {
+			searched = true
+			return sessionsearch.Report{}, nil
+		},
+	})
+	job := &worker.Job{Type: worker.JobTypeSessionSearch, Source: "redis", SourceQueue: "jobs:v1:shell:org_org:node:node", Payload: map[string]any{
+		"requester_user_id": ownerPinB, "owner_user_id": ownerPinB, "query": "fixture", "passcode": "1234-5678",
+	}}
+	result, err := handler.Execute(context.Background(), job, nil)
+	if err != nil || result.Output["code"] != "requester_not_owner" || searched {
+		t.Fatalf("mismatched owner result = %+v, err = %v, searched = %v", result, err, searched)
+	}
+	after, err := os.ReadFile(configPath)
+	if err != nil || string(after) != string(original) {
+		t.Fatalf("job payload changed the owner pin: %q, %v", after, err)
 	}
 }

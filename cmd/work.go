@@ -4385,9 +4385,10 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
-	// does not write it yet, so it is set by the node operator; a config
-	// without it refuses every remote session search.
+	// OwnerUserID is the authenticated account owner's user ID, persisted
+	// beside org_id from the device-auth response (citadel-cli#2030) and read
+	// by SESSION_SEARCH as the local owner pin. A configuration written before
+	// that remains readable; its empty pin refuses every remote session search.
 	OwnerUserID string `yaml:"owner_user_id,omitempty"`
 	OrgName     string `yaml:"org_name"`
 	RedisURL    string `yaml:"redis_url"`
