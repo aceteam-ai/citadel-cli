@@ -517,22 +517,27 @@ class NotaryFake(Fake):
         return super().run(argv, env=env, timeout=timeout)
 
 
+def stage_macos_inputs(fake, root):
+    source = root / 'macos-inputs'
+    source.mkdir(exist_ok=True)
+    for name in release.darwin_asset_names(TAG):
+        (source / name).write_bytes(fake.bytes[name])
+    return str(source)
+
+
 class ReleaseDraftTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='draft-proof-')
         self.addCleanup(self.tmp.cleanup)
         self.fake = Fake(pathlib.Path(self.tmp.name))
-        macos_inputs = pathlib.Path(self.tmp.name) / 'macos-inputs'
-        macos_inputs.mkdir()
-        for name in release.darwin_asset_names(TAG):
-            (macos_inputs / name).write_bytes(self.fake.bytes[name])
+        macos_inputs = stage_macos_inputs(self.fake, pathlib.Path(self.tmp.name))
         protocol = pathlib.Path(self.tmp.name) / 'internal/protocol'
         protocol.mkdir(parents=True)
         (protocol / 'protocol.go').write_text('const FabricProtocolVersion = 1\n')
         self.env = mock.patch.dict(
             os.environ,
             {'CITADEL_RELEASE_SIGNING_KEY': '/synthetic/key.pem',
-             'CITADEL_CI_MACOS_INPUT_DIR': str(macos_inputs)},
+             'CITADEL_CI_MACOS_INPUT_DIR': macos_inputs},
             clear=True,
         )
         self.env.start()
@@ -1742,10 +1747,11 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertIn("branches: [main, 'release/**', 'feat/**'", ci)
         # Protection is verified by main-side workflow code before any branch
         # code is checked out, with the branch passed through env only.
-        guard = workflow.index('Require release branch protection')
-        self.assertLess(guard, workflow.index('actions/checkout@'))
-        self.assertLess(workflow.index('Install release tools'), guard)
-        guard_step = workflow[guard : workflow.index('actions/checkout@')]
+        draft_job = workflow.split('\n  draft:\n', 1)[1]
+        guard = draft_job.index('Require release branch protection')
+        self.assertLess(guard, draft_job.index('actions/checkout@'))
+        self.assertLess(draft_job.index('Install release tools'), guard)
+        guard_step = draft_job[guard : draft_job.index('actions/checkout@')]
         for required in (
             'HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}',
             'rules/branches/${HEAD_BRANCH}',
@@ -1759,7 +1765,7 @@ class ReleaseDraftTests(unittest.TestCase):
             'shell: bash',
         ):
             self.assertIn(required, guard_step)
-        self.assertEqual(workflow.count('github.event.workflow_run.head_branch }}'), 1)
+        self.assertEqual(draft_job.count('github.event.workflow_run.head_branch }}'), 1)
         self.assertNotIn('secrets.', workflow)
         self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', workflow)
         self.assertIn('name: darwin-ci-originals', workflow)
@@ -1823,7 +1829,9 @@ class ReleaseBranchTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='branch-proof-')
         self.addCleanup(self.tmp.cleanup)
         self.fake = Fake(pathlib.Path(self.tmp.name))
-        env = mock.patch.dict(os.environ, {}, clear=True)
+        env = mock.patch.dict(os.environ, {
+            'CITADEL_CI_MACOS_INPUT_DIR': stage_macos_inputs(
+                self.fake, pathlib.Path(self.tmp.name))}, clear=True)
         env.start()
         self.addCleanup(env.stop)
 
@@ -2126,6 +2134,8 @@ class SignSourceBindingTests(unittest.TestCase):
         protocol = pathlib.Path(self.tmp.name) / 'internal/protocol'
         protocol.mkdir(parents=True)
         (protocol / 'protocol.go').write_text('const FabricProtocolVersion = 1\n')
+        os.environ['CITADEL_CI_MACOS_INPUT_DIR'] = stage_macos_inputs(
+            fake, pathlib.Path(self.tmp.name))
         with mock.patch.object(
             release.version, 'plan', return_value={'candidate': True, 'tag': TAG}
         ), contextlib.redirect_stdout(io.StringIO()):
