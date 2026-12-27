@@ -47,12 +47,15 @@ func runVideoFramesBuiltin(ctx context.Context, params json.RawMessage, inputs [
 		return nil, fmt.Errorf("timestamps must contain 1 to %d seconds values", videoFramesMaxTimes)
 	}
 	seen := map[float64]bool{}
+	seconds := make([]float64, 0, len(times))
 	for _, v := range times {
-		t, ok := v.(float64)
-		if !ok || math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 86400 || seen[t] {
+		number, ok := v.(json.Number)
+		t, err := number.Float64()
+		if !ok || err != nil || math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 86400 || seen[t] {
 			return nil, fmt.Errorf("timestamps must be unique finite seconds in [0,86400]")
 		}
 		seen[t] = true
+		seconds = append(seconds, t)
 	}
 	count, err := mediaIntParam(m, "candidates_per_t", 3, 1, 3)
 	if err != nil {
@@ -83,8 +86,7 @@ func runVideoFramesBuiltin(ctx context.Context, params json.RawMessage, inputs [
 	}
 	frames := make(map[string][]videoFrameCandidate, len(times))
 	outputs := []string{"frames.json"}
-	for i, v := range times {
-		t := v.(float64)
+	for i, t := range seconds {
 		key := strconv.FormatFloat(t, 'f', -1, 64)
 		for j, offset := range offsets {
 			if err := ctx.Err(); err != nil {

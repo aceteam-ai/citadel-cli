@@ -34,8 +34,9 @@ func mediaIntParam(m map[string]any, key string, fallback, min, max int) (int, e
 	if !present {
 		return fallback, nil
 	}
-	n, ok := v.(float64)
-	if !ok || n < float64(min) || n > float64(max) || n != float64(int(n)) {
+	number, ok := v.(json.Number)
+	n, err := number.Float64()
+	if !ok || err != nil || n < float64(min) || n > float64(max) || n != float64(int(n)) {
 		return 0, fmt.Errorf("%s must be an integer in [%d,%d]", key, min, max)
 	}
 	return int(n), nil
@@ -141,9 +142,12 @@ func runMediaFetchBuiltin(ctx context.Context, params json.RawMessage, inputs []
 		return nil, err
 	}
 	if !infoOnly && !audioOnly {
+		if err := validateVideoComposeMP4(filepath.Join(outDir, "video.mp4")); err != nil {
+			return nil, fmt.Errorf("download is not a self-contained MP4: %w", err)
+		}
 		args := []string{"-hide_banner", "-nostdin", "-y"}
 		args = append(args, videoComposeMP4InputArgs(filepath.Join(outDir, "video.mp4"))...)
-		args = append(args, "-vn", "-map", "0:a:0", "-c:a", "aac", filepath.Join(outDir, "audio.m4a"))
+		args = append(args, "-vn", "-map", "0:a:0", "-c:a", "copy", filepath.Join(outDir, "audio.m4a"))
 		if _, err := deps.run(ctx, ffmpeg, args); err != nil {
 			return nil, fmt.Errorf("extract downloaded audio: %w", err)
 		}
