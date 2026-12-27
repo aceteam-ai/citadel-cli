@@ -102,11 +102,11 @@ mkdir -p "$fixture_root/tauri/desktop"
 npm() { printf '%s\n' "$@" > "$fixture_root/tauri-argv"; }
 CITADEL_RELEASE_VERSION=9.8.7 run_tauri_build "$fixture_root/tauri" aarch64-apple-darwin
 assert_equals "$(printf '%s\n' run tauri -- build --target aarch64-apple-darwin \
-  --bundles dmg --no-sign --ci --config '{"version":"9.8.7"}')" \
+  --bundles app,dmg --no-sign --ci --config '{"version":"9.8.7"}')" \
   "$(cat "$fixture_root/tauri-argv")" 'release DMG carries the candidate version'
 run_tauri_build "$fixture_root/tauri" aarch64-apple-darwin
 assert_equals "$(printf '%s\n' run tauri -- build --target aarch64-apple-darwin \
-  --bundles dmg --no-sign --ci)" \
+  --bundles app,dmg --no-sign --ci)" \
   "$(cat "$fixture_root/tauri-argv")" 'ordinary unsigned DMG has no release override'
 unset -f npm
 
