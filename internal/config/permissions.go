@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
@@ -53,12 +54,17 @@ type Permissions struct {
 
 	Console     bool `yaml:"console" json:"console"`                               // Terminal WebSocket access (default-deny, opt-in)
 	Desktop     bool `yaml:"desktop" json:"desktop"`                               // VNC, screenshots, actions (default-deny, opt-in)
+	Browser     bool `yaml:"browser" json:"browser"`                               // Isolated browser; routing is separate from expiry policy
 	Files       bool `yaml:"files" json:"files"`                                   // File browser API (default-deny, opt-in)
 	Services    bool `yaml:"services" json:"services"`                             // Service list/management (default-on, opt-out)
 	SSH         bool `yaml:"ssh" json:"ssh"`                                       // SSH authorized_keys sync (default-on, opt-out)
 	Provision   bool `yaml:"provision" json:"provision"`                           // Container provisioning API (default-on, opt-out)
 	Shell       bool `yaml:"shell" json:"shell"`                                   // SHELL_COMMAND job execution (default-deny, opt-in)
 	HostNetwork bool `yaml:"host_network,omitempty" json:"host_network,omitempty"` // Service host networking (default-deny, local opt-in)
+
+	// ExpiresAt holds optional node-clock deadlines for enabled surfaces.
+	// Absence means permanent. Gates must use a freshly loaded policy.
+	ExpiresAt map[string]time.Time `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
 
 	// Harness is the local saved setting for the future typed harness driver.
 	// Default off, independent of Shell and all other access surfaces. This
@@ -161,17 +167,8 @@ func DefaultPermissions() *Permissions {
 // Partial files preserve defaults for absent keys (unmarshal into a
 // pre-initialized struct), so a config that predates a key keeps its default.
 func LoadPermissions(configDir string) *Permissions {
-	p := DefaultPermissions()
-
-	data, err := os.ReadFile(filepath.Join(configDir, permissionsFile))
+	p, err := LoadPermissionsStrict(configDir)
 	if err != nil {
-		return p
-	}
-
-	// yaml.Unmarshal only overwrites keys present in the file, so absent keys
-	// keep their default value. Discard the partially decoded value on any parse
-	// error: a malformed file that starts with "shell: true" must fail closed.
-	if err := yaml.Unmarshal(data, p); err != nil {
 		return DefaultPermissions()
 	}
 	return p
@@ -183,6 +180,14 @@ func LoadPermissions(configDir string) *Permissions {
 // outcome depends on a configured passcode must refuse on that error rather
 // than conclude that no passcode is set.
 func LoadPermissionsStrict(configDir string) (*Permissions, error) {
+	p, err := loadPermissionsRaw(configDir)
+	if err == nil {
+		p.applyExpiries(time.Now())
+	}
+	return p, err
+}
+
+func loadPermissionsRaw(configDir string) (*Permissions, error) {
 	p := DefaultPermissions()
 	data, err := os.ReadFile(filepath.Join(configDir, permissionsFile))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -194,6 +199,20 @@ func LoadPermissionsStrict(configDir string) (*Permissions, error) {
 	if err := yaml.Unmarshal(data, p); err != nil {
 		return nil, fmt.Errorf("parse permissions: %w", err)
 	}
+	// Preserve the legacy isolated-browser grant while the Browser surface is
+	// introduced separately. Its inherited deadline must follow Desktop too.
+	var presence struct {
+		Browser *bool `yaml:"browser"`
+	}
+	if err := yaml.Unmarshal(data, &presence); err != nil {
+		return nil, fmt.Errorf("parse browser permission: %w", err)
+	}
+	if presence.Browser == nil {
+		p.Browser = p.Desktop
+		if deadline, ok := p.ExpiresAt["desktop"]; ok {
+			p.ExpiresAt["browser"] = deadline
+		}
+	}
 	return p, nil
 }
 
@@ -202,11 +221,28 @@ func LoadPermissionsStrict(configDir string) (*Permissions, error) {
 // even though bcrypt makes the hash non-reversible cheaply, there is no reason
 // to leave it group/world-readable.
 func SavePermissions(configDir string, p *Permissions) error {
+	lock, err := lockPermissions(configDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return savePermissions(configDir, p)
+}
+
+func savePermissions(configDir string, p *Permissions) error {
 	if err := os.MkdirAll(configDir, 0755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 
-	data, err := yaml.Marshal(p)
+	// Clear deadlines beside disabled flags even for older local UI writers.
+	next := *p
+	next.ExpiresAt = make(map[string]time.Time)
+	for surface, flag := range p.expiringSurfaces() {
+		if deadline, ok := p.ExpiresAt[surface]; ok && *flag {
+			next.ExpiresAt[surface] = deadline
+		}
+	}
+	data, err := yaml.Marshal(&next)
 	if err != nil {
 		return fmt.Errorf("marshal permissions: %w", err)
 	}

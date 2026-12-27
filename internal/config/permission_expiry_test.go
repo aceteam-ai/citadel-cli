@@ -1,0 +1,164 @@
+package config
+
+import (
+	"bytes"
+	"context"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPermissionExpiryLiveReadsAndOfflineRevert(t *testing.T) {
+	for _, surface := range []string{"browser", "desktop", "files", "console", "shell", "container_host"} {
+		t.Run(surface, func(t *testing.T) {
+			dir := t.TempDir()
+			now := time.Now()
+			deadline := now.Add(2 * time.Minute)
+			p := DefaultPermissions()
+			p.CobrowsePublicOnly = true
+			if err := p.SetSurface(surface, true, &deadline); err != nil {
+				t.Fatal(err)
+			}
+			if err := SavePermissions(dir, p); err != nil {
+				t.Fatal(err)
+			}
+			if !*LoadPermissions(dir).expiringSurfaces()[surface] {
+				t.Fatal("unexpired grant refused")
+			}
+			// Simulate a worker starting after the deadline without a sweep yet.
+			past := now.Add(-time.Minute)
+			if err := p.SetSurface(surface, true, &past); err != nil {
+				t.Fatal(err)
+			}
+			if err := SavePermissions(dir, p); err != nil {
+				t.Fatal(err)
+			}
+			strict, err := LoadPermissionsStrict(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *strict.expiringSurfaces()[surface] || *LoadPermissions(dir).expiringSurfaces()[surface] {
+				t.Fatal("expired grant admitted before file rewrite")
+			}
+			if err := RevertExpiredPermissions(dir, now); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := loadPermissionsRaw(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *raw.expiringSurfaces()[surface] || !raw.CobrowsePublicOnly || len(raw.ExpiresAt) != 0 {
+				t.Fatalf("offline expiry was not persisted or changed unrelated policy: %+v", raw)
+			}
+		})
+	}
+}
+
+func TestPermissionExpiryReplacementAndDisable(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(time.Hour)
+	newDeadline := old.Add(24 * time.Hour)
+	for _, deadline := range []*time.Time{&old, &newDeadline, nil} {
+		p, err := UpdatePermissions(dir, func(p *Permissions) error { return p.SetSurface("shell", true, deadline) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !p.Shell {
+			t.Fatal("re-enable refused")
+		}
+		got, ok := LoadPermissions(dir).ExpiresAt["shell"]
+		if (deadline == nil && ok) || (deadline != nil && (!ok || !got.Equal(*deadline))) {
+			t.Fatal("deadline not replaced")
+		}
+	}
+	if _, err := UpdatePermissions(dir, func(p *Permissions) error { return p.SetSurface("shell", true, &old) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpdatePermissions(dir, func(p *Permissions) error { return p.SetSurface("shell", false, &newDeadline) }); err != nil {
+		t.Fatal(err)
+	}
+	if p := LoadPermissions(dir); p.Shell || len(p.ExpiresAt) != 0 {
+		t.Fatal("disable did not clear expiry")
+	}
+	if err := RevertExpiredPermissions(dir, newDeadline.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if LoadPermissions(dir).Shell {
+		t.Fatal("obsolete deadline resurrected disabled grant")
+	}
+}
+
+func TestPermissionExpiryWatcherAuditsAndPersists(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultPermissions()
+	deadline := time.Now().Add(100 * time.Millisecond)
+	if err := p.SetSurface("shell", true, &deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := SavePermissions(dir, p); err != nil {
+		t.Fatal(err)
+	}
+	var audit bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&audit)
+	defer log.SetOutput(previous)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); WatchPermissionExpiries(ctx, dir) }()
+	defer func() { cancel(); <-done }()
+	end := time.Now().Add(3 * time.Second)
+	for {
+		raw, err := os.ReadFile(filepath.Join(dir, permissionsFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "shell: false") && !strings.Contains(string(raw), "expires_at:") {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("worker did not persist expiry")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !strings.Contains(audit.String(), "[permission] audit shell=off actor=expiry") {
+		t.Fatalf("missing expiry audit: %s", audit.String())
+	}
+}
+
+func TestPermissionExpiryLegacyBrowserInheritsDesktopDeadline(t *testing.T) {
+	dir := t.TempDir()
+	data := "desktop: true\nexpires_at:\n  desktop: 2020-01-01T00:00:00Z\n"
+	if err := os.WriteFile(filepath.Join(dir, permissionsFile), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPermissionsStrict(dir)
+	if err != nil || p.Desktop || p.Browser {
+		t.Fatalf("expired legacy desktop grant became a browser grant: %+v %v", p, err)
+	}
+}
+
+func TestPermissionExpiryMalformedFileFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("shell: true\nexpires_at:\n  shell: tomorrow\n")
+	if err := os.WriteFile(filepath.Join(dir, permissionsFile), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if LoadPermissions(dir).Shell {
+		t.Fatal("malformed expiry admitted")
+	}
+	if _, err := LoadPermissionsStrict(dir); err == nil {
+		t.Fatal("strict load accepted malformed expiry")
+	}
+	if err := RevertExpiredPermissions(dir, time.Now()); err == nil {
+		t.Fatal("sweep accepted malformed expiry")
+	}
+	after, err := os.ReadFile(filepath.Join(dir, permissionsFile))
+	if err != nil || !bytes.Equal(data, after) {
+		t.Fatal("sweep replaced damaged policy")
+	}
+}

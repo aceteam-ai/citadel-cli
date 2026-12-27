@@ -25,6 +25,7 @@ func takeOn(p **bool) bool {
 // setup-page PC (applySetupPostureFilter) may apply. Both filters walk this
 // list, so a new grant field added here is refused by both.
 var deviceConfigGrants = []deviceConfigGrant{
+	{"browserEnabled", "Browser access", func(c *DeviceConfig) bool { return takeOn(&c.BrowserEnabled) }},
 	{"consoleEnabled", "Console (terminal) access", func(c *DeviceConfig) bool { return takeOn(&c.ConsoleEnabled) }},
 	{"desktopEnabled", "Desktop (screen/VNC) access", func(c *DeviceConfig) bool { return takeOn(&c.DesktopEnabled) }},
 	{"filesEnabled", "Files (browse/host) access", func(c *DeviceConfig) bool { return takeOn(&c.FilesEnabled) }},

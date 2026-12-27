@@ -2409,6 +2409,8 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// Construction-time gates use this immutable snapshot. Heartbeats compare
 	// it with current persisted intent so restart-bound changes remain pending
 	// until a new worker confirms them after startup.
+	stopPermissionExpiryMonitor := startPermissionExpiryMonitor(ctx, nodePermissionsDir())
+	defer stopPermissionExpiryMonitor()
 	ccAppliedPermissions := loadNodePermissions()
 	deviceConfig := getDeviceConfigFromFile()
 	// ccWorkerState carries this worker's platform-health observations to the

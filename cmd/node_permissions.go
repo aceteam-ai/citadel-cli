@@ -1,11 +1,28 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
+	"log"
+	"strings"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 )
+
+func startPermissionExpiryMonitor(parent context.Context, dir string) func() {
+	if err := config.RevertExpiredPermissions(dir, time.Now()); err != nil {
+		log.Printf("[permission] startup expiry sweep failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		config.WatchPermissionExpiries(ctx, dir)
+	}()
+	return func() { cancel(); <-done }
+}
 
 // nodePermissionsDir is the machine-convergent store for the permission policy
 // enforced by a Citadel worker. platform.ConfigDir is invoker-scoped, so a
@@ -55,6 +72,9 @@ func savePermissionsChecked(dir string, p *config.Permissions) error {
 	next.ComputerUse = cur.ComputerUse
 	// And for WorkspaceUncappedDisk: only its own local command changes it.
 	next.WorkspaceUncappedDisk = cur.WorkspaceUncappedDisk
+	next.Browser = cur.Browser
+	next.ContainerHost = cur.ContainerHost
+	next.ExpiresAt = cur.ExpiresAt
 	return config.SavePermissions(dir, &next)
 }
 
@@ -62,27 +82,20 @@ func savePermissionsChecked(dir string, p *config.Permissions) error {
 // it is now: a strict load, one field, a save. Nothing else is written back,
 // so the co-browse public-only guard and the setup posture marker stay.
 func toggleNodePermission(dir, name string, enabled bool) error {
-	p, err := config.LoadPermissionsStrict(dir)
-	if err != nil {
-		return fmt.Errorf("the node permissions file must be readable before it can be changed: %w", err)
-	}
-	switch name {
-	case "Console":
-		p.Console = enabled
-	case "Desktop":
-		p.Desktop = enabled
-	case "Files":
-		p.Files = enabled
-	case "Services":
-		p.Services = enabled
-	case "SSH":
-		p.SSH = enabled
-	case "Provision":
-		p.Provision = enabled
-	case "Shell":
-		p.Shell = enabled
-	default:
-		return fmt.Errorf("unknown permission %q", name)
-	}
-	return config.SavePermissions(dir, p)
+	_, err := config.UpdatePermissions(dir, func(p *config.Permissions) error {
+		switch name {
+		case "Console", "Desktop", "Files", "Shell", "Browser":
+			return p.SetSurface(strings.ToLower(name), enabled, nil)
+		case "Services":
+			p.Services = enabled
+		case "SSH":
+			p.SSH = enabled
+		case "Provision":
+			p.Provision = enabled
+		default:
+			return fmt.Errorf("unknown permission %q", name)
+		}
+		return nil
+	})
+	return err
 }

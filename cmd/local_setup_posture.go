@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/localviewer"
@@ -170,20 +171,18 @@ var errUnknownSurface = errors.New("only files and shell can be changed here")
 
 // setNodeSurface turns Files or Shell on or off in permissionsDir and logs the
 // change as an audit line naming via (setup_page, viewer or cli).
-func setNodeSurface(permissionsDir, surface string, enabled bool, via string) (*config.Permissions, error) {
-	p, err := config.LoadPermissionsStrict(permissionsDir)
-	if err != nil {
-		return nil, fmt.Errorf("the node permissions file must be readable before this setting can change: %w", err)
-	}
-	switch surface {
-	case localviewer.SurfaceFiles:
-		p.Files = enabled
-	case localviewer.SurfaceShell:
-		p.Shell = enabled
-	default:
+func setNodeSurface(permissionsDir, surface string, enabled bool, via string, expiry ...*time.Time) (*config.Permissions, error) {
+	if surface != localviewer.SurfaceFiles && surface != localviewer.SurfaceShell {
 		return nil, errUnknownSurface
 	}
-	if err := config.SavePermissions(permissionsDir, p); err != nil {
+	var deadline *time.Time
+	if len(expiry) > 0 {
+		deadline = expiry[0]
+	}
+	p, err := config.UpdatePermissions(permissionsDir, func(p *config.Permissions) error {
+		return p.SetSurface(surface, enabled, deadline)
+	})
+	if err != nil {
 		return nil, fmt.Errorf("save %s permission: %w", surface, err)
 	}
 	log.Printf("[permission] audit %s=%s actor=human via=%s", surface, onOff(enabled), via)
