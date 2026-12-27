@@ -1647,6 +1647,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Open usage store for per-job compute tracking
 	var usageStore *usage.Store
+	var usageTrack *usageTracking
 	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
 		fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled (no node dir): %v\n", err)
 	} else {
@@ -1656,7 +1657,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled: %v\n", err)
 		} else {
 			usageStore = store
-			defer usageStore.Close()
+			// Close stops the syncer and waits for its final drain before
+			// closing the store (citadel-cli#2130).
+			usageTrack = newUsageTracking(store)
+			defer usageTrack.Close()
 			Debug("usage store: %s", usageDBPath)
 			// A reservation left held by a previous process is a mesh call that
 			// may have been served; the sweep makes it visible once it is old
@@ -3114,19 +3118,13 @@ func runWork(cmd *cobra.Command, args []string) {
 	startMeshChatClientHTTPWithHold(ctx, meshChatCfgDir, meshChatHandler, nil, Log, modelHoldLookup(reservationHandler))
 
 	// Start usage syncer if store is available
-	if usageStore != nil {
+	if usageTrack != nil {
 		publishFn := createUsagePublishFn(useAPIMode, apiSource, workRedisURL, workRedisPass)
 		if publishFn != nil {
-			syncer := usage.NewSyncer(usage.SyncerConfig{
-				Store:     usageStore,
-				PublishFn: publishFn,
+			Debug("usage syncer started (60s interval)")
+			usageTrack.StartSyncer(ctx, usage.SyncerConfig{PublishFn: publishFn}, func(err error) {
+				fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
 			})
-			go func() {
-				Debug("usage syncer started (60s interval)")
-				if err := syncer.Start(ctx); err != nil && err != context.Canceled {
-					fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
-				}
-			}()
 		} else {
 			Debug("usage syncer: no publish target available (local-only tracking)")
 		}
