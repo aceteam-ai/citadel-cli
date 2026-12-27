@@ -186,7 +186,7 @@ func TestRestartNeverReadsAnUnrelatedFileThatReusedTheInode(t *testing.T) {
 	})
 	alerts := outbox(t, f.dir, "synthetic-auth")
 	s, _ := RequestStatus(f.dir)
-	if len(alerts) != 1 || len(alerts[0].RawRefs) != 1 || alerts[0].RawRefs[0] != fmt.Sprintf("auth:%d:0", currentInode) || s.Streams[0].Sources[0].Gaps[GapRotatedWhileStopped] != 1 {
+	if len(alerts) != 1 || len(alerts[0].RawRefs) != 1 || alerts[0].RawRefs[0] != rawRef(fixtureSourceID, fileLineRef(currentInode, 0)) || s.Streams[0].Sources[0].Gaps[GapRotatedWhileStopped] != 1 {
 		t.Fatalf("read a file outside the rotation names: %d alerts, gaps %+v", len(alerts), s.Streams[0].Sources[0].Gaps)
 	}
 }
@@ -244,6 +244,68 @@ func TestResumeRejectsReusedInodeWithDifferentPrefix(t *testing.T) {
 			_, _, gaps, _, _ := tailer.stats.view()
 			if gaps[GapRotatedWhileStopped] != 1 {
 				t.Fatalf("missing unverified-cursor gap: %+v", gaps)
+			}
+		})
+	}
+}
+
+// A checkpoint recorded on an empty file has no prefix to anchor. Resuming it
+// reads the file from the start, and that is not a gap.
+func TestResumeFromEmptyFileCheckpointRecordsNoGap(t *testing.T) {
+	for _, rotated := range []bool{false, true} {
+		name := "current path"
+		if rotated {
+			name = "rotation name"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "auth.log")
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			out := make(chan item, 4)
+			tailer := &tailer{path: path, stats: newSourceStats(), out: out, maxLine: 4096}
+			f, ino, err := tailer.open("auth.log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := tailer.position(&lineReader{f: f, ino: ino}, 0)
+			f.Close()
+			if checkpoint.PrefixBytes != 0 || checkpoint.PrefixSHA256 != "" {
+				t.Fatalf("empty file got an anchor: %+v", checkpoint)
+			}
+			appendLines(t, path, "first line after the checkpoint")
+			if rotated {
+				if err := os.Rename(path, path+".1"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tailer.start = &checkpoint
+			r, err := tailer.initial(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.f.Close()
+			_, _, gaps, _, _ := tailer.stats.view()
+			if len(gaps) != 0 {
+				t.Fatalf("spurious gap for an empty-file checkpoint: %+v", gaps)
+			}
+			if rotated {
+				select {
+				case it := <-out:
+					if it.line != "first line after the checkpoint" {
+						t.Fatalf("drained %q from the predecessor", it.line)
+					}
+				default:
+					t.Fatal("predecessor was not drained")
+				}
+			} else {
+				if r.ino != ino || r.off != 0 {
+					t.Fatalf("resumed inode %d offset %d, want inode %d offset 0", r.ino, r.off, ino)
+				}
 			}
 		})
 	}
