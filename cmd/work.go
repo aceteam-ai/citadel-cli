@@ -1003,8 +1003,6 @@ func runWork(cmd *cobra.Command, args []string) {
 			func() bool { return verifyWorkNetwork(ctx, deviceConfig) },
 			func() (string, error) { return controlWorkerIdentity(ctx, role, deviceConfig) },
 		)
-	} else {
-		controlNodeID, roleErr = controlWorkerIdentity(ctx, role, deviceConfig)
 	}
 	if roleErr != nil {
 		fmt.Fprintln(os.Stderr, "Error:", roleErr)
