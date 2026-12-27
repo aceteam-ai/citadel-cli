@@ -375,6 +375,67 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // never reads or initializes it.
 const workSessionMode = nodesession.Worker
 
+// connectControlWorkerBeforeSource ensures a control worker has a live mesh
+// identity before either job source can be constructed. The callbacks keep
+// startup ordering testable without opening a network connection.
+func connectControlWorkerBeforeSource(connect func() bool, identity func() (string, error)) (string, bool, error) {
+	if !connect() {
+		return "", false, fmt.Errorf("control worker network unavailable; refusing shared queue fallback")
+	}
+	id, err := identity()
+	return id, true, err
+}
+
+// verifyWorkNetwork keeps the existing best-effort reconnect policy for full
+// workers. Control workers require a true result before identity resolution.
+func verifyWorkNetwork(ctx context.Context, deviceConfig *DeviceConfig) bool {
+	// Uses the shared stale-state recovery policy, including IP-preserving
+	// reconnect. The caller decides whether a failed connection is fatal.
+	Log("verifying network connection (state_dir=%s, has_state=%v)...",
+		network.GetStateDir(), network.HasState())
+	connected, err := network.VerifyOrReconnect(ctx)
+	if err != nil && errors.Is(err, network.ErrStaleState) {
+		Log("network state is stale after retries, attempting auto-recovery...")
+		fmt.Println("   - VPN state is stale, attempting auto-recovery...")
+
+		apiBaseURL := ""
+		if deviceConfig != nil {
+			apiBaseURL = deviceConfig.APIBaseURL
+		}
+		if apiBaseURL == "" {
+			apiBaseURL = authServiceURL
+		}
+
+		result := recoverStaleVPN(ctx, deviceConfig, getWorkHostname(), apiBaseURL, false)
+		connected = result.Connected
+		if result.Connected {
+			if result.IPPreserved {
+				Log("VPN reconnected (IP preserved)")
+				fmt.Println("   - VPN reconnected (IP preserved)")
+			} else {
+				Log("VPN reconnected (fresh state, new IP)")
+				fmt.Println("   - VPN reconnected (fresh state)")
+			}
+		} else {
+			if result.Err != nil {
+				Log("VPN auto-recovery failed: %v", result.Err)
+				fmt.Fprintf(os.Stderr, "   - Warning: VPN auto-recovery failed: %v\n", result.Err)
+			}
+			Log("VPN connection could not be restored automatically")
+			fmt.Fprintln(os.Stderr, "   - Warning: VPN connection could not be restored automatically.")
+			fmt.Fprintln(os.Stderr, "     Run 'citadel reconnect' or 'citadel login --authkey <key>' to fix.")
+		}
+	} else if err != nil {
+		connected = false
+		Log("network reconnect failed: %v", err)
+	} else if connected {
+		Log("network connected")
+	} else {
+		Log("network not configured (no saved state)")
+	}
+	return connected
+}
+
 func runWork(cmd *cobra.Command, args []string) {
 	ownServerCommand = "work"
 	// #2067: publish the --workspace flag into the process environment before
@@ -932,7 +993,19 @@ func runWork(cmd *cobra.Command, args []string) {
 		fmt.Fprintln(os.Stderr, "Error:", roleErr)
 		os.Exit(2)
 	}
-	controlNodeID, roleErr := controlWorkerIdentity(ctx, role, deviceConfig)
+	// Control sources require a per-node queue. Bring up the network first so
+	// the identity lookup sees the live node ID, then refuse if it is absent.
+	// Full workers retain their later best-effort network verification.
+	connected := false
+	controlNodeID := ""
+	if role == config.WorkerRoleControl {
+		controlNodeID, connected, roleErr = connectControlWorkerBeforeSource(
+			func() bool { return verifyWorkNetwork(ctx, deviceConfig) },
+			func() (string, error) { return controlWorkerIdentity(ctx, role, deviceConfig) },
+		)
+	} else {
+		controlNodeID, roleErr = controlWorkerIdentity(ctx, role, deviceConfig)
+	}
 	if roleErr != nil {
 		fmt.Fprintln(os.Stderr, "Error:", roleErr)
 		os.Exit(1)
@@ -1299,50 +1372,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Create worker ID
 	workerID := fmt.Sprintf("citadel-%s", uuid.New().String()[:8])
 
-	// Ensure network connection is established (reconnects if state exists).
-	// Uses attemptVPNRecovery (shared with 'citadel reconnect') to handle
-	// stale state: IP-preserving reconnect first, then clear + fresh connect.
-	// (network.SetLogf is wired once in root.go's PersistentPreRun -- #662.)
-	Log("verifying network connection (state_dir=%s, has_state=%v)...",
-		network.GetStateDir(), network.HasState())
-	connected, err := network.VerifyOrReconnect(ctx)
-	if err != nil && errors.Is(err, network.ErrStaleState) {
-		Log("network state is stale after retries, attempting auto-recovery...")
-		fmt.Println("   - VPN state is stale, attempting auto-recovery...")
-
-		apiBaseURL := ""
-		if deviceConfig != nil {
-			apiBaseURL = deviceConfig.APIBaseURL
-		}
-		if apiBaseURL == "" {
-			apiBaseURL = authServiceURL
-		}
-
-		result := recoverStaleVPN(ctx, deviceConfig, getWorkHostname(), apiBaseURL, false)
-		connected = result.Connected
-		if result.Connected {
-			if result.IPPreserved {
-				Log("VPN reconnected (IP preserved)")
-				fmt.Println("   - VPN reconnected (IP preserved)")
-			} else {
-				Log("VPN reconnected (fresh state, new IP)")
-				fmt.Println("   - VPN reconnected (fresh state)")
-			}
-		} else {
-			if result.Err != nil {
-				Log("VPN auto-recovery failed: %v", result.Err)
-				fmt.Fprintf(os.Stderr, "   - Warning: VPN auto-recovery failed: %v\n", result.Err)
-			}
-			Log("VPN connection could not be restored automatically")
-			fmt.Fprintln(os.Stderr, "   - Warning: VPN connection could not be restored automatically.")
-			fmt.Fprintln(os.Stderr, "     Run 'citadel reconnect' or 'citadel login --authkey <key>' to fix.")
-		}
-	} else if err != nil {
-		Log("network reconnect failed: %v", err)
-	} else if connected {
-		Log("network connected")
-	} else {
-		Log("network not configured (no saved state)")
+	if role != config.WorkerRoleControl {
+		connected = verifyWorkNetwork(ctx, deviceConfig)
 	}
 	// Display only, once after live mesh identity resolution; never on the
 	// heartbeat/retry path and never a condition for starting the worker.
