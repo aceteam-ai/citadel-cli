@@ -53,6 +53,7 @@ type fakeChrome struct {
 	failFrameScanAlways bool
 	domCalls            int
 	frameData           func(int) []byte
+	frameURL            string
 
 	// emit mode (pacing tests): push one frame every emitInterval regardless of
 	// acks, the way a real 60 fps page streams. emitCount > 0 bounds the burst;
@@ -76,6 +77,7 @@ func newFakeChrome() *fakeChrome {
 		cssViewportWidth:  800,
 		cssViewportHeight: 600,
 		jpeg:              []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03}, // JPEG-ish
+		frameURL:          "http://fixture.test/",
 		connReg:           make(chan struct{}, 16),
 	}
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -190,7 +192,10 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		case "Page.enable":
 			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{}})
 		case "Page.getFrameTree":
-			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}}})
+			f.mu.Lock()
+			frameURL := f.frameURL
+			f.mu.Unlock()
+			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader", "url": frameURL}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})
 		case "Page.removeScriptToEvaluateOnNewDocument":
