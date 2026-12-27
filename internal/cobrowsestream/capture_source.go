@@ -55,7 +55,7 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		return nil, fmt.Errorf("attach recorder CDP: %w", err)
 	}
 	source.cdp = cdp
-	if err := source.checkOrigin(); err != nil {
+	if err := source.checkGate(); err != nil {
 		cancel()
 		cdp.Close()
 		return nil, err
@@ -91,7 +91,7 @@ func (s *FrameCapture) run(ctx context.Context, frameFailure <-chan error) {
 			s.fail(err, sourceFailureReason(err))
 			return
 		case now := <-ticker.C:
-			if err := s.checkOrigin(); err != nil {
+			if err := s.checkGate(); err != nil {
 				s.fail(err, sourceFailureReason(err))
 				return
 			}
@@ -112,12 +112,29 @@ func (s *FrameCapture) checkOrigin() error {
 	return err
 }
 
+func (s *FrameCapture) checkGate() error {
+	if err := s.checkOrigin(); err != nil {
+		return err
+	}
+	if err := verifyRecordingSignals(s.cdp, s.allowedOrigin); err != nil {
+		_ = s.recorder.Pause(sourceFailureReason(err), time.Now())
+		return err
+	}
+	return nil
+}
+
 func sourceFailureReason(err error) string {
 	if errors.Is(err, errRecordingOffOrigin) {
 		return "off_origin"
 	}
 	if errors.Is(err, errRecordingOriginUnreadable) {
 		return "origin_unreadable"
+	}
+	if errors.Is(err, errRecordingCredentialField) {
+		return "credential_field"
+	}
+	if errors.Is(err, errRecordingSignalUnreadable) {
+		return "signal_unreadable"
 	}
 	return "capture_error"
 }

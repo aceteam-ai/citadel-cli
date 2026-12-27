@@ -6,8 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsepagesignals"
 )
 
 func TestRecordingOriginRequiresExactWebOrigin(t *testing.T) {
@@ -27,14 +30,31 @@ func TestFrameCaptureDropsHeldFramesOnOriginTransition(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, nextURL string
+		signal        int32
 		want          error
 	}{
-		{"direct_navigation", "https://login.test/", errRecordingOffOrigin},
-		{"unreadable_navigation", "about:blank", errRecordingOriginUnreadable},
+		{"direct_navigation", "https://login.test/", 0, errRecordingOffOrigin},
+		{"unreadable_navigation", "about:blank", 0, errRecordingOriginUnreadable},
+		{"credential_field", "http://fixture.test/", 1, errRecordingCredentialField},
+		{"unreadable_signal", "http://fixture.test/", 2, errRecordingSignalUnreadable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chrome := newFakeChrome()
 			chrome.totalFrames = 1
+			var signal atomic.Int32
+			chrome.evaluateValue = func(expr string) any {
+				if expr != cobrowsepagesignals.Script {
+					return 12.5
+				}
+				switch signal.Load() {
+				case 1:
+					return map[string]any{"t": "Sign in", "p": true}
+				case 2:
+					return nil
+				default:
+					return map[string]any{"t": "Demo", "p": false}
+				}
+			}
 			defer chrome.close()
 			root := t.TempDir()
 			start := time.Now()
@@ -68,6 +88,7 @@ func TestFrameCaptureDropsHeldFramesOnOriginTransition(t *testing.T) {
 			chrome.mu.Lock()
 			chrome.frameURL = tc.nextURL
 			chrome.mu.Unlock()
+			signal.Store(tc.signal)
 			select {
 			case <-source.done:
 			case <-time.After(2 * time.Second):
