@@ -146,7 +146,7 @@ def step_label(argv):
             return 'windows verification'
         if tool == 'git':
             rest = argv[1:]
-            if rest[:1] == ['-c']:
+            while rest[:1] in (['-c'], ['-C']):
                 rest = rest[2:]
             if rest[0] in GIT_STEPS:
                 return f'git {rest[0]}'
@@ -260,10 +260,11 @@ def release_branch(tag):
 
 # A release branch is the trust anchor of its release: every stage runs that
 # branch's own scripts. Refuse to proceed unless a ruleset makes the branch
-# creatable only by admins, undeletable, not force-pushable, PR-only and gated
-# by Build + Test. The ruleset itself (an admin setting) is the real control;
-# this check, run from the branch's own code, is only a tripwire against
-# misconfiguration. The main-side release-draft.yml step repeats it with code
+# creatable only by admins, undeletable, not force-pushable, PR-only with at
+# least one approving review, and gated by Build + Test. The ruleset itself (an
+# admin setting) is the real control; this check, run from the branch's own
+# code, is only a tripwire against misconfiguration. The main-side
+# release-draft.yml step repeats the rule-type and Build + Test checks with code
 # the branch cannot change.
 REQUIRED_RULES = (
     'creation',
@@ -284,6 +285,13 @@ def check_release_rules(rules):
             f'release branch is not protected: missing {needed} rule; '
             'ask an admin to add the release/** ruleset',
         )
+    # The release branch is the code the offline-key signer runs, so a pull
+    # request rule that admits a merge without review does not protect it.
+    # Several rulesets may apply; one rule that requires a review suffices.
+    require(
+        any(pull_request_approvals(r) >= 1 for r in rules if r.get('type') == 'pull_request'),
+        'release branch is not protected: the pull_request rule requires no approving review',
+    )
     contexts = set()
     for rule in rules:
         if rule.get('type') != 'required_status_checks':
@@ -297,6 +305,17 @@ def check_release_rules(rules):
         'Build + Test' in contexts,
         'release branch is not protected: Build + Test is not a required check',
     )
+
+
+def pull_request_approvals(rule):
+    parameters = rule.get('parameters')
+    count = (
+        parameters.get('required_approving_review_count')
+        if isinstance(parameters, dict)
+        else None
+    )
+    # bool is an int subclass, and a JSON true is not a review count.
+    return count if isinstance(count, int) and not isinstance(count, bool) else 0
 
 
 def require_release_ruleset(runner, branch):

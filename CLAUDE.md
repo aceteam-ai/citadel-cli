@@ -1232,34 +1232,18 @@ go build -o citadel .
 
 **ALWAYS use `scripts/release.sh` to create releases.** Never manually create tags, GitHub releases, or upload binaries. Manual releases break the auto-updater because they miss the `checksums.txt` asset.
 
-```bash
-# Standard minor bump release (most common)
-./scripts/release.sh
+The usage header of `scripts/release.sh` owns the command list and stage order;
+read it there. In outline: `--cut X.Y.Z` creates `release/vX.Y.Z` and opens its
+bump PR; merging that PR makes CI build the unsigned draft; the Apple and
+Windows stages run; then `--sign-draft vX.Y.Z` and `--publish-draft vX.Y.Z`.
+`--draft-status` is read-only, and `--legacy` is operator-only recovery with the
+old all-local engine.
 
-# Dry run to preview what will happen
-./scripts/release.sh --dry-run
-
-# Patch release
-./scripts/release.sh patch
-
-# Check state of an in-progress release
-./scripts/release.sh --status
-
-# Resume after a failure
-./scripts/release.sh --resume
-
-# Clear stale state and start fresh
-./scripts/release.sh --clean
-```
-
-The release script handles:
-1. Version bump (reads latest `v*` tag, increments minor)
-2. Running `go test ./...` and `go vet ./...`
-3. Cross-platform builds (linux/darwin/windows, amd64/arm64)
-4. **Generating `checksums.txt`** (sha256sum of all archives — required by auto-updater)
-5. **Signing it as `checksums.txt.sig`** with the offline release key (`CITADEL_RELEASE_SIGNING_KEY`); the manifest covers archives and optional Windows setup executables
-6. Creating annotated git tag and pushing
-7. Creating GitHub Release with all binaries + checksums + signature attached
+The pipeline as a whole produces:
+1. Cross-platform builds (linux/darwin/windows, amd64/arm64), stamped with the tag through ldflags
+2. **`checksums.txt`** (sha256 of every archive and setup executable, required by the auto-updater)
+3. **`checksums.txt.sig`**, signed with the offline release key (`CITADEL_RELEASE_SIGNING_KEY`)
+4. A GitHub Release with all binaries, checksums and signature; the tag is created at publish
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
@@ -1277,7 +1261,9 @@ unchanged and still tags from main. The cut, the draft and every signing stage
 also refuse unless `release/vX.Y.Z` has the admin-set ruleset
 (`release_draft.require_release_ruleset`), and sign requires the checkout to equal
 the draft's source commit exactly. Tags now sit on release branches that main never
-reaches, so `build.sh`/`build.ps1` label dev builds from the newest `v*` tag. See [docs/release-signing.md](docs/release-signing.md).
+reaches, so `build.sh`/`build.ps1` label dev builds from the newest `v*` tag (a
+checkout exactly on a tag keeps it); `update.IsReleaseVersion` treats any such
+`-g<sha>` or `-dirty` label as a dev build, so auto-update never replaces it. See [docs/release-signing.md](docs/release-signing.md).
 
 **Draft release order.** After the cut and bump merge, CI builds the unsigned draft; the maintainer then runs,
 in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage

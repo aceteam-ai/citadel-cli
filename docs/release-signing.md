@@ -92,15 +92,17 @@ the verdicts; `scripts/test_release_canary.py` pins them on recorded fixtures.
 
    **Required ruleset (admin setting, refused without it).** A ruleset on
    `refs/heads/release/**` must restrict creation (bypass: admins only),
-   restrict deletion, block force pushes, require a pull request, and require
-   the `Build + Test` status check. `release-bump/**` is deliberately outside
+   restrict deletion, block force pushes, require a pull request with at least
+   one approving review (as on main: the branch is the code the offline-key
+   signer runs), and require the `Build + Test` status check. `release-bump/**` is deliberately outside
    that pattern. A release branch is the trust anchor of its release (each
    stage runs that branch's own scripts), so `require_release_ruleset` reads
    `GET repos/<repo>/rules/branches/release/vX.Y.Z` and refuses unless
    `creation`, `deletion`, `non_fast_forward`, `pull_request` and
-   `required_status_checks` (including `Build + Test`) are all present. It runs
-   in the cut, the CI draft and every signing stage. Because those run the
-   branch's own code, the same check is repeated by a step in
+   `required_status_checks` (including `Build + Test`) are all present and a
+   `pull_request` rule requires at least one approving review. It runs in the
+   cut, the CI draft and every signing stage. Because those run the branch's
+   own code, the rule-type and `Build + Test` checks are repeated by a step in
    `release-draft.yml`, which loads from the default branch and so cannot be
    changed by the branch. The ruleset itself is the control; the script checks
    are tripwires against misconfiguration.
