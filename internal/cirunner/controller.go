@@ -498,13 +498,9 @@ func (c *Controller) Tick(ctx context.Context) {
 
 	if thermal.paused || owner.paused {
 		// Refuse, not kill: busy slots finish; idle registrations go back.
-		reason := "retired_idle"
-		if thermal.paused {
-			reason = "thermal_pause"
-		}
 		for _, s := range st.Slots {
 			if s.StartedAt == nil && s.State != SlotDraining {
-				c.retireOne(ctx, s, reason)
+				c.retireOne(ctx, s, "retired_idle")
 			}
 		}
 		snap.State = StatePaused

@@ -3541,6 +3541,14 @@ the retained signed image on every supervisor start, failed reset
 (`ResetFailedReason`) and disable, and `Remove` unregisters it once the module
 is absent. `WSLHost.HostState` answers from local files first, so a Windows
 worker without the module never starts `wsl.exe`. Linux passes no hooks.
+In NAT mode the guest cannot see the host's LAN, so `cirunner.RefreshWSLEgress`
+pushes the host's on-link prefixes (`HostOnLinkPrefixes`, normalized by
+`NormalizeHostOnLink`) into the distro's `HostOnLinkPath`, which the in-distro
+firewall merges on every application (`cirunner.ReadHostOnLink`, a damaged file
+fails closed), then probes as the CI account. It runs before every supervisor
+start (`WSLHost.Egress`) and every arm (`EgressGuardedClient`); a failure
+refuses the arm. It never touches `.wslconfig` or another distro.
+
 A Windows node is a shared desktop (`ControllerConfig.SharedDesktop`):
 `cirunner.evaluateOwner` refuses the role unless the policy sets a positive
 `guards.owner_active.idle_minutes` and `cirunner.UserIdle` (input idle time
