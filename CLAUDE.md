@@ -1177,6 +1177,13 @@ stop through (`transitionStep`). `ContainerRuntime.PreflightNetworkNone` refuses
 podman-compose, which can drop the setting silently; a new compose up site must call it. Tests: `cmd/workspace_egress_test.go` (real guard, fake engine) and
 `TestWorkspaceEgressRuntime`, which only `.github/workflows/workspace-egress.yml` runs, on real engines.
 
+`sandboxegress.Proxy` (`internal/sandboxegress`, first slice of citadel-cli#2536) is the agent task sandbox's
+filtering proxy: CONNECT only, `ParseAllowlist` owns which names a task may list, and every resolved answer must pass
+`egresspolicy.Policy` before the proxy dials the checked address. Each attempt is one `Record` with a closed-set
+reason; `RunLog` is the bounded collector for the run record. Nothing wires it yet: the create job's
+`egress_allowlist` field waits on the platform task schema, and every container still uses network `none`. See
+`docs/sandbox-egress.md`. Tests: `internal/sandboxegress/proxy_test.go`.
+
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
 **Key Components:**
