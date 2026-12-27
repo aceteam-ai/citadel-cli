@@ -28,6 +28,34 @@ function Invoke-Setup($path) {
   return $process.ExitCode
 }
 
+# Run the uninstaller in place so its exit code is the real result. Without
+# _?= it copies itself to a temporary folder and returns at once.
+function Invoke-UninstallInPlace {
+  $process = Start-Process -FilePath (Join-Path $dir 'Uninstall.exe') -ArgumentList "/S _?=$dir" -PassThru
+  Assert ($process.WaitForExit(120000)) 'the in-place uninstaller did not finish'
+  return $process.ExitCode
+}
+
+# Open each file the way another program might: reads allowed, writes and
+# deletes refused, which is what blocks setup from replacing or removing it.
+function Lock-Files([string[]]$Paths) {
+  foreach ($path in $Paths) {
+    [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+  }
+}
+
+function Unlock-Files($Handles) {
+  foreach ($handle in $Handles) { $handle.Dispose() }
+}
+
+# Size, write time and hash: a replaced or truncated file changes at least one.
+function Get-FileState([string[]]$Paths) {
+  ($Paths | ForEach-Object {
+    $item = Get-Item $_
+    "$_ $($item.Length) $($item.LastWriteTimeUtc.Ticks) $((Get-FileHash $_).Hash)"
+  }) -join "`n"
+}
+
 function Get-Installed($path) {
   @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $path })
 }
@@ -86,6 +114,44 @@ Assert ($link.TargetPath -eq $appPath -and $link.Arguments -eq '') 'Start menu e
 $link = $shell.CreateShortcut($browserLink)
 Assert ($link.TargetPath -eq $cliPath -and $link.Arguments -eq 'local setup') 'browser setup entry mismatch'
 Assert ((Get-Installed $appPath).Count -eq 0) 'a silent install opened the app'
+
+# Setup over binaries another process holds open fails, says so, and leaves
+# them as they were. Each holds its file through the 20 second wait.
+$binaries = @($cliPath, $appPath)
+$before = Get-FileState $binaries
+$locks = Lock-Files $binaries
+try {
+  $code = Invoke-Setup $setup
+} finally {
+  Unlock-Files $locks
+}
+Assert ($code -ne 0) 'setup reported success over locked binaries'
+Assert ((Get-FileState $binaries) -eq $before) 'a failed setup changed the installed binaries'
+# The same setup succeeds once the handles are closed.
+Assert ((Invoke-Setup $setup) -eq 0) 'setup failed after the binaries were released'
+Assert ((Get-FileHash $cliPath).Hash -eq (Get-FileHash $Cli).Hash) 'retried setup did not install the CLI'
+Assert ((Get-FileHash $appPath).Hash -eq (Get-FileHash $App).Hash) 'retried setup did not install the app'
+
+# Uninstalling locked binaries fails and does not claim removal: the binaries,
+# the uninstaller and its Apps entry all stay.
+$before = Get-FileState $binaries
+$locks = Lock-Files $binaries
+try {
+  $code = Invoke-UninstallInPlace
+} finally {
+  Unlock-Files $locks
+}
+Assert ($code -ne 0) 'uninstall reported success over locked binaries'
+Assert ((Get-FileState $binaries) -eq $before) 'a failed uninstall changed the installed binaries'
+Assert (Test-Path $uninstallKey) 'a failed uninstall removed the Apps entry'
+Assert (Test-Path (Join-Path $dir 'Uninstall.exe')) 'a failed uninstall removed the uninstaller'
+# The same uninstall succeeds once the handles are closed.
+Assert ((Invoke-UninstallInPlace) -eq 0) 'uninstall failed after the binaries were released'
+Assert (!(Test-Path $uninstallKey)) 'retried uninstall left the Apps entry'
+foreach ($path in $binaries) { Assert (!(Test-Path $path)) "retried uninstall left $path" }
+# An in-place uninstaller cannot delete itself; reinstall for the steps below.
+Remove-Item (Join-Path $dir 'Uninstall.exe')
+Assert ((Invoke-Setup $setup) -eq 0) 'reinstall after the locked binary checks failed'
 
 # A quit request with no running app opens nothing and returns.
 $quit = Start-Process -FilePath $appPath -ArgumentList '--quit' -PassThru
