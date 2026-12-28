@@ -741,6 +741,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case reply := <-selectionReplies:
 			controlled := false
 			if current.Load() != reply.page ||
+				reply.page.unsafeCapture.Load() || reply.page.captureUnavailable.Load() ||
 				!s.withViewer(vc, func() { controlled = s.session.ViewerHasControl(id) }) ||
 				!controlled {
 				continue
