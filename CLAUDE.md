@@ -71,11 +71,23 @@ metadata handoff: exact identity and snapshot fencing, salted account binding,
 duplicate refusal and preservation of local enable/policy. It is not a probe,
 freshness attestation or launch authorization.
 
-`housekeeping.Plan` owns the pure, supplied-metadata dry-run policy receipt.
-`newHousekeepingCommand` exposes only the stdin-driven `housekeeping plan` leaf;
-`isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
-It does not scan, inspect native handles/Git state, delete, install a timer or
-publish remote cleanup authority. See `docs/housekeeping-plan.md` for that boundary.
+`housekeeping.Plan` owns the dry-run candidate decision over an observation, never
+a deletion permit. `newHousekeepingCommand` builds the `plan`, `status`, `receipt`
+and `run` leaves; `isHousekeepingReadOnlyCommand` scopes the startup exemption to
+the first three, after profile admission. `plan` reads stdin metadata or scans:
+`inspectHousekeepingRoot` decides what one root's observation holds (the tree walk
+`housekeeping.InspectAgedTree`, free space `housekeeping.AvailableSpace`, the Linux
+`/proc` check `housekeeping.ObserveOpenHandles`, and for a worktree
+`housekeeping.InspectWorktree`, which runs local Git with repo-local config and is
+negative evidence only), and `inspectHousekeepingPolicy` decides which roots a
+policy file may name (no overlaps). `readHousekeepingPolicyFile` and
+`housekeepingPolicyTrusted` decide which policy file is read at all (no symlink, no
+FIFO, owned by this user and not group or other writable, like the journal).
+`status` reads the node journal from `housekeepingJournalPath` by default (absent
+is reported, never created), and `housekeepingDoctorFromJournal` and
+`housekeepingDoctorFromPolicy` are the path-free doctor projections. None of
+these delete, install a timer or publish remote cleanup authority. See
+`docs/housekeeping-plan.md` for that boundary.
 `housekeeping.BeginCleanup` owns a durable run journal, not native
 cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit settlement may clear a pending run.
