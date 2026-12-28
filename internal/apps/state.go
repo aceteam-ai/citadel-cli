@@ -2,6 +2,7 @@ package apps
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,7 +31,11 @@ type State struct {
 
 	mu   sync.RWMutex
 	path string
+	base map[string]InstalledApp
 }
+
+// ErrStateConflict means a saved app changed after this state was loaded.
+var ErrStateConflict = errors.New("app state changed during save")
 
 // appsBaseDir returns ~/.citadel/apps.
 func appsBaseDir() (string, error) {
@@ -75,7 +80,10 @@ func LoadState() (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	return loadStateAt(p)
+}
 
+func loadStateAt(p string) (*State, error) {
 	s := &State{
 		Apps: make(map[string]InstalledApp),
 		path: p,
@@ -92,6 +100,7 @@ func LoadState() (*State, error) {
 	if err := json.Unmarshal(data, &s.Apps); err != nil {
 		return nil, fmt.Errorf("failed to parse state file: %w", err)
 	}
+	s.base = copyApps(s.Apps)
 	return s, nil
 }
 
@@ -99,58 +108,89 @@ func LoadState() (*State, error) {
 // change to the latest copy instead of saving a stale snapshot over changes
 // another process made in the meantime.
 func (s *State) reload() (*State, error) {
-	latest := &State{Apps: make(map[string]InstalledApp), path: s.path}
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return latest, nil
-		}
-		return nil, fmt.Errorf("failed to read state file: %w", err)
+	return loadStateAt(s.path)
+}
+
+func copyApps(apps map[string]InstalledApp) map[string]InstalledApp {
+	copied := make(map[string]InstalledApp, len(apps))
+	for k, v := range apps {
+		copied[k] = v
 	}
-	if err := json.Unmarshal(data, &latest.Apps); err != nil {
-		return nil, fmt.Errorf("failed to parse state file: %w", err)
-	}
-	return latest, nil
+	return copied
 }
 
 // replaceApps copies another state's records into this one.
 func (s *State) replaceApps(other *State) {
 	other.mu.RLock()
-	copied := make(map[string]InstalledApp, len(other.Apps))
-	for k, v := range other.Apps {
-		copied[k] = v
-	}
+	copied := copyApps(other.Apps)
 	other.mu.RUnlock()
 	s.mu.Lock()
 	s.Apps = copied
+	s.base = copyApps(copied)
 	s.mu.Unlock()
 }
 
-// Save writes the state to disk atomically.
+// Save applies this snapshot's changes to the latest state under the same
+// cross-process lock used by every app state writer. Disjoint app updates are
+// kept; a concurrent change to the same app is refused.
 func (s *State) Save() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create state directory: %w", err)
 	}
-
-	data, err := json.MarshalIndent(s.Apps, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal state: %w", err)
-	}
-
-	// Write to temp file then rename for atomicity.
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return fmt.Errorf("failed to write state file: %w", err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("failed to finalize state file: %w", err)
-	}
-	return nil
+	return withStateFileLock(s.path, func() error {
+		latest, err := s.reload()
+		if err != nil {
+			return err
+		}
+		for name, previous := range s.base {
+			current, present := s.Apps[name]
+			if present && current == previous {
+				continue
+			}
+			stored, storedPresent := latest.Apps[name]
+			if !storedPresent || stored != previous {
+				if !present && !storedPresent || present && storedPresent && stored == current {
+					continue
+				}
+				return fmt.Errorf("%w: %s", ErrStateConflict, name)
+			}
+			if present {
+				latest.Apps[name] = current
+			} else {
+				delete(latest.Apps, name)
+			}
+		}
+		for name, current := range s.Apps {
+			if _, known := s.base[name]; known {
+				continue
+			}
+			if stored, exists := latest.Apps[name]; exists && stored != current {
+				return fmt.Errorf("%w: %s", ErrStateConflict, name)
+			}
+			latest.Apps[name] = current
+		}
+		data, err := json.MarshalIndent(latest.Apps, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal state: %w", err)
+		}
+		// The shared lock also serializes access to the existing temporary
+		// path used by app state writers.
+		tmp := s.path + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+			return fmt.Errorf("failed to write state file: %w", err)
+		}
+		if err := os.Rename(tmp, s.path); err != nil {
+			os.Remove(tmp)
+			return fmt.Errorf("failed to finalize state file: %w", err)
+		}
+		s.Apps = copyApps(latest.Apps)
+		s.base = copyApps(latest.Apps)
+		return nil
+	})
 }
 
 // Get returns the InstalledApp for the given name, or false if not installed.

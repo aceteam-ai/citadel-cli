@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -188,6 +189,9 @@ func commitPendingWebUI(state *State, expected, updated InstalledApp) error {
 	}
 	latest.Set(updated)
 	if err := latest.Save(); err != nil {
+		if errors.Is(err, ErrStateConflict) {
+			return fmt.Errorf("web UI app state changed during recovery; run the command again")
+		}
 		return fmt.Errorf("could not save recovered web UI: %w", err)
 	}
 	state.replaceApps(latest)
