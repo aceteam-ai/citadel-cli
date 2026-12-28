@@ -164,6 +164,14 @@ type CobrowseSessionStatus struct {
 	// BatchFill names the one-job batch fill contract (the fill action,
 	// BatchFillV1). Every session reports it, tracked or not.
 	BatchFill string `json:"batch_fill,omitempty"`
+	// ConsoleCapture names the console_read contract (ConsoleCaptureV1).
+	ConsoleCapture string `json:"console_capture,omitempty"`
+	// Snapshot names the page snapshot contract (the snapshot action,
+	// SnapshotV1). Every session reports it, tracked or not.
+	Snapshot string `json:"snapshot,omitempty"`
+	// FindText names the find by text contract (the find_text action,
+	// FindTextV1). Every session reports it, tracked or not.
+	FindText string `json:"find_text,omitempty"`
 	// Egress is public_only for a filtered proxy, proxy_only for an effect
 	// guard's routing proxy, and absent when the session has no proxy.
 	Egress string `json:"egress,omitempty"`
@@ -254,7 +262,7 @@ func (s *cobrowseSession) applyFirstLoad(st *CobrowseSessionStatus) {
 // browser exits, and a bounded teardown closure. Returned by launchCobrowseProc so
 // the spawn is injectable in tests without launching a real browser.
 type cobrowseProc struct {
-	// debugPort is a TCP port, or a cdppipe handle for a saved profile.
+	// debugPort is a TCP port, or a cdppipe handle for a pipe session (overPipe).
 	debugPort int
 	// closePipe ends the automation pipe; a no-op for a TCP launch.
 	closePipe func()
@@ -330,6 +338,8 @@ type CobrowseSessionManager struct {
 	trackTargets bool
 	targetPolicy TargetPolicy
 	targetEvent  TargetEventFunc
+	// localMode is set by EnableLocalMode, and never on the node-wide manager.
+	localMode bool
 	// filesAllowed is the live Files permission for the viewer's human file
 	// attach (SetFilesAllowed). Nil denies, so a manager nobody wired never lets
 	// a viewer attach (local mode is one).
@@ -473,6 +483,8 @@ type cobrowseSession struct {
 	watchOnce   sync.Once
 	// watchStopped makes a start after any stop a no-op.
 	watchStopped bool
+	// console holds the captured console entries, in memory only.
+	console consoleRing
 }
 
 var (
@@ -484,14 +496,21 @@ var (
 // mirroring GetCobrowseManager(). Sessions persist across jobs in this one manager.
 func GetCobrowseSessionManager() *CobrowseSessionManager {
 	cobrowseSessionManagerOnce.Do(func() {
-		cobrowseSessionManager = newCobrowseSessionManager(
+		cobrowseSessionManager = newNodeCobrowseSessionManager(
 			defaultCobrowseSessionsBaseDir(),
 			resolveMaxCobrowseSessions(),
 		)
-		cobrowseSessionManager.useResolver = true
-		cobrowseSessionManager.EnableTargetTracking(browserurl.NewURLPolicy(browserurl.DefaultResolver, nil), nil)
 	})
 	return cobrowseSessionManager
+}
+
+// newNodeCobrowseSessionManager builds the node-wide manager. Split out so tests
+// check the real configuration without touching the singleton.
+func newNodeCobrowseSessionManager(baseDir string, maxSessions int) *CobrowseSessionManager {
+	m := newCobrowseSessionManager(baseDir, maxSessions)
+	m.useResolver = true
+	m.EnableTargetTracking(browserurl.NewURLPolicy(browserurl.DefaultResolver, nil), nil)
+	return m
 }
 
 // NewCobrowseSessionManager returns an isolated manager (not the process-wide
@@ -946,9 +965,11 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// and the chooser is not consulted at all, because consulting it first can
 	// pull an image the guarded session will never use (citadel-cli#1894).
 	// A saved profile runs on the host too: a container publishes the
-	// automation port on loopback, open to every local process.
+	// automation port on loopback, open to every local process. Local mode
+	// gets the pipe for the same reason (citadel-cli#1584).
+	localMode := m.LocalMode()
 	s.mu.Lock()
-	pipe := profilePipeRequired && s.encProfile != nil
+	pipe := pipeRequiredFor(s.encProfile != nil, localMode)
 	s.mu.Unlock()
 	nodePublicOnly := m.egressRequiredNow()
 	guardNeeded := nodePublicOnly || s.effectWanted || s.effectStandby
@@ -1497,10 +1518,14 @@ func (s *cobrowseSession) statusBase() (CobrowseSessionStatus, int) {
 		st.FileUploadPageFence = FileUploadPageFenceV1
 		st.InputEdit = InputEditV1
 	} else {
-		st.Features = []string{"tabs", DevicePresetsV1}
+		st.Features = []string{"tabs", DevicePresetsV1, ConsoleCaptureV1}
 	}
-	// Batch fill and the site fence run on tracked and untracked sessions alike.
+	// Batch fill, snapshot, find and the site fence run on tracked and
+	// untracked sessions alike.
 	st.BatchFill = BatchFillV1
+	st.ConsoleCapture = ConsoleCaptureV1
+	st.Snapshot = SnapshotV1
+	st.FindText = FindTextV1
 	st.WriteSiteFence = WriteSiteFenceV1
 	if s.chooser != nil {
 		c := *s.chooser
@@ -1543,7 +1568,7 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 		return nil, err
 	}
 	if lo.Pipe && !cdppipe.IsHandle(proc.debugPort) {
-		// Fail closed: never run a saved profile behind a TCP automation port.
+		// Fail closed: never run a pipe session behind a TCP automation port.
 		if proc.stop != nil {
 			_ = proc.stop()
 		}

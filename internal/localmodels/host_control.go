@@ -14,7 +14,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
-// Control actions a running model host accepts on its /control routes.
+// Control actions a running model host accepts on its /citadel routes.
 const (
 	HostControlStatus  = "status"
 	HostControlUnload  = "unload"
@@ -28,7 +28,7 @@ var ErrHostNotRunning = errors.New("no local model host is running")
 const hostControlTimeout = 30 * time.Second
 
 // ControlHost sends one control action to this user's running model host,
-// using the state file and the control key in stateDir, and returns the
+// using the owner-only state file and its per-launch control token, and returns the
 // host's status afterwards. Unload and hold return once the engine has been
 // stopped, so the GPU memory is free when they succeed. It talks only to
 // 127.0.0.1, never through a proxy and never following a redirect.
@@ -53,18 +53,17 @@ func ControlHost(ctx context.Context, stateDir, action string) (HostStatus, erro
 	if held, pid := worklock.IsHeldFileByPID(filepath.Join(stateDir, HostLockFileName)); !held || pid != state.PID {
 		return HostStatus{}, ErrHostNotRunning
 	}
-	key, err := ReadHostKey(filepath.Join(stateDir, HostControlKeyFileName))
-	if err != nil {
-		return HostStatus{}, fmt.Errorf("model host control key: %w", err)
+	if len(state.ControlToken) < 32 {
+		return HostStatus{}, fmt.Errorf("model host control token unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, hostControlTimeout)
 	defer cancel()
-	url := fmt.Sprintf("http://127.0.0.1:%d/control/%s", state.Port, action)
+	url := fmt.Sprintf("http://127.0.0.1:%d/citadel/%s", state.Port, action)
 	request, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return HostStatus{}, err
 	}
-	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("Authorization", "Bearer "+state.ControlToken)
 	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{

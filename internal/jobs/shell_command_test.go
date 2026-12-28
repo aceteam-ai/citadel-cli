@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
@@ -75,6 +77,53 @@ func TestShellCommand_BasicExecution(t *testing.T) {
 		t.Errorf("output = %q, want %q", string(out), "hello\n")
 	}
 }
+
+func TestShellCommand_RefusesWithoutContainment(t *testing.T) {
+	orig := newShellContainment
+	t.Cleanup(func() { newShellContainment = orig })
+	sentinel := filepath.Join(t.TempDir(), "ran")
+	h := &ShellCommandHandler{HasPasscode: passcodeIsSet, VerifyPasscode: allowPasscode}
+
+	fakes := map[string]func() (shellContainment, error){
+		"none on this node": func() (shellContainment, error) { return nil, errors.New("detail for the local log") },
+		"start not contained": func() (shellContainment, error) {
+			return failingContainment{}, nil
+		},
+	}
+	for name, fake := range fakes {
+		t.Run(name, func(t *testing.T) {
+			newShellContainment = fake
+			out, err := runShell(t, h, "touch '"+sentinel+"'")
+			if err == nil {
+				t.Fatal("command ran without containment")
+			}
+			if got := refusalReason(t, err); got != ReasonContainmentUnavailable {
+				t.Fatalf("reason = %q, want %q", got, ReasonContainmentUnavailable)
+			}
+			if len(out) != 0 || strings.Contains(err.Error(), "local log") {
+				t.Fatalf("refusal carried output or local detail: %q, %v", out, err)
+			}
+			if _, statErr := os.Stat(sentinel); !os.IsNotExist(statErr) {
+				t.Fatalf("refused command ran: %v", statErr)
+			}
+		})
+	}
+
+	// The gate is answered first, so a refusal never tells a caller without the
+	// permission what this node can do.
+	h.Disabled = true
+	if _, err := runShell(t, h, "true"); refusalReason(t, err) != ReasonShellDisabled {
+		t.Fatalf("disabled shell: err = %v, want %q", err, ReasonShellDisabled)
+	}
+}
+
+type failingContainment struct{}
+
+func (failingContainment) start(*exec.Cmd) error {
+	return &containmentError{errors.New("detail for the local log")}
+}
+func (failingContainment) kill() error  { return nil }
+func (failingContainment) close() error { return nil }
 
 func TestShellCommand_Pipe(t *testing.T) {
 	h := &ShellCommandHandler{HasPasscode: passcodeIsSet, VerifyPasscode: allowPasscode}
@@ -257,10 +306,10 @@ func TestShellCommand_DisabledRefusesAndDoesNotExec(t *testing.T) {
 }
 
 func TestShellCommand_LivePermissionOverridesStartupSnapshot(t *testing.T) {
-	enabled := false
+	var enabled atomic.Bool
 	h := &ShellCommandHandler{
 		Disabled:       true,
-		Enabled:        func() bool { return enabled },
+		Enabled:        enabled.Load,
 		HasPasscode:    passcodeIsSet,
 		VerifyPasscode: allowPasscode,
 	}
@@ -271,7 +320,7 @@ func TestShellCommand_LivePermissionOverridesStartupSnapshot(t *testing.T) {
 
 	// Mutate only the live source. If Execute accidentally falls back to the
 	// stale Disabled snapshot, this second dispatch remains refused.
-	enabled = true
+	enabled.Store(true)
 	out, err := runShell(t, h, "echo live")
 	if err != nil {
 		t.Fatalf("live enabled permission should override stale startup snapshot: %v", err)
@@ -280,7 +329,7 @@ func TestShellCommand_LivePermissionOverridesStartupSnapshot(t *testing.T) {
 		t.Fatalf("output = %q, want %q", out, "live\\n")
 	}
 
-	enabled = false
+	enabled.Store(false)
 	if _, err := runShell(t, h, "echo blocked-again"); err == nil || refusalReason(t, err) != ReasonShellDisabled {
 		t.Fatalf("live re-disable: err = %v, want reason %q", err, ReasonShellDisabled)
 	}

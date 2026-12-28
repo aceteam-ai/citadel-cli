@@ -37,11 +37,15 @@ SIGNED_STATUS = (
 )
 APPLE_RECEIPT = 'macos-stage-a.json'
 APPLE_ATTESTATION = 'macos-stage-a.json.sig'
-APPLE_RECEIPT_VERSION = 2
+APPLE_RECEIPT_VERSION = 3
 PREFLIGHT_BINARY = pathlib.Path('/usr/bin/true')
 WINDOWS_RECEIPT = 'windows-stage.json'
-WINDOWS_RECEIPT_VERSION = 2
+WINDOWS_RECEIPT_VERSION = 3
 RECEIPTS = (APPLE_RECEIPT, WINDOWS_RECEIPT)
+# The windows-desktop job of the CI run named in the receipt uploads this. Only
+# the amd64 setup carries the app; the arm64 setup stays CLI-only.
+DESKTOP_ARTIFACT = 'citadel-desktop-windows-amd64'
+MAX_DESKTOP = 128 << 20
 PLATFORMS = (
     'linux_amd64',
     'linux_arm64',
@@ -98,12 +102,17 @@ def installer_names(tag):
     return [f'citadel_{tag}_windows_{arch}_setup.exe' for arch in ('amd64', 'arm64')]
 
 
+def dmg_names(tag):
+    archive_names(tag)
+    return [f'citadel_{tag}_darwin_{arch}.dmg' for arch in ('amd64', 'arm64')]
+
+
 def release_asset_names(tag):
-    return archive_names(tag) + installer_names(tag)
+    return archive_names(tag) + installer_names(tag) + dmg_names(tag)
 
 
 def darwin_asset_names(tag):
-    return [n for n in archive_names(tag) if '_darwin_' in n]
+    return [n for n in archive_names(tag) if '_darwin_' in n] + dmg_names(tag)
 
 
 def windows_asset_names(tag):
@@ -211,14 +220,15 @@ class Runner:
         ).strip()
 
     def download(self, asset_id, path, size):
-        # Download immutable asset IDs with an independent byte/time bound.
-        argv = [
-            'gh',
-            'api',
-            f'repos/{REPO}/releases/assets/{asset_id}',
-            '-H',
-            'Accept: application/octet-stream',
-        ]
+        self.stream([f'repos/{REPO}/releases/assets/{asset_id}',
+                     '-H', 'Accept: application/octet-stream'], path, size)
+
+    def download_artifact(self, artifact_id, path, size):
+        self.stream([f'repos/{REPO}/actions/artifacts/{artifact_id}/zip'], path, size)
+
+    def stream(self, request, path, size):
+        # Download immutable IDs with an independent byte/time bound.
+        argv = ['gh', 'api', *request]
         process = subprocess.Popen(
             argv, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
@@ -498,12 +508,82 @@ def require_tag_at(runner, tag, source):
     )
 
 
-def build_archives(runner, tag, directory):
+def run_artifact(runner, run_id, name, limit, label):
+    """Return the one unexpired artifact of that name from exactly this run."""
+    catalog = runner.api(f'actions/runs/{run_id}/artifacts?per_page=100')
+    require(isinstance(catalog, dict) and type(catalog.get('total_count')) is int
+            and isinstance(catalog.get('artifacts'), list)
+            and catalog['total_count'] == len(catalog['artifacts']) <= 100,
+            f'{label} artifact inventory refused')
+    matches = [item for item in catalog['artifacts']
+               if isinstance(item, dict) and item.get('name') == name]
+    require(len(matches) == 1 and matches[0].get('expired') is False
+            and type(matches[0].get('size_in_bytes')) is int
+            and 0 < matches[0]['size_in_bytes'] <= limit,
+            f'{label} artifact is missing or oversized')
+    return matches[0]
+
+
+def fetch_desktop_app(runner, commit, ci_run, branch, directory):
+    """Fetch the unsigned desktop app the approved CI run built from this commit.
+
+    The caller has already bound `ci_run` to the source (ci_identity). The
+    artifact must name that same run, commit and branch, is downloaded by its
+    immutable ID, and must match the digest the forge recorded at upload.
+    """
+    item = run_artifact(runner, ci_run, DESKTOP_ARTIFACT, MAX_DESKTOP, 'CI desktop app')
+    origin = item.get('workflow_run')
+    require(isinstance(origin, dict) and origin.get('id') == int(ci_run)
+            and origin.get('head_sha') == commit and origin.get('head_branch') == branch
+            and type(item.get('id')) is int,
+            'CI desktop app artifact does not match the approved source')
+    bundle, app = directory / 'desktop-app.zip', directory / windows.DESKTOP_MEMBER
+    runner.download_artifact(item['id'], bundle, item['size_in_bytes'])
+    require(item.get('digest') == 'sha256:' + digest(bundle),
+            'CI desktop app artifact digest mismatch')
+    try:
+        with zipfile.ZipFile(bundle) as archive:
+            infos = archive.infolist()
+            require([i.filename for i in infos] == [windows.DESKTOP_MEMBER]
+                    and 0 < infos[0].file_size <= MAX_DESKTOP,
+                    'CI desktop app artifact has unexpected files')
+            with archive.open(infos[0]) as source, app.open('xb') as output:
+                # zipfile stops at the declared size and checks the CRC.
+                shutil.copyfileobj(source, output, 65536)
+        with app.open('rb') as source:
+            require(windows.pe_certificate_table(source, app.stat().st_size) is None
+                    and windows.pe_machine(source) == windows.MACHINE_AMD64,
+                    'CI desktop app is not an unsigned amd64 executable')
+    except (zipfile.BadZipFile, windows.Refused):
+        raise Refused('CI desktop app artifact is invalid') from None
+    return app
+
+
+def copy_macos_inputs(source, directory, tag):
+    """Accept only the two unsigned DMGs and their matching CLI archives."""
+    require(source and pathlib.Path(source).is_absolute(), 'macOS CI input directory is unavailable')
+    source = pathlib.Path(source)
+    names = darwin_asset_names(tag)
+    require(source.is_dir() and not source.is_symlink()
+            and {entry.name for entry in source.iterdir()} == set(names),
+            'macOS CI inputs are incomplete or unexpected')
+    for name in names:
+        candidate = source / name
+        require(candidate.is_file() and not candidate.is_symlink(),
+                'macOS CI input is not a regular file')
+        shutil.copyfile(candidate, directory / name)
+        digest(directory / name)
+
+
+def build_archives(runner, tag, directory, desktop, macos_inputs):
     names = archive_names(tag)
+    copy_macos_inputs(macos_inputs, directory, tag)
     # Same gentle Go limits as release.sh, plus the CI container's hard CPU cap.
     environment = dict(os.environ, GOMAXPROCS='4', GOFLAGS='-p=4', CGO_ENABLED='0')
     for platform, name in zip(PLATFORMS, names):
         system, arch = platform.split('_')
+        if system == 'darwin':
+            continue
         with tempfile.TemporaryDirectory(prefix='citadel-build-') as temporary:
             temporary = pathlib.Path(temporary)
             members = (
@@ -533,7 +613,9 @@ def build_archives(runner, tag, directory):
                 runner.run([
                     'makensis', '-V2', f'-DOUTPUT_FILE={setup}',
                     f'-DSOURCE_EXE={temporary / "citadel.exe"}',
-                    f'-DVERSION={tag[1:]}', 'windows/installer.nsi',
+                    f'-DVERSION={tag[1:]}',
+                    *([f'-DDESKTOP_EXE={desktop}'] if arch == 'amd64' else []),
+                    'windows/installer.nsi',
                 ], timeout=300)
             else:
                 with tarfile.open(destination, 'w:gz') as archive:
@@ -627,7 +709,12 @@ def ci_draft(runner, commit, ci_run, run_id):
     require_tag_absent(runner, tag)
     with tempfile.TemporaryDirectory(prefix='citadel-release-') as temporary:
         directory = pathlib.Path(temporary)
-        build_archives(runner, tag, directory)
+        staging = directory / 'desktop'
+        staging.mkdir(mode=0o700)
+        desktop = fetch_desktop_app(runner, commit, ci_run, branch, staging)
+        desktop_digest = digest(desktop)
+        build_archives(runner, tag, directory, desktop,
+                       os.environ.get('CITADEL_CI_MACOS_INPUT_DIR'))
         require(
             clean_release_branch(runner, tag) == commit,
             f'{branch} moved during the build; draft refused',
@@ -647,6 +734,7 @@ def ci_draft(runner, commit, ci_run, run_id):
             'ci_run': int(ci_run),
             'pr': pr,
             'checksums_sha256': digest(directory / 'checksums.txt'),
+            'desktop_app_sha256': desktop_digest,
         }
         notes = directory / 'notes.txt'
         protocol_source = (runner.root / 'internal/protocol/protocol.go').read_text()
@@ -658,6 +746,9 @@ def ci_draft(runner, commit, ci_run, run_id):
             UNSIGNED_STATUS + '\n'
             + f'\n**Fabric protocol: v{protocol[0]}** '
             '(node/control-plane wire contract).\n'
+            + '\nDesktop app for macOS: after publication, download the '
+            f'`citadel_{tag}_darwin_arm64.dmg` asset for Apple Silicon or '
+            f'`citadel_{tag}_darwin_amd64.dmg` for Intel.\n'
             + MARKER
             + json.dumps(receipt, sort_keys=True)
             + '\n'
@@ -803,9 +894,11 @@ def receipt_from(text):
     require(len(rows) == 1, 'expected one CI draft receipt')
     receipt = json.loads(rows[0])
     require(
-        set(receipt) == {'tag', 'commit', 'run_id', 'ci_run', 'pr', 'checksums_sha256'}
+        set(receipt) == {'tag', 'commit', 'run_id', 'ci_run', 'pr', 'checksums_sha256',
+                         'desktop_app_sha256'}
         and re.fullmatch('[0-9a-f]{40}', receipt['commit'])
         and re.fullmatch('[0-9a-f]{64}', receipt['checksums_sha256'])
+        and re.fullmatch('[0-9a-f]{64}', receipt['desktop_app_sha256'])
         and all(
             type(receipt[k]) is int and receipt[k] > 0
             for k in ('run_id', 'ci_run', 'pr')
@@ -971,7 +1064,7 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
         return result
     record = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
     require(isinstance(record, dict) and set(record) == {
-        'version', 'tag', 'commit', 'release_id', 'original_digests', 'darwin'
+        'version', 'tag', 'commit', 'release_id', 'original_digests', 'darwin', 'dmg'
     }, 'invalid stage A receipt')
     require(type(record['version']) is int and record['version'] == APPLE_RECEIPT_VERSION
             and record['tag'] == tag and record['commit'] == source
@@ -986,6 +1079,8 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
             'stage A original digests differ from the successful CI build')
     require(isinstance(record['darwin'], dict) and set(record['darwin']) == {'amd64', 'arm64'},
             'invalid stage A architecture set')
+    require(isinstance(record['dmg'], dict) and set(record['dmg']) == {'amd64', 'arm64'},
+            'stage A DMG record is missing')
     for platform, name in zip(PLATFORMS, archive_names(tag)):
         if platform.startswith('darwin_'):
             row = record['darwin'][platform.split('_')[1]]
@@ -1023,6 +1118,27 @@ def apple_receipt_from(directory, tag, source, release_id, ci_receipt, other_new
     for name in installer_names(tag):
         require(digest(directory / name) in (old[name], other_new.get(name)),
                 'Windows installer changed after CI')
+    for arch, name in zip(('amd64', 'arm64'), dmg_names(tag)):
+        row = record['dmg'][arch]
+        require(isinstance(row, dict) and set(row) == {
+            'old_sha256', 'new_sha256', 'bundled_binary_sha256',
+            'app_notary_submission_id', 'dmg_notary_submission_id',
+            'app_notary_status', 'dmg_notary_status', 'app_codesign_verified',
+            'dmg_codesign_verified', 'app_stapled', 'dmg_stapled',
+            'app_assessed', 'hardened_runtime', 'timestamp_requested', 'team_id',
+        }, 'invalid stage A DMG assessment')
+        require(row['old_sha256'] == old[name]
+                and row['new_sha256'] == digest(directory / name)
+                and row['bundled_binary_sha256'] == record['darwin'][arch]['binary_sha256']
+                and row['team_id'] == record['darwin'][arch]['team_id']
+                and all(row[key] is True for key in (
+                    'app_codesign_verified', 'dmg_codesign_verified', 'app_stapled',
+                    'dmg_stapled', 'app_assessed', 'hardened_runtime', 'timestamp_requested'))
+                and row['app_notary_status'] == row['dmg_notary_status'] == 'Accepted'
+                and all(isinstance(row[key], str) and re.fullmatch(
+                    r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', row[key])
+                    for key in ('app_notary_submission_id', 'dmg_notary_submission_id')),
+                'stage A DMG assessment was not accepted')
     require(record['darwin']['amd64']['team_id'] == record['darwin']['arm64']['team_id'],
             'stage A signing teams differ')
     return record
@@ -1077,17 +1193,8 @@ def verify_ci_darwin_binding(runner, directory, tag, ci_receipt, record):
     team = pinned_apple_team_id()
     require(all(row['team_id'] == team for row in record['darwin'].values()),
             'Darwin signing team differs from local pin')
-    catalog = runner.api(f'actions/runs/{ci_receipt["run_id"]}/artifacts?per_page=100')
-    require(isinstance(catalog, dict) and type(catalog.get('total_count')) is int
-            and isinstance(catalog.get('artifacts'), list)
-            and catalog['total_count'] == len(catalog['artifacts']) <= 100,
-            'CI Darwin artifact inventory refused')
-    matches = [item for item in catalog['artifacts']
-               if isinstance(item, dict) and item.get('name') == CI_DARWIN_ARTIFACT]
-    require(len(matches) == 1 and matches[0].get('expired') is False
-            and type(matches[0].get('size_in_bytes')) is int
-            and 0 < matches[0]['size_in_bytes'] <= 2 * MAX_ARCHIVE + (1 << 20),
-            'CI Darwin artifact is missing or oversized')
+    run_artifact(runner, ci_receipt['run_id'], CI_DARWIN_ARTIFACT,
+                 2 * MAX_ARCHIVE + (1 << 20), 'CI Darwin')
     originals = directory / 'ci-darwin-originals'
     originals.mkdir(mode=0o700)
     runner.run(['gh', 'run', 'download', str(ci_receipt['run_id']),
@@ -1154,8 +1261,11 @@ def receipt_claims(directory, kind):
     try:
         record = json.loads(path.read_text(encoding='utf-8'))
         if kind == 'apple':
-            return {f'citadel_{record["tag"]}_darwin_{arch}.tar.gz': row['new_sha256']
-                    for arch, row in record['darwin'].items()}
+            archives = {f'citadel_{record["tag"]}_darwin_{arch}.tar.gz': row['new_sha256']
+                        for arch, row in record['darwin'].items()}
+            dmgs = {f'citadel_{record["tag"]}_darwin_{arch}.dmg': row['new_sha256']
+                    for arch, row in record['dmg'].items()}
+            return archives | dmgs
         return {name: row['new_sha256'] for name, row in record['windows'].items()}
     except (ValueError, KeyError, TypeError, AttributeError):
         return {}
@@ -1199,6 +1309,8 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
         require(digest(directory / name) == entry['new_sha256'], 'Windows stage asset digest mismatch')
         zipped = name.endswith('.zip')
         members = list(windows.ZIP_MEMBERS) if zipped else [name, 'citadel.exe', 'Uninstall.exe']
+        if name.endswith('_windows_amd64_setup.exe'):
+            members.append(windows.DESKTOP_MEMBER)
         require(set(entry['files']) == set(members), 'invalid Windows stage file set')
         for member in members:
             row = entry['files'][member]
@@ -1238,6 +1350,9 @@ def windows_receipt_from(directory, tag, source, release_id, ci_receipt, other_n
             require(entry['files']['citadel.exe']
                     == record['windows'][archive_name]['files']['citadel.exe'],
                     'Windows setup binary differs from the signed archive')
+            require(arch != 'amd64' or entry['files'][windows.DESKTOP_MEMBER]['unsigned_sha256']
+                    == ci_receipt['desktop_app_sha256'],
+                    'Windows setup app differs from the CI build')
             with (directory / name).open('rb') as setup:
                 require(windows.pe_certificate_table(setup, (directory / name).stat().st_size) is not None,
                         'Windows stage setup carries no Authenticode signature')
@@ -1406,7 +1521,8 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         if windows_stage is not None:
             rows = windows_stage.sign_assets(
                 runner, directory, tag,
-                [n for n in windows_asset_names(tag) if n.endswith('.zip')], installer_names(tag))
+                [n for n in windows_asset_names(tag) if n.endswith('.zip')], installer_names(tag),
+                receipt['desktop_app_sha256'])
             for name in windows_asset_names(tag):
                 rows[name].update(old_sha256=originals[name], new_sha256=digest(directory / name))
             record = {'version': WINDOWS_RECEIPT_VERSION, 'tag': tag, 'commit': source,
@@ -1419,12 +1535,14 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             print('WINDOWS_STAGE_SHA256=' + digest(directory / WINDOWS_RECEIPT))
             return
         if notarize:
-            metadata = notary.notarize_archives(runner, directory, tag, notary_profile)
+            metadata = notary.notarize_release_assets(runner, directory, tag, notary_profile)
             record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
-                      'original_digests': originals, 'darwin': metadata}
+                      'original_digests': originals, **metadata}
             for arch in ('amd64', 'arm64'):
                 name = f'citadel_{tag}_darwin_{arch}.tar.gz'
                 record['darwin'][arch].update(old_sha256=originals[name], new_sha256=digest(directory / name))
+                dmg = f'citadel_{tag}_darwin_{arch}.dmg'
+                record['dmg'][arch].update(old_sha256=originals[dmg], new_sha256=digest(directory / dmg))
             (directory / APPLE_RECEIPT).write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
             apple_receipt_from(directory, tag, source, release['id'], receipt,
                                receipt_claims(directory, 'windows'))
@@ -1659,6 +1777,75 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
     print('Apple stage A preflight passed; no draft was changed.')
 
 
+STALE_STAGE_A_SECONDS = 2 * 60 * 60
+STATUS_TAG = re.compile(r'v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}')
+STATUS_STALE_EXIT = 2
+
+
+def draft_stage(release):
+    """Classify a draft by uploaded asset names: no download or verification.
+
+    A stage A receipt counts only with its attestation, because stage B refuses
+    one without the other.
+    """
+    names = {a.get('name') for a in release.get('assets') or ()
+             if isinstance(a, dict) and a.get('state') == 'uploaded'}
+    if 'checksums.txt.sig' in names:
+        return 'signed'
+    if APPLE_RECEIPT in names and APPLE_ATTESTATION in names:
+        return 'stage_a_done'
+    return 'unsigned'
+
+
+def draft_age_seconds(release, now):
+    """Seconds since the forge created the draft, or None when unreadable."""
+    import datetime
+    created = release.get('created_at')
+    if not isinstance(created, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(created.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    age = (now - when).total_seconds()
+    return int(age) if age >= 0 else None
+
+
+def draft_status(runner, *, now=None, out=None):
+    """Report each draft's stage and age; never change anything.
+
+    Returns the tags that have gone STALE_STAGE_A_SECONDS without stage A. A
+    draft whose age cannot be read counts as stale, so a bad timestamp raises
+    the alert instead of hiding a stuck release.
+    """
+    import datetime
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    out = out or sys.stdout
+    stale = []
+    drafts = [r for r in runner.pages('releases')
+              if isinstance(r, dict) and r.get('draft') is True]
+    for release in drafts:
+        # The tag is remote data: print it only in the expected shape.
+        tag = release.get('tag_name')
+        label = tag if isinstance(tag, str) and STATUS_TAG.fullmatch(tag) else '<invalid tag>'
+        stage = draft_stage(release)
+        age = draft_age_seconds(release, now)
+        age_text = 'unknown' if age is None else f'{age // 60}m'
+        late = stage == 'unsigned' and (age is None or age >= STALE_STAGE_A_SECONDS)
+        print(f'draft {label} stage={stage} age={age_text}'
+              + (' STALE_STAGE_A' if late else ''), file=out)
+        if late:
+            stale.append(label)
+    if not drafts:
+        print('no drafts', file=out)
+    if stale:
+        print(f'ALERT: {len(stale)} draft(s) without stage A after '
+              f'{STALE_STAGE_A_SECONDS // 3600} hours', file=out)
+    return stale
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1682,6 +1869,7 @@ def main():
     publication.add_argument('tag')
     cutting = commands.add_parser('cut')
     cutting.add_argument('version')
+    commands.add_parser('status')
     args = parser.parse_args()
     runner = Runner(pathlib.Path(__file__).resolve().parent.parent)
     try:
@@ -1689,6 +1877,8 @@ def main():
             ci_draft(runner, args.commit, args.ci_run, args.run)
         elif args.command == 'cut':
             cut(runner, args.version)
+        elif args.command == 'status':
+            return STATUS_STALE_EXIT if draft_status(runner) else 0
         elif args.command == 'preflight':
             apple_preflight(runner, notary_profile=args.notary_profile)
         elif args.command == 'apple':

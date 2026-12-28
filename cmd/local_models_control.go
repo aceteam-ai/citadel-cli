@@ -12,13 +12,11 @@ import (
 
 // localModelsControlCommands are the GPU sharing hooks of the per-user model
 // host: unload frees GPU memory now, hold also refuses loads until release.
-// They reach the host only with its control key, which agent apps never
+// They reach the host only with its control token, which agent apps never
 // get, so only this OS user's own tools can unload or hold the model.
 var localModelsControlCommands = []struct {
 	action, short string
 }{
-	{localmodels.HostControlStatus, "Show the local model host's state"},
-	{localmodels.HostControlUnload, "Unload the running local model now, freeing GPU memory"},
 	{localmodels.HostControlHold, "Unload the local model and refuse loads until `release`"},
 	{localmodels.HostControlRelease, "Allow the local model to load again after `hold`"},
 }

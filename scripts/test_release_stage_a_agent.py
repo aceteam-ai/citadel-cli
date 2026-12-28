@@ -24,7 +24,7 @@ DIGEST = 'd' * 64
 def draft(tag='v2.300.0', release_id=300, **changes):
     names = release_draft.release_asset_names(tag) + ['checksums.txt']
     receipt = {'tag': tag, 'commit': COMMIT, 'run_id': 1, 'ci_run': 2, 'pr': 3,
-               'checksums_sha256': 'e' * 64}
+               'checksums_sha256': 'e' * 64, 'desktop_app_sha256': 'd' * 64}
     release = {
         'id': release_id,
         'tag_name': tag,
@@ -108,6 +108,7 @@ class AgentTests(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         (self.state / agent.ENABLE_FLAG).write_text('')
         reference = write_tree(pathlib.Path(self.temporary.name) / 'reference')
+        self.reference = reference
         (self.state / agent.PIN_FILE).write_text(agent.pin_digest(reference) + '\n')
 
     def tearDown(self):
@@ -115,7 +116,7 @@ class AgentTests(unittest.TestCase):
 
     def run_agent(self, host):
         with contextlib.redirect_stdout(io.StringIO()):
-            return agent.run_once(self.state, host)
+            return agent.run_once(self.state, host, self.reference)
 
     def ledger(self):
         path = self.state / agent.LEDGER_FILE
@@ -185,12 +186,36 @@ class AgentTests(unittest.TestCase):
 
     def test_signed_or_partial_drafts_refuse(self):
         self.refused(FakeHost([with_assets(draft(), 'checksums.txt.sig')]),
-                     'manifest signature')
+                     'stage B output')
+        self.refused(FakeHost([with_assets(draft(), release_draft.WINDOWS_RECEIPT)]),
+                     'stage B output')
+        signed = with_assets(draft(), release_draft.APPLE_RECEIPT,
+                             release_draft.APPLE_ATTESTATION, 'checksums.txt.sig')
+        self.refused(FakeHost([signed]), 'stage B output')
         self.refused(FakeHost([with_assets(draft(), release_draft.APPLE_RECEIPT)]),
                      'partial stage A')
         missing = draft()
         missing['assets'] = missing['assets'][1:]
         self.refused(FakeHost([missing]), 'well-formed')
+
+    def test_stage_a_requires_both_ci_dmgs_even_when_receipted(self):
+        complete = with_assets(draft(), release_draft.APPLE_RECEIPT,
+                               release_draft.APPLE_ATTESTATION)
+        self.assertEqual(self.run_agent(FakeHost([complete])), 'idle')
+        for name in release_draft.dmg_names('v2.300.0'):
+            unsigned = draft()
+            unsigned['assets'] = [asset for asset in unsigned['assets']
+                                  if asset['name'] != name]
+            self.refused(FakeHost([unsigned]), 'well-formed')
+            partial = with_assets(draft(), release_draft.APPLE_RECEIPT,
+                                  release_draft.APPLE_ATTESTATION)
+            partial['assets'] = [asset for asset in partial['assets']
+                                 if asset['name'] != name]
+            self.refused(FakeHost([partial]), 'well-formed')
+        self.refused(FakeHost([with_assets(draft(body='no receipt'),
+                                           release_draft.APPLE_RECEIPT,
+                                           release_draft.APPLE_ATTESTATION)]),
+                     'exactly one valid CI receipt')
 
     def test_non_release_tags_and_prereleases_refuse(self):
         self.refused(FakeHost([draft(tag_name='nightly')]), 'well-formed')
@@ -226,6 +251,14 @@ class AgentTests(unittest.TestCase):
     def test_missing_pin_refuses(self):
         (self.state / agent.PIN_FILE).unlink()
         self.refused(FakeHost([draft()]), 'pin is missing')
+
+    def test_local_pin_mismatch_stops_before_agent_lock_and_selection(self):
+        (self.reference / 'scripts/stage_a_agent.py').write_text('changed\n')
+        host = FakeHost([draft()])
+        self.refused(host, 'pinned set')
+        self.assertEqual(host.api_calls, [agent.HOLD_QUERY])
+        self.assertEqual(host.executed, [])
+        self.assertFalse((self.state / agent.LOCK_FILE).exists())
 
     def test_preflight_failure_refuses_and_ledgers(self):
         self.refused(FakeHost([draft()], preflight_exit=1), 'preflight')

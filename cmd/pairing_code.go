@@ -15,27 +15,22 @@
 // process's pairingdisplay.Manager -- this CLI invocation's own
 // pairingdisplay.Get() singleton is fresh and empty and is deliberately
 // never consulted here. Instead, pairingdisplay.RequestPendingCode dials a
-// Unix socket the worker's Manager opens at
-// <network.GetNodeConfigDir()>/pairing.sock (see socket.go's package doc)
-// -- the SAME machine-convergent directory Configure() points the worker's
-// Manager at (the #383/#845 rule), so a root `citadel work` and this
-// (possibly non-root, hence `sudo citadel pairing-code`) invocation resolve
-// the identical socket path.
+// local endpoint the worker's Manager opens for the node config dir from
+// network.GetNodeConfigDir() (see socket.go's package doc), the SAME
+// machine-convergent directory Configure() points the worker's Manager at
+// (the #383/#845 rule), so a root `citadel work` and this (possibly
+// non-root, hence `sudo citadel pairing-code`) invocation agree on it.
 //
-// # POSIX only -- Windows fails honestly, never silently
+// # The access boundary is per platform
 //
-// This mechanism is Linux/macOS only. On those platforms the socket's 0600
-// file mode is a real, kernel-enforced access-control boundary (design doc
-// §10.4's actor-equivalence) -- the client-side TTY gate below is, per the
-// design doc itself, a "cosmetic" guard against casual scripting on top of
-// that, not a security measure in its own right. On Windows, `os.Chmod`
-// does not set a real ACL, so there IS no such boundary there; rather than
-// pretend otherwise, `pairingdisplay.RequestPendingCode` never opens a
-// socket at all on Windows and returns `pairingdisplay.ErrUnsupportedPlatform`
-// -- surfaced below as a clear, distinct error/JSON shape, never as a
-// silent "no pending code" (which would be indistinguishable from "nothing
-// is pending" and could mislead an operator into thinking there's nothing
-// to retrieve when there might be). See internal/pairingdisplay/socket_windows.go.
+// On Linux/macOS the endpoint is <node config dir>/pairing.sock and its 0600
+// file mode is the kernel-enforced boundary (design doc §10.4's
+// actor-equivalence). On Windows, where `os.Chmod` sets no ACL, it is a
+// named pipe whose DACL grants only the worker's account and elevated
+// Administrators (internal/pairingdisplay/socket_windows.go, citadel #962).
+// Either way the client-side TTY gate below is, per the design doc itself,
+// a "cosmetic" guard against casual scripting on top of that boundary, not
+// a security measure in its own right.
 package cmd
 
 import (
@@ -66,16 +61,12 @@ and unexpired -- the answer for a node with no attached screen for the
 console renderer (P0) to write to (see docs/design-pairing-display.md §9.2).
 
 It reads the code from the currently-running 'citadel work' (or control
-center) process over a local, same-user-only Unix socket -- there is
+center) process over a local endpoint only the worker's account can open:
+an owner-only Unix socket on Linux/macOS, and on Windows a named pipe
+restricted to the worker's account and elevated Administrators. There is
 nothing to retrieve if no such process is running, or if nothing is
 currently pending. This command never talks to the AceTeam backend and
 never touches the mesh network.
-
-Linux/macOS only for now: on Windows, os.Chmod does not provide a real
-access-control boundary for this mechanism, so it is disabled there rather
-than shipped with a false security guarantee -- this command reports a
-clear "not supported on this platform yet" error on Windows instead of a
-silent "no pending code".
 
 The requesting agent that originated the grant cannot run this command to
 obtain the code for itself: node:exec is exactly the capability being
@@ -101,9 +92,9 @@ func runPairingCode(cmd *cobra.Command) error {
 	// The TTY gate is the design doc's own "cosmetic" guard (§9.2): it
 	// discourages a script or an agent's own subprocess call from silently
 	// harvesting the human-formatted output, but is NOT the real security
-	// boundary -- the socket's 0600 file mode is, and ONLY on POSIX (see
-	// this file's package doc for why Windows has no equivalent boundary
-	// and gets no socket at all). --json is an explicit, deliberate request
+	// boundary: the endpoint's own access control is (the socket's 0600
+	// file mode on POSIX, the pipe DACL on Windows; see this file's package
+	// doc). --json is an explicit, deliberate request
 	// for machine-readable output and bypasses this TTY check; the default
 	// human-formatted path still refuses outside a real terminal.
 	if !pairingCodeJSON && !tui.IsTTY() {
@@ -115,10 +106,8 @@ func runPairingCode(cmd *cobra.Command) error {
 		wrapped := fmt.Errorf("read pending pairing code: %w", err)
 		if pairingCodeJSON {
 			// A script parsing --json output must always get a JSON body on
-			// stdout, even on failure -- including the "unsupported
-			// platform" case (ErrUnsupportedPlatform), which is a NORMAL,
-			// expected outcome on Windows, not an exceptional one. This
-			// still returns the error too (cobra prints it to stderr and
+			// stdout, even on failure (for example access denied because
+			// the caller is not the worker's account). This still returns the error too (cobra prints it to stderr and
 			// the process exits non-zero), so a caller checking the exit
 			// code sees a real failure; a caller only reading stdout sees a
 			// well-formed, parseable explanation rather than a bare Go

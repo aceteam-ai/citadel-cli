@@ -86,6 +86,7 @@ their existing defaults.
 - Chromium/Chrome discovery and, on Linux, Xvfb discovery.
 - Host OS and architecture.
 - Fontconfig queries for installed fonts, CJK coverage and emoji coverage.
+- ffmpeg on the host, and in the browser-runtime image when the release pins one.
 - Linux namespace sysctl gates and an AppArmor restriction warning.
 - The stored public-only egress posture and its setup-posture marker.
 
@@ -96,7 +97,8 @@ appliance egress posture also fails that profile's readiness.
 An unreadable or damaged device configuration fails readiness instead of being
 treated as an unapplied profile. The existing co-browse-only posture marker also
 requires browser readiness when the device profile marker is missing.
-Missing font coverage, an unavailable fontconfig tool or an unknown namespace
+Missing ffmpeg only affects browser recording, so it warns and never fails
+readiness. Missing font coverage, an unavailable fontconfig tool or an unknown namespace
 policy warn.
 Existing engine, service and resource checks retain their own exit-code rules.
 

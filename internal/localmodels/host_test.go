@@ -17,10 +17,7 @@ import (
 	"time"
 )
 
-const (
-	testHostKey    = "0123456789abcdef0123456789abcdef"
-	testControlKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-)
+const testHostKey = "0123456789abcdef0123456789abcdef"
 
 // fakeEngine is an in-process engine: an httptest server that checks the
 // engine key and records what reached it.
@@ -73,12 +70,12 @@ func newHostFixture(t *testing.T, launch func(n int32) (*RunningEngine, error)) 
 	start := time.Unix(1_700_000_000, 0)
 	fixture.now.Store(&start)
 	host, err := NewHost(HostConfig{
-		Alias:      "fixture-model",
-		Key:        testHostKey,
-		ControlKey: testControlKey,
-		Launch: func(context.Context) (*RunningEngine, error) {
+		Alias: "fixture-model",
+		Key:   testHostKey,
+		Launch: func(context.Context, func(int)) (*RunningEngine, error) {
 			return launch(fixture.launches.Add(1))
 		},
+		ControlToken:   testControlToken,
 		RestartBackoff: time.Millisecond,
 		Now:            func() time.Time { return *fixture.now.Load() },
 	})
@@ -360,7 +357,7 @@ func TestEngineOutOfMemoryClassification(t *testing.T) {
 
 func TestSetListenAddrRequiresIPv4Loopback(t *testing.T) {
 	host, err := NewHost(HostConfig{Alias: "m", Key: testHostKey,
-		Launch: func(context.Context) (*RunningEngine, error) { return nil, nil }})
+		Launch: func(context.Context, func(int)) (*RunningEngine, error) { return nil, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

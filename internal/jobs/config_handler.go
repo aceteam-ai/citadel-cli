@@ -1027,6 +1027,9 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		if err := h.refuseEmptyWorkspaceForComposeUp(svcName); err != nil {
 			return err
 		}
+		if err := rt.PreflightNetworkNone(composeFile); err != nil {
+			return fmt.Errorf("cannot start %s: %w", svcName, err)
+		}
 		composeArgs := []string{"-f", composeFile}
 		composeArgs = append(composeArgs, compose.EnvFileArgs(composeFile)...)
 		composeArgs = append(composeArgs, "up", "-d")

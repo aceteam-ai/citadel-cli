@@ -196,6 +196,12 @@ type SetupConfig struct {
 	// on sign-in autostart and starts the background worker
 	// (citadel-cli#1867 C5). Nil answers 404. Its error is fixed copy.
 	StartWorker func() (SetupActionResult, error)
+	// PauseWorker stops the per-user background worker and leaves sign-in
+	// autostart as it is; ResumeWorker starts it again without changing
+	// autostart (citadel-cli#2137). Set both or neither: nil hides the
+	// buttons and the routes answer 404. Their errors are fixed copy.
+	PauseWorker  func() (SetupActionResult, error)
+	ResumeWorker func() (SetupActionResult, error)
 	// Disconnect stops the background worker, removes autostart and logs this
 	// PC out of the AceTeam Network, reporting each step. Local mode keeps
 	// working and saved logins are never touched. Nil answers 404.
@@ -275,11 +281,13 @@ type setupState struct {
 	// EnrollAvailable shows the Connect to AceTeam section.
 	EnrollAvailable bool `json:"enroll_available"`
 	// DisconnectAvailable shows the Disconnect this PC button.
-	DisconnectAvailable bool              `json:"disconnect_available"`
-	AutoUpdate          *SetupUpdateState `json:"auto_update,omitempty"`
-	Connection          *SetupConnection  `json:"connection,omitempty"`
-	Worker              *SetupWorker      `json:"worker,omitempty"`
-	Version             string            `json:"version,omitempty"`
+	DisconnectAvailable bool `json:"disconnect_available"`
+	// WorkerControl shows the pause and resume buttons.
+	WorkerControl bool              `json:"worker_control"`
+	AutoUpdate    *SetupUpdateState `json:"auto_update,omitempty"`
+	Connection    *SetupConnection  `json:"connection,omitempty"`
+	Worker        *SetupWorker      `json:"worker,omitempty"`
+	Version       string            `json:"version,omitempty"`
 	// Host is "app" when the desktop app owns this server, else "browser".
 	Host string `json:"host"`
 }
@@ -294,6 +302,8 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/setup/enroll/cancel", s.withCookie(s.withCSRF(s.handleSetupEnrollCancel)))
 	mux.HandleFunc("GET /api/setup/enroll/qr", s.withCookie(s.withCSRF(s.handleSetupEnrollQR)))
 	mux.HandleFunc("POST /api/setup/worker/start", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.StartWorker }))))
+	mux.HandleFunc("POST /api/setup/worker/pause", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.PauseWorker }))))
+	mux.HandleFunc("POST /api/setup/worker/resume", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.ResumeWorker }))))
 	mux.HandleFunc("POST /api/setup/posture/retry", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.RetryPosture }))))
 	mux.HandleFunc("POST /api/setup/disconnect", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.Disconnect }))))
 	mux.HandleFunc("POST /api/setup/update/disable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.DisableAutoUpdate }))))
@@ -327,7 +337,7 @@ func (s *Server) handleSetupAction(pick func(*SetupConfig) func() (SetupActionRe
 
 func (s *Server) handleSetupState(w http.ResponseWriter, r *http.Request) {
 	c := s.cfg.Setup
-	st := setupState{MaxSessions: c.MaxSessions, GenericEntry: c.GenericEntry, Sessions: []SetupSession{}, EnrollAvailable: c.enrollAvailable(), DisconnectAvailable: c.Disconnect != nil, Version: c.Version, Host: "browser"}
+	st := setupState{MaxSessions: c.MaxSessions, GenericEntry: c.GenericEntry, Sessions: []SetupSession{}, EnrollAvailable: c.enrollAvailable(), DisconnectAvailable: c.Disconnect != nil, WorkerControl: c.PauseWorker != nil && c.ResumeWorker != nil, Version: c.Version, Host: "browser"}
 	if s.cfg.AppHosted {
 		st.Host = "app"
 	}

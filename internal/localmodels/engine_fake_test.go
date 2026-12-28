@@ -51,6 +51,11 @@ func runFakeEngine() error {
 	if err != nil {
 		return err
 	}
+	if os.Getenv("CITADEL_LOCALMODELS_FAKE_ENGINE_NO_BIND") == "1" {
+		// Still starting up: alive, but not listening yet.
+		time.Sleep(time.Minute)
+		return nil
+	}
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", fakeArg("--port")))
 	if err != nil {
 		return err

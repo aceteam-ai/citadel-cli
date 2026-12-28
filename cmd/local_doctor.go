@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
 	"github.com/aceteam-ai/citadel-cli/internal/localcobrowse"
@@ -103,6 +104,7 @@ func realLocalDoctorDeps(skipLaunch bool) localDoctorDeps {
 	if !skipLaunch {
 		d.launchTest = func() (string, string, error) {
 			m := platform.NewCobrowseSessionManager(platform.DefaultCobrowseSessionsBaseDir(), 1)
+			m.EnableLocalMode() // launch the way a real local session does
 			m.SetLaunchOptions(platform.LaunchOptions{Quiet: true})
 			st, err := m.StartSession("about:blank")
 			if err != nil {
@@ -309,7 +311,7 @@ func cdpBrowserVersion(port int) string {
 	if port <= 0 {
 		return ""
 	}
-	c := &http.Client{Timeout: 3 * time.Second}
+	c := &http.Client{Timeout: 3 * time.Second, Transport: cdppipe.Transport()}
 	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", port))
 	if err != nil {
 		return ""

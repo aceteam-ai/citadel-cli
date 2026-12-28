@@ -74,7 +74,9 @@ func TestLivePolicyCapabilities(t *testing.T) {
 			}
 		})
 	}
-	if !CapabilityEnabled(&Permissions{}, "") {
-		t.Fatal("uncategorized route changed")
+	for _, category := range []string{"", "unknown", "Shell"} {
+		if CapabilityEnabled(&Permissions{Shell: true}, category) {
+			t.Fatalf("unknown category %q permitted", category)
+		}
 	}
 }

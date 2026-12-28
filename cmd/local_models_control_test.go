@@ -16,7 +16,7 @@ import (
 
 func TestLocalModelsHoldAndReleaseThroughServedHost(t *testing.T) {
 	var launches atomic.Int32
-	launch := func(context.Context) (*localmodels.RunningEngine, error) {
+	launch := func(context.Context, func(int)) (*localmodels.RunningEngine, error) {
 		launches.Add(1)
 		return nil, errors.New("no engine in this test")
 	}
@@ -51,11 +51,7 @@ func TestLocalModelsHoldAndReleaseThroughServedHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	controlKey, err := localmodels.ReadHostKey(filepath.Join(stateDir, localmodels.HostControlKeyFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if appKey == controlKey {
+	if appKey == state.ControlToken || len(state.ControlToken) < 32 {
 		t.Fatal("the app key can also control the host")
 	}
 

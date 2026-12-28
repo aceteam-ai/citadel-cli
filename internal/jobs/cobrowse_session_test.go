@@ -675,3 +675,39 @@ func TestCobrowseSession_FormSchemaRequiresLiveSession(t *testing.T) {
 		t.Fatalf("schema-only capability missing: %s, %v", out, err)
 	}
 }
+
+func TestCobrowseSession_SnapshotValidation(t *testing.T) {
+	for _, tc := range []struct {
+		payload map[string]string
+		want    string
+	}{
+		{map[string]string{}, "session_id"},
+		{map[string]string{"session_id": "missing"}, "no such browser session"},
+		{map[string]string{"session_id": "missing", "target_id": "other"}, "target_id is not supported"},
+		{map[string]string{"session_id": "missing", "frame": "0"}, "frame is not supported"},
+	} {
+		tc.payload["action"] = CobrowseSessionActionSnapshot
+		if _, err := runSession(t, tc.payload); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: err = %v, want %q", tc.payload, err, tc.want)
+		}
+	}
+}
+
+func TestCobrowseSession_FindTextValidation(t *testing.T) {
+	for _, tc := range []struct {
+		payload map[string]string
+		want    string
+	}{
+		{map[string]string{"text": "Save"}, "session_id"},
+		{map[string]string{"session_id": "missing"}, "requires 'text'"},
+		{map[string]string{"session_id": "missing", "text": "Save"}, "no such browser session"},
+		{map[string]string{"session_id": "missing", "text": "Save", "exact": "yes"}, "'exact' must be"},
+		{map[string]string{"session_id": "missing", "text": "Save", "target_id": "other"}, "target_id is not supported"},
+		{map[string]string{"session_id": "missing", "text": "Save", "frame": "0"}, "frame is not supported"},
+	} {
+		tc.payload["action"] = CobrowseSessionActionFindText
+		if _, err := runSession(t, tc.payload); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: err = %v, want %q", tc.payload, err, tc.want)
+		}
+	}
+}

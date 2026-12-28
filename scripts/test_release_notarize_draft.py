@@ -414,7 +414,7 @@ class NotaryTests(unittest.TestCase):
                 (directory / name).write_bytes(f'asset-{index}'.encode())
             release.rebuild_manifest(directory, TAG)
             lines = (directory / 'checksums.txt').read_text().splitlines()
-            self.assertEqual(len(lines), 8)
+            self.assertEqual(len(lines), len(names))
             for line, name in zip(lines, names):
                 self.assertEqual(
                     line, f'{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}'
@@ -446,19 +446,25 @@ class NotaryTests(unittest.TestCase):
                 (directory / f'citadel_{TAG}_darwin_{arch}.tar.gz').write_bytes(
                     f'notarized-{arch}'.encode()
                 )
+                (directory / f'citadel_{TAG}_darwin_{arch}.dmg').write_bytes(
+                    f'notarized-{arch}-dmg'.encode()
+                )
             release.rebuild_manifest(directory, TAG)
             (directory / release.APPLE_RECEIPT).write_bytes(b'stage A attestation')
             (directory / release.APPLE_ATTESTATION).write_bytes(b'synthetic signature')
             result = release.replace_notarized_assets(runner, original, initial, directory, TAG)
             deleted = [argv[4] for kind, argv in runner.calls if kind == 'run'
                        and argv[:4] == ['gh', 'api', '--method', 'DELETE']]
-            expected = [f'citadel_{TAG}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')]
+            expected = release.darwin_asset_names(TAG)
             self.assertEqual(
                 deleted,
                 [f'repos/{release.REPO}/releases/assets/{initial[name][0]}' for name in expected],
             )
             self.assertEqual(result['citadel_' + TAG + '_linux_amd64.tar.gz'],
                              initial['citadel_' + TAG + '_linux_amd64.tar.gz'])
+            for name in release.dmg_names(TAG):
+                self.assertEqual(result[name][2], 'sha256:' + hashlib.sha256(
+                    (directory / name).read_bytes()).hexdigest())
             self.assertEqual(result[release.APPLE_RECEIPT][2],
                              'sha256:' + hashlib.sha256(b'stage A attestation').hexdigest())
 

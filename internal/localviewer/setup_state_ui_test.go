@@ -94,3 +94,37 @@ const poll = async()=>{await timers.get(5000)(); await settle()};
 		t.Fatalf("structured state: %v\n%s", err, out)
 	}
 }
+
+// When the server stops answering, the desktop app restarts its setup child,
+// so the page says so; a browser tab has to be opened again.
+func TestSetupLostServerFollowsHost(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node unavailable")
+	}
+	src, err := assets.ReadFile("assets/setup.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ host, title, summary string }{
+		{"app", "Citadel stopped responding", "Restarting it..."},
+		{"browser", "This page is no longer connected", "Close this tab and open Citadel again."},
+	} {
+		script := setupFixture + `
+const text = id => element(id).textContent;
+const poll = async()=>{await timers.get(5000)(); await settle()};
+(async()=>{
+  state.host = ` + strconv.Quote(tc.host) + `;
+  vm.runInContext(` + strconv.Quote(string(src)) + `,context);
+  await settle();
+  assert.equal(text("status-title"),"Ready");
+  context.fetch = async()=>{throw Error("connection refused")};
+  await poll();
+  assert.equal(text("status-title"),` + strconv.Quote(tc.title) + `);
+  assert.equal(text("status-summary"),` + strconv.Quote(tc.summary) + `);
+})().catch(e=>{console.error(e);process.exitCode=1});`
+		if out, err := runNodeFixture(t, node, script); err != nil {
+			t.Fatalf("host %s: %v\n%s", tc.host, err, out)
+		}
+	}
+}

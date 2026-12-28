@@ -32,7 +32,7 @@ func TestHostHoldUnloadsAndRefusesLoadsUntilRelease(t *testing.T) {
 	fixture.host.Load()
 	waitHostState(t, fixture.host, HostReady)
 
-	response, body := fixture.do(t, http.MethodPost, "/control/hold", "", controlAs(testControlKey))
+	response, body := fixture.do(t, http.MethodPost, "/citadel/hold", "", controlAs(testControlToken))
 	if response.StatusCode != http.StatusOK || !strings.Contains(body, `"held":true`) {
 		t.Fatalf("hold = %d %s", response.StatusCode, body)
 	}
@@ -54,7 +54,7 @@ func TestHostHoldUnloadsAndRefusesLoadsUntilRelease(t *testing.T) {
 		t.Fatalf("a load started while held: launches = %d", n)
 	}
 
-	response, body = fixture.do(t, http.MethodPost, "/control/release", "", controlAs(testControlKey))
+	response, body = fixture.do(t, http.MethodPost, "/citadel/release", "", controlAs(testControlToken))
 	if response.StatusCode != http.StatusOK || strings.Contains(body, `"held"`) {
 		t.Fatalf("release = %d %s", response.StatusCode, body)
 	}
@@ -78,7 +78,7 @@ func TestHostUnloadFreesEngineAndNextRequestReloads(t *testing.T) {
 	})
 	fixture.host.Load()
 	waitHostState(t, fixture.host, HostReady)
-	response, body := fixture.do(t, http.MethodPost, "/control/unload", "", controlAs(testControlKey))
+	response, body := fixture.do(t, http.MethodPost, "/citadel/unload", "", controlAs(testControlToken))
 	if response.StatusCode != http.StatusOK || !strings.Contains(body, `"state":"unloaded"`) || stops.Load() != 1 {
 		t.Fatalf("unload = %d %s, stops = %d", response.StatusCode, body, stops.Load())
 	}
@@ -185,7 +185,7 @@ func TestHostUnloadWaitsForCancelledLaunchToStop(t *testing.T) {
 	}
 }
 
-func TestHostControlNeedsTheControlKey(t *testing.T) {
+func TestHostControlNeedsTheControlToken(t *testing.T) {
 	fixture := newHostFixture(t, func(int32) (*RunningEngine, error) {
 		return nil, errors.New("must not launch")
 	})
@@ -193,11 +193,11 @@ func TestHostControlNeedsTheControlKey(t *testing.T) {
 		"inference key": controlAs(testHostKey),
 		"no key":        func(r *http.Request) { r.Header.Del("Authorization") },
 		"browser": func(r *http.Request) {
-			controlAs(testControlKey)(r)
+			controlAs(testControlToken)(r)
 			r.Header.Set("Origin", "https://example.test")
 		},
 	} {
-		response, _ := fixture.do(t, http.MethodPost, "/control/hold", "", edit)
+		response, _ := fixture.do(t, http.MethodPost, "/citadel/hold", "", edit)
 		if response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
 			t.Errorf("%s: status = %d, want refusal", name, response.StatusCode)
 		}
@@ -205,19 +205,19 @@ func TestHostControlNeedsTheControlKey(t *testing.T) {
 	if fixture.host.Status().Held {
 		t.Fatal("a refused control request held the host")
 	}
-	response, _ := fixture.do(t, http.MethodPost, "/v1/chat/completions", chatBody, controlAs(testControlKey))
+	response, _ := fixture.do(t, http.MethodPost, "/v1/chat/completions", chatBody, controlAs(testControlToken))
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("control key on the inference route = %d, want 401", response.StatusCode)
 	}
-	response, _ = fixture.do(t, http.MethodGet, "/control/hold", "", controlAs(testControlKey))
+	response, _ = fixture.do(t, http.MethodGet, "/citadel/hold", "", controlAs(testControlToken))
 	if response.StatusCode != http.StatusNotFound || fixture.host.Status().Held {
 		t.Fatalf("GET hold = %d, want 404 and no hold", response.StatusCode)
 	}
 }
 
-func TestHostWithoutControlKeyHasNoControlRoutes(t *testing.T) {
+func TestHostWithoutControlTokenRefusesControlRoutes(t *testing.T) {
 	host, err := NewHost(HostConfig{Alias: "fixture-model", Key: testHostKey,
-		Launch: func(context.Context) (*RunningEngine, error) { return nil, errors.New("no") }})
+		Launch: func(context.Context, func(int)) (*RunningEngine, error) { return nil, errors.New("no") }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,27 +226,27 @@ func TestHostWithoutControlKeyHasNoControlRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{testHostKey, ""} {
-		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4567/control/hold", nil)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4567/citadel/hold", nil)
 		request.Header.Set("Authorization", "Bearer "+key)
 		recorder := httptest.NewRecorder()
 		host.ServeHTTP(recorder, request)
-		if recorder.Code != http.StatusNotFound || host.Status().Held {
+		if recorder.Code != http.StatusUnauthorized || host.Status().Held {
 			t.Fatalf("control route without a control key = %d", recorder.Code)
 		}
 	}
 }
 
-func TestNewHostRefusesWeakOrSharedControlKey(t *testing.T) {
-	launch := func(context.Context) (*RunningEngine, error) { return nil, errors.New("no") }
+func TestNewHostRefusesWeakOrSharedControlToken(t *testing.T) {
+	launch := func(context.Context, func(int)) (*RunningEngine, error) { return nil, errors.New("no") }
 	for _, key := range []string{testHostKey, "short"} {
 		if _, err := NewHost(HostConfig{Alias: "fixture-model", Key: testHostKey,
-			ControlKey: key, Launch: launch}); err == nil {
+			ControlToken: key, Launch: launch}); err == nil {
 			t.Fatalf("control key %q accepted", key)
 		}
 	}
 }
 
-func TestControlHostUsesStateAndControlKey(t *testing.T) {
+func TestControlHostUsesStateToken(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := ControlHost(context.Background(), dir, HostControlHold); !errors.Is(err, ErrHostNotRunning) {
 		t.Fatalf("no host: err = %v", err)
@@ -259,16 +259,13 @@ func TestControlHostUsesStateAndControlKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(lock.Release)
-	if err := writePrivateFileAtomic(dir, HostControlKeyFileName, []byte(testControlKey+"\n")); err != nil {
-		t.Fatal(err)
-	}
 	_, port, _ := net.SplitHostPort(fixture.addr)
 	portNumber, err := strconv.Atoi(port)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteHostState(dir, HostState{Version: 1, PID: os.Getpid(), Port: portNumber,
-		Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName)}); err != nil {
+		Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName), ControlToken: testControlToken}); err != nil {
 		t.Fatal(err)
 	}
 	status, err := ControlHost(context.Background(), dir, HostControlHold)
@@ -296,13 +293,10 @@ func TestControlHostRefusesStaleOrMismatchedLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writePrivateFileAtomic(dir, HostControlKeyFileName, []byte(testControlKey+"\n")); err != nil {
-		t.Fatal(err)
-	}
 	writeState := func(pid int) {
 		t.Helper()
 		if err := WriteHostState(dir, HostState{Version: 1, PID: pid, Port: portNumber,
-			Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName)}); err != nil {
+			Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName), ControlToken: testControlToken}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -352,10 +346,7 @@ func TestControlHostClosesConnectionAfterResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := WriteHostState(dir, HostState{Version: 1, PID: os.Getpid(), Port: portNumber,
-		Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePrivateFileAtomic(dir, HostControlKeyFileName, []byte(testControlKey+"\n")); err != nil {
+		Model: "fixture-model", KeyFile: filepath.Join(dir, HostKeyFileName), ControlToken: testControlToken}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ControlHost(context.Background(), dir, HostControlStatus); err != nil {
@@ -368,18 +359,16 @@ func TestControlHostClosesConnectionAfterResponse(t *testing.T) {
 	}
 }
 
-func TestRotateHostControlKeyChangesEachLaunch(t *testing.T) {
-	dir := t.TempDir()
-	first, path, err := RotateHostControlKey(dir)
+func TestNewHostTokenChangesEachLaunch(t *testing.T) {
+	first, err := NewHostToken()
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, nextPath, err := RotateHostControlKey(dir)
+	second, err := NewHostToken()
 	if err != nil {
 		t.Fatal(err)
 	}
-	read, err := ReadHostKey(path)
-	if err != nil || first == second || second != read || path != nextPath {
-		t.Fatal("control key did not rotate or could not be read")
+	if first == second || len(first) != 64 || len(second) != 64 {
+		t.Fatal("control token did not rotate")
 	}
 }

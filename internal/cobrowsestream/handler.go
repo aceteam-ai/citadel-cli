@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
 
@@ -574,6 +575,39 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if !sendDialog() {
 		return
 	}
+	// sendApprovals shows the viewer what each held request would send. It
+	// stays quiet until the first request is held, then sends each change
+	// (including the empty list once the last one is decided or expires). The
+	// presentation is written to this connection only and never logged.
+	asess, hasApprovals := s.session.(EffectApprovalSession)
+	var lastHeld []byte
+	sendApprovals := func() bool {
+		if !hasApprovals {
+			return true
+		}
+		var effects []effectguard.Approval
+		var ok bool
+		// A replaced viewer gets nothing more, even before its stream ends.
+		if !s.withViewer(vc, func() { effects, ok = asess.HeldEffectApprovals(id) }) {
+			return false
+		}
+		if !ok || effects == nil {
+			effects = []effectguard.Approval{}
+		}
+		if len(effects) == 0 && len(lastHeld) == 0 {
+			return true
+		}
+		b, merr := json.Marshal(HeldEffectsMessage{Type: HeldEffectsType, Effects: effects})
+		if merr != nil || bytes.Equal(b, lastHeld) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastHeld = b
+		return true
+	}
 	dialogTick := time.NewTicker(200 * time.Millisecond)
 	defer dialogTick.Stop()
 	lastCaptureAvailable := true
@@ -664,7 +698,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-dialogTick.C:
-			if !sendDialog() {
+			if !sendDialog() || !sendApprovals() {
 				return
 			}
 		case msg := <-uiMessages:

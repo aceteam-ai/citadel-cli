@@ -129,13 +129,13 @@ func TestRenderPairingCode_JSONShape_NonePending(t *testing.T) {
 
 func TestRenderPairingCodeError_JSONShape(t *testing.T) {
 	// Pins the review-mandated contract: a RequestPendingCode failure in
-	// --json mode (e.g. pairingdisplay.ErrUnsupportedPlatform on Windows)
-	// must still produce a valid JSON body on stdout, not a bare Go error
+	// --json mode (e.g. access denied to the pull-command endpoint) must
+	// still produce a valid JSON body on stdout, not a bare Go error
 	// string -- so a script parsing --json output never gets a broken
 	// pipe. renderPairingCodeError must also return the error UNCHANGED, so
 	// the command still exits non-zero.
 	var buf bytes.Buffer
-	origErr := errors.New("read pending pairing code: " + pairingdisplay.ErrUnsupportedPlatform.Error())
+	origErr := errors.New("read pending pairing code: permission denied connecting to the pairing-code socket")
 
 	returned := renderPairingCodeError(&buf, origErr)
 	if returned != origErr {
@@ -150,7 +150,7 @@ func TestRenderPairingCodeError_JSONShape(t *testing.T) {
 		t.Fatalf(`expected "pending": false, got %v`, decoded["pending"])
 	}
 	errMsg, ok := decoded["error"].(string)
-	if !ok || !strings.Contains(errMsg, "not supported on this platform") {
+	if !ok || !strings.Contains(errMsg, "permission denied") {
 		t.Fatalf("expected an explanatory error message in the JSON body, got %+v", decoded)
 	}
 }

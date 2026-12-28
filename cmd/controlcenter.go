@@ -1787,6 +1787,9 @@ func ccStartServiceForHostWithAdoption(name string, gpuCount func() int, adopt f
 				// No -p: the default compose project (dir basename, "services") is the
 				// standardized convention shared with the boot/run/stop/job paths and
 				// the no-`-p` status reads (#528).
+				if err := rt.PreflightNetworkNone(fullComposePath); err != nil {
+					return fmt.Errorf("cannot start %s: %w", name, err)
+				}
 				composeArgs := composeFileArgs(fullComposePath, fullComposePath)
 				composeArgs = append(composeArgs, "up", "-d")
 				// Warn (never refuse) when an embedded engine will be published on
@@ -1926,6 +1929,9 @@ func ccRestartServiceForHostWithAdoption(name string, gpuCount func() int, adopt
 				// clear above already happened (it must run even when the compose
 				// call fails transiently).
 				if err := requireWorkspaceForComposeUp(); err != nil {
+					return fmt.Errorf("cannot restart %s: %w", name, err)
+				}
+				if err := rt.PreflightNetworkNone(fullComposePath); err != nil {
 					return fmt.Errorf("cannot restart %s: %w", name, err)
 				}
 				restartArgs := append(composeFileArgs(fullComposePath, fullComposePath), "up", "-d", "--force-recreate")
@@ -2413,7 +2419,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	if err != nil {
 		return err
 	}
-	controlNodeID, err := controlWorkerIdentity(ctx, role, deviceConfig)
+	// The TUI starts this worker from ccOnNetworkConnect after a successful
+	// connect. Refuse a control source if that connection has since gone away.
+	controlNodeID, err := controlCenterWorkerIdentity(ctx, role, deviceConfig, network.IsGlobalConnected, controlWorkerIdentity)
 	if err != nil {
 		return err
 	}
