@@ -95,7 +95,9 @@ type Permissions struct {
 	// (citadel-cli#1867 C4b). Absent or false keeps the historical behavior,
 	// since server nodes may legitimately browse an intranet. Read live at
 	// every session start. Remote config may turn it on; only a local command
-	// turns it off.
+	// turns it off. HTTP_PROXY and WEB_FETCH honor it too, read at every job
+	// (citadel-cli#1881): they then reach public destinations only, whatever
+	// allow_private or the local port allowlist say.
 	CobrowsePublicOnly bool `yaml:"cobrowse_public_only,omitempty" json:"cobrowse_public_only,omitempty"`
 
 	// SetupPosture marks a PC connected to AceTeam from the local setup page
