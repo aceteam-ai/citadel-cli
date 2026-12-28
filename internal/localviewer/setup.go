@@ -98,6 +98,9 @@ type SetupCheck struct {
 	// Detail is the doctor's raw text. It can name paths and this computer's
 	// account, so the page never renders it: only Copy report uses it.
 	Detail string `json:"detail"`
+	// Display is intentionally limited to safe Server copy supplied by the
+	// doctor. The page never renders Detail directly.
+	Display string `json:"display,omitempty"`
 	// ID names the kind of check and stays the same if What is reworded. Several
 	// lines can share one (each agent app's "harness" line).
 	ID string `json:"id"`

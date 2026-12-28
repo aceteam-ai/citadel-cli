@@ -126,6 +126,7 @@
     Autostart: ["Startup", "Citadel can start when you sign in.", "Citadel isn't set to start when you sign in.", "Off. Citadel isn't set to start when you sign in."],
     Worker: ["Background worker", "The background worker is available.", "The background worker isn't running.", "Off. No background worker is running."],
     "Worker log": ["Worker log", "The worker log is available.", "The worker log needs attention.", "The worker log needs a look."],
+    Server: ["Server", "The selected server is available.", "The server setting needs attention.", "The server setting needs a look."],
     Network: ["Network", "Local mode needs no account or telemetry.", "The network setting needs attention."],
   };
   const ATTENTION = {
@@ -319,7 +320,8 @@
       const [title, good, bad, note] = CHECKS[c.what] || [c.what, "This check is available.", "This check needs attention."];
       const tone = toneOf(c);
       const word = { problem: "Problem", off: "Off", note: "Note", attention: "Note" }[tone] || "OK";
-      const copy = REASONS[c.reason] ? REASONS[c.reason].join(" ") : tone === "problem" ? bad : tone !== "ok" && note ? note : good;
+      const copy = c.what === "Server" && tone === "ok" && c.display ? c.display :
+        REASONS[c.reason] ? REASONS[c.reason].join(" ") : tone === "problem" ? bad : tone !== "ok" && note ? note : good;
       const value = title + ": " + word + ". " + copy;
       if (row.textContent !== value) row.textContent = value;
       row.className = tone === "problem" ? "danger" : "";

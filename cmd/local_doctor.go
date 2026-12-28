@@ -153,6 +153,9 @@ type localDoctorCheck struct {
 	Status string `json:"status"`
 	What   string `json:"what"`
 	Detail string `json:"detail"`
+	// Display is safe page copy for the Server line only. Other raw details
+	// can contain local paths and must remain in the copied report.
+	Display string `json:"display,omitempty"`
 	// Reason is a code the setup page has its own copy for; the command does
 	// not print it.
 	Reason string `json:"reason,omitempty"`
@@ -294,10 +297,13 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 		switch url, saved, err := d.server(); {
 		case err != nil:
 			warn("Server", fmt.Sprintf("%v. Fix: run `%s whoami` to see the saved server, and name that one", err, d.exe))
-		case saved:
-			ok("Server", url+" (saved enrollment)")
 		default:
-			ok("Server", url+" (not enrolled yet; --server chooses another AceTeam)")
+			detail := url + " (not enrolled yet; --server chooses another AceTeam)"
+			if saved {
+				detail = url + " (saved enrollment)"
+			}
+			ok("Server", detail)
+			checks[len(checks)-1].Display = detail
 		}
 	}
 

@@ -45,6 +45,20 @@ func TestLocalDoctorShowsServer(t *testing.T) {
 				t.Errorf("%s: missing %q:\n%s", c.name, w, out.String())
 			}
 		}
+		checks, _ := collectLocalDoctor(d)
+		for _, check := range checks {
+			if check.What == "Server" {
+				if c.name == "switch" && check.Display != "" {
+					t.Errorf("switch error exposed a display value: %q", check.Display)
+				}
+				if c.name != "switch" && check.Display != check.Detail {
+					t.Errorf("%s: setup display differs from the resolved server: %q", c.name, check.Display)
+				}
+				if got := setupCheck(check).Display; got != check.Display {
+					t.Errorf("%s: setup display was lost: %q", c.name, got)
+				}
+			}
+		}
 	}
 
 	var out bytes.Buffer
