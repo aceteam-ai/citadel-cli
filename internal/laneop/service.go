@@ -59,11 +59,6 @@ const (
 	ReasonMultilineUnsupported = "multiline_unsupported"
 )
 
-// scrubHistoryLines is how many history lines a capture reads above the
-// visible screen, so a secret wrapped across the top edge is whole when it is
-// scrubbed. Those lines are scrubbed and then dropped.
-const scrubHistoryLines = 8
-
 // sendableHarnesses are the harness kinds whose screens ReadScreen has been
 // reviewed against. A kind joins this set only together with reviewed fixtures
 // in screen_test.go; until then a send to it refuses before anything is typed.
@@ -312,11 +307,13 @@ func (s *Service) captureText(ctx context.Context, p pane) (string, error) {
 	return string(raw), nil
 }
 
-// captureWithHistory reads the visible screen plus scrubHistoryLines of
-// history, wrapped lines joined, for scrubbing only. Its text is never
-// returned unscrubbed and its history lines are never returned at all.
+// captureWithHistory reads the visible screen plus all available history,
+// wrapped lines joined, for scrubbing only. Reading from the start of history
+// keeps a credential wrapped across more than a few rows whole for the
+// detector. Its text is never returned unscrubbed and its history lines are
+// never returned at all.
 func (s *Service) captureWithHistory(ctx context.Context, p pane) (string, error) {
-	raw, err := s.Exec(ctx, nil, "capture-pane", "-p", "-J", "-S", "-"+strconv.Itoa(scrubHistoryLines), "-t", p.id)
+	raw, err := s.Exec(ctx, nil, "capture-pane", "-p", "-J", "-S", "-", "-t", p.id)
 	if err != nil || !utf8.Valid(raw) {
 		return "", &Refusal{Reason: ReasonTmuxUnavailable}
 	}
@@ -336,43 +333,31 @@ func lineCount(text string) int {
 // wrapped line. A redaction that starts above the cut is kept as one
 // [REDACTED] marker at the start of the result, so a secret wrapped across the
 // top edge is never partly exposed. When the two reads disagree (the screen
-// changed between them) the whole top line is kept, still scrubbed.
+// changed between them), no bytes from the earlier capture are returned; the
+// visible screen is scrubbed on its own instead.
 func scrubVisible(extended, visible string, extra ...string) string {
 	lines := lineCount(visible)
 	if lines == 0 {
 		return ""
 	}
-	text := replaceLiterals(extended, extra...)
-	top := replaceLiterals(strings.SplitN(visible, "\n", 2)[0], extra...)
+	top := strings.SplitN(visible, "\n", 2)[0]
 	cut := 0
-	for skip := lineCount(text) - lines; skip > 0; skip-- {
-		next := strings.IndexByte(text[cut:], '\n')
+	for skip := lineCount(extended) - lines; skip > 0; skip-- {
+		next := strings.IndexByte(extended[cut:], '\n')
 		if next < 0 {
 			break
 		}
 		cut += next + 1
 	}
-	first := text[cut:]
+	first := extended[cut:]
 	if end := strings.IndexByte(first, '\n'); end >= 0 {
 		first = first[:end]
 	}
-	if len(first) > len(top) && strings.HasSuffix(first, top) {
-		cut += len(first) - len(top)
+	if len(first) < len(top) || !strings.HasSuffix(first, top) {
+		return scrubText(visible, extra...)
 	}
-	var b strings.Builder
-	pos := cut
-	for _, span := range secretSpans(text) {
-		if span[1] <= cut {
-			continue
-		}
-		if span[0] > pos {
-			b.WriteString(text[pos:span[0]])
-		}
-		b.WriteString("[REDACTED]")
-		pos = span[1]
-	}
-	b.WriteString(text[pos:])
-	return b.String()
+	cut += len(first) - len(top)
+	return scrubFrom(extended, cut, redactionSpans(extended, extra...))
 }
 
 // latestActivity is the newest key-press time of any client attached to the
@@ -565,6 +550,32 @@ func secretSpans(text string) [][2]int {
 	for _, f := range findings {
 		spans = append(spans, [2]int{f.Start, f.End})
 	}
+	return mergeSpans(spans)
+}
+
+func redactionSpans(text string, extra ...string) [][2]int {
+	spans := secretSpans(text)
+	for _, value := range extra {
+		if value == "" {
+			continue
+		}
+		for off := 0; off < len(text); {
+			i := strings.Index(text[off:], value)
+			if i < 0 {
+				break
+			}
+			start := off + i
+			spans = append(spans, [2]int{start, start + len(value)})
+			off = start + len(value)
+		}
+	}
+	return mergeSpans(spans)
+}
+
+func mergeSpans(spans [][2]int) [][2]int {
+	if len(spans) == 0 {
+		return nil
+	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
 	merged := spans[:1]
 	for _, span := range spans[1:] {
@@ -578,6 +589,27 @@ func secretSpans(text string) [][2]int {
 		merged = append(merged, span)
 	}
 	return merged
+}
+
+func scrubText(text string, extra ...string) string {
+	return scrubFrom(text, 0, redactionSpans(text, extra...))
+}
+
+func scrubFrom(text string, cut int, spans [][2]int) string {
+	var b strings.Builder
+	pos := cut
+	for _, span := range spans {
+		if span[1] <= cut {
+			continue
+		}
+		if span[0] > pos {
+			b.WriteString(text[pos:span[0]])
+		}
+		b.WriteString("[REDACTED]")
+		pos = span[1]
+	}
+	b.WriteString(text[pos:])
+	return b.String()
 }
 
 // SendRequest is one send. Message is literal text, already validated.

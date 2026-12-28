@@ -31,15 +31,18 @@ type fakePane struct {
 	session string
 	draft   string
 	screen  string // when set, overrides the rendered input box
-	// extended, when set, is what a capture reading history (-S) returns:
-	// history lines above the screen, with a wrapped top line joined.
+	// extended, when set, is what a capture reading all history (-S -)
+	// returns: history lines above the screen, with a wrapped top line joined.
 	extended string
-	dialog   bool
-	busy     bool
-	inMode   bool
-	managed  bool
-	submits  []string
-	listedAs string
+	// shortExtended, when set, is returned for a capture asking for a fixed
+	// number of history lines (-S -N) instead of all history.
+	shortExtended string
+	dialog        bool
+	busy          bool
+	inMode        bool
+	managed       bool
+	submits       []string
+	listedAs      string
 }
 
 func newFakeTmux() *fakeTmux {
@@ -126,6 +129,15 @@ func (f *fakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte
 			return nil, err
 		}
 		if p.extended != "" && slices.Contains(args, "-S") {
+			start := ""
+			for i, a := range args {
+				if a == "-S" && i+1 < len(args) {
+					start = args[i+1]
+				}
+			}
+			if start != "-" && p.shortExtended != "" {
+				return []byte(p.shortExtended), nil
+			}
 			return []byte(p.extended), nil
 		}
 		return []byte(p.render()), nil

@@ -394,6 +394,37 @@ func TestCaptureScrubsASecretWrappedAcrossTheTopEdge(t *testing.T) {
 	}
 }
 
+func TestCaptureScrubsSecretWrappedBeyondOldHistoryLimit(t *testing.T) {
+	f := newFakeTmux()
+	key := "ghp_" + strings.Repeat("E", 30) + "wxyzQR"
+	visible := "wxyzQR rest of the line\nlater output\n" + rule + "\n> \n" + rule + "\n"
+	f.panes["%7"].screen = visible
+	f.panes["%7"].extended = strings.Repeat("older history line\n", 12) + "export TOKEN=" + key + " rest of the line\nlater output\n" + rule + "\n> \n" + rule + "\n"
+	f.panes["%7"].shortExtended = visible
+	s, _ := newService(t, f)
+	got, err := s.Capture(context.Background(), "%7", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got.Tail, "wxyzQR") || strings.Contains(got.Tail, "EEEE") {
+		t.Fatalf("wrapped secret escaped: %q", got.Tail)
+	}
+	if !strings.HasPrefix(got.Tail, "[REDACTED] rest of the line\nlater output\n") {
+		t.Fatalf("tail %q", got.Tail)
+	}
+	var fullHistory bool
+	for _, call := range f.calls {
+		for i, arg := range call {
+			if arg == "-S" && i+1 < len(call) && call[i+1] == "-" {
+				fullHistory = true
+			}
+		}
+	}
+	if !fullHistory {
+		t.Fatalf("capture did not read full history: %v", f.calls)
+	}
+}
+
 func TestScrubVisibleKeepsOnlyTheVisibleLines(t *testing.T) {
 	for _, tc := range []struct{ extended, visible, want string }{
 		{"h1\nh2\nv1\nv2", "v1\nv2", "v1\nv2"},
@@ -401,8 +432,9 @@ func TestScrubVisibleKeepsOnlyTheVisibleLines(t *testing.T) {
 		{"h1\nv1", "", ""},
 		// The screen starts inside a wrapped line: only its visible suffix.
 		{"h1\nhistory-part visible-part\nv2", "visible-part\nv2", "visible-part\nv2"},
-		// The reads disagree: the whole top line is kept.
-		{"h1\nchanged line\nv2", "other\nv2", "changed line\nv2"},
+		// The reads disagree: earlier capture bytes are not returned.
+		{"h1\nchanged line\nv2", "other\nv2", "other\nv2"},
+		{"h1\nprivate history old line\nv2", "other\nv2", "other\nv2"},
 	} {
 		if got := scrubVisible(tc.extended, tc.visible); got != tc.want {
 			t.Fatalf("scrubVisible(%q, %q) = %q, want %q", tc.extended, tc.visible, got, tc.want)
@@ -410,6 +442,9 @@ func TestScrubVisibleKeepsOnlyTheVisibleLines(t *testing.T) {
 	}
 	if got := scrubVisible("h1 pass-1\nv1 pass-1", "v1 pass-1", "pass-1"); got != "v1 [REDACTED]" {
 		t.Fatalf("got %q", got)
+	}
+	if got := scrubVisible("h1 prepass-1suffix\nv2", "1suffix\nv2", "pass-1"); got != "[REDACTED]suffix\nv2" {
+		t.Fatalf("wrapped literal got %q", got)
 	}
 }
 
