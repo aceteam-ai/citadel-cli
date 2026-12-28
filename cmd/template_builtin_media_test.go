@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -20,11 +19,22 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
 
-func TestMediaBuiltinsRegistered(t *testing.T) {
-	for _, name := range []string{mediaFetchBuiltinName, videoFramesBuiltinName} {
-		if _, ok := lookupBuiltinTemplateRunner(name); !ok {
-			t.Fatalf("missing production builtin %s", name)
-		}
+func TestMediaFetchUnavailable(t *testing.T) {
+	if _, ok := lookupBuiltinTemplateRunner("media-fetch"); ok {
+		t.Fatal("media-fetch must remain unavailable without confined network egress")
+	}
+	if _, ok := lookupBuiltinTemplateRunner(videoFramesBuiltinName); !ok {
+		t.Fatal("video-frames handler not registered")
+	}
+	request := verifiedTemplateRequest(t, worker.TemplateRunRequest{
+		JobID: "job", TemplateKey: "media-fetch",
+		Runner:      json.RawMessage(`{"kind":"builtin","handler":"media-fetch"}`),
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"url":{"type":"string"}}}`),
+		Params:      json.RawMessage(`{"url":"https://example.com/"}`),
+	})
+	ops := liveTemplateRunOps{workspaceDir: t.TempDir(), nodeID: "n1"}
+	if _, err := ops.Run(context.Background(), request); !errors.Is(err, worker.ErrTemplateUnknownHandler) {
+		t.Fatalf("media-fetch should be refused as an unknown handler: %v", err)
 	}
 }
 
@@ -35,141 +45,6 @@ func mediaArg(args []string, flag string) string {
 		}
 	}
 	return ""
-}
-
-func TestMediaFetchModes(t *testing.T) {
-	for _, mode := range []string{"video", "audio", "info"} {
-		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
-			params := map[string]any{"url": "https://example.com/video?a=1&x=$(touch nope)"}
-			if mode == "audio" {
-				params["audio_only"] = true
-			}
-			if mode == "info" {
-				params["info_only"] = true
-			}
-			var calls [][]string
-			deps := mediaToolsDeps{
-				look: func(name string) (string, error) {
-					if mode == "info" && name == "ffmpeg" {
-						t.Fatal("metadata-only mode needs no ffmpeg")
-					}
-					return filepath.Join(dir, name), nil
-				},
-				run: func(_ context.Context, bin string, args []string) (videoComposeCommandOutput, error) {
-					calls = append(calls, args)
-					if filepath.Base(bin) == "yt-dlp" {
-						for _, flag := range []string{"--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--no-playlist"} {
-							if !containsString(args, flag) {
-								t.Errorf("missing %s", flag)
-							}
-						}
-						if mediaArg(args, "--js-runtimes") != "node:"+filepath.Join(dir, "node") {
-							t.Fatal("missing node runtime")
-						}
-						if args[len(args)-2] != "--" || args[len(args)-1] != params["url"] {
-							t.Fatal("URL was not a single terminated argument")
-						}
-						if mode == "info" {
-							if !containsString(args, "--skip-download") || containsString(args, "--no-simulate") {
-								t.Fatal("metadata mode downloads")
-							}
-						} else {
-							name := "video.mp4"
-							if mode == "audio" {
-								name = "audio.m4a"
-								if mediaArg(args, "--audio-format") != "m4a" {
-									t.Fatal("wrong audio output")
-								}
-							} else if !strings.Contains(mediaArg(args, "-f"), "height<=720") {
-								t.Fatal("missing default height")
-							}
-							if err := os.WriteFile(filepath.Join(dir, name), videoComposeTestMP4(true), 0600); err != nil {
-								t.Fatal(err)
-							}
-						}
-						return videoComposeCommandOutput{stdout: []byte(`{"title":"Demo","uploader":"Author","description":"Amounts","duration":780,"language":"fr","categories":["Food"],"tags":["recipe"],"chapters":[{"start_time":0,"title":"Start"}],"url":"private transport URL","http_headers":{"Cookie":"secret"}}`)}, nil
-					}
-					if mediaArg(args, "-c:a") != "copy" {
-						t.Fatal("downloaded audio should be extracted without re-encoding")
-					}
-					if err := os.WriteFile(args[len(args)-1], []byte("audio"), 0600); err != nil {
-						t.Fatal(err)
-					}
-					return videoComposeCommandOutput{}, nil
-				},
-			}
-			raw, _ := json.Marshal(params)
-			outputs, err := runMediaFetchBuiltin(context.Background(), raw, nil, dir, deps)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := []string{"info.json"}
-			if mode == "audio" {
-				want = append(want, "audio.m4a")
-			}
-			if mode == "video" {
-				want = append(want, "video.mp4", "audio.m4a")
-			}
-			if !reflect.DeepEqual(outputs, want) {
-				t.Fatalf("outputs %v, want %v", outputs, want)
-			}
-			if (mode == "video" && len(calls) != 2) || (mode != "video" && len(calls) != 1) {
-				t.Fatalf("unexpected commands %v", calls)
-			}
-			info, err := os.ReadFile(filepath.Join(dir, "info.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got map[string]any
-			if err := json.Unmarshal(info, &got); err != nil {
-				t.Fatal(err)
-			}
-			if len(got) != 8 || got["language"] != "fr" || got["description"] != "Amounts" {
-				t.Fatalf("metadata lost or leaked: %s", info)
-			}
-		})
-	}
-}
-
-func TestMediaFetchRefusesInvalidParamsBeforeTools(t *testing.T) {
-	deps := mediaToolsDeps{look: func(string) (string, error) { t.Fatal("invalid params reached tools"); return "", nil }}
-	for _, raw := range []string{
-		`{}`, `{"url":"file:///etc/passwd"}`, `{"url":"ftp://example.com/a"}`, `{"url":"https:///missing"}`, `{"url":"https://user:pass@example.com/a"}`,
-		`{"url":"https://example.com","audio_only":"true"}`, `{"url":"https://example.com","info_only":null}`, `{"url":"https://example.com","max_height":0}`, `{"url":"https://example.com","max_height":720.1}`, `{"url":"https://example.com","exec":"touch nope"}`, `{"URL":"https://example.com"}`,
-	} {
-		if _, err := runMediaFetchBuiltin(context.Background(), json.RawMessage(raw), nil, t.TempDir(), deps); err == nil {
-			t.Errorf("accepted %s", raw)
-		}
-	}
-}
-
-func TestMediaFetchMissingToolsAndFailedDownloads(t *testing.T) {
-	for _, missing := range []string{"yt-dlp", "node", "ffmpeg"} {
-		deps := mediaToolsDeps{look: func(name string) (string, error) {
-			if name == missing {
-				return "", errors.New("missing")
-			}
-			return name, nil
-		}}
-		if _, err := runMediaFetchBuiltin(context.Background(), json.RawMessage(`{"url":"https://example.com"}`), nil, t.TempDir(), deps); err == nil {
-			t.Errorf("accepted missing %s", missing)
-		}
-	}
-	for _, tc := range []struct {
-		out  string
-		fail bool
-	}{{`{}`, true}, {`not json`, false}, {`{}`, false}} {
-		deps := mediaToolsDeps{look: func(s string) (string, error) { return s, nil }, run: func(context.Context, string, []string) (videoComposeCommandOutput, error) {
-			if tc.fail {
-				return videoComposeCommandOutput{}, errors.New("download failed")
-			}
-			return videoComposeCommandOutput{stdout: []byte(tc.out)}, nil
-		}}
-		if _, err := runMediaFetchBuiltin(context.Background(), json.RawMessage(`{"url":"https://example.com"}`), nil, t.TempDir(), deps); err == nil {
-			t.Fatal("failed or missing download accepted")
-		}
-	}
 }
 
 func mediaFramesFixture(t *testing.T) string {
@@ -303,75 +178,55 @@ func TestVideoFramesOptionsAndOutputFailures(t *testing.T) {
 }
 
 func TestMediaTemplateDispatchAndWorkspaceBoundary(t *testing.T) {
-	for _, name := range []string{mediaFetchBuiltinName, videoFramesBuiltinName} {
-		t.Run(name, func(t *testing.T) {
-			original, ok := lookupBuiltinTemplateRunner(name)
-			if !ok {
-				t.Fatal("production handler not registered")
+	original, ok := lookupBuiltinTemplateRunner(videoFramesBuiltinName)
+	if !ok {
+		t.Fatal("production handler not registered")
+	}
+	t.Cleanup(func() { RegisterBuiltinTemplateRunner(videoFramesBuiltinName, original.plain) })
+	var calls [][]string
+	deps := mediaFramesFake(t, &calls)
+	RegisterBuiltinTemplateRunner(videoFramesBuiltinName, func(ctx context.Context, p json.RawMessage, in []string, out string) ([]string, error) {
+		return runVideoFramesBuiltin(ctx, p, in, out, deps)
+	})
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "video.mp4"), videoComposeTestMP4(true), 0600); err != nil {
+		t.Fatal(err)
+	}
+	times := make([]int, 15)
+	for i := range times {
+		times[i] = i * 10
+	}
+	params, _ := json.Marshal(map[string]any{"timestamps": times})
+	req := verifiedTemplateRequest(t, worker.TemplateRunRequest{
+		JobID: "job", TemplateKey: videoFramesBuiltinName,
+		Runner:      json.RawMessage(`{"kind":"builtin","handler":"video-frames"}`),
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"timestamps":{"type":"array","items":{"type":"number"}}}}`),
+		Params:      params,
+		InputFiles:  json.RawMessage(`[{"path":"video.mp4","node_path":"video.mp4","node_id":"n1"}]`),
+	})
+	ops := liveTemplateRunOps{workspaceDir: ws, nodeID: "n1"}
+	res, err := ops.Run(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Outputs) != 46 {
+		t.Fatalf("outputs %d, want 46", len(res.Outputs))
+	}
+	for _, ref := range []string{`[{"path":"../outside.mp4","node_path":"../outside.mp4","node_id":"n1"}]`, `[{"path":"escape.mp4","node_path":"escape.mp4","node_id":"n1"}]`} {
+		outside := mediaFramesFixture(t)
+		if strings.Contains(ref, "escape.mp4") {
+			if err := os.Symlink(outside, filepath.Join(ws, "escape.mp4")); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
 			}
-			t.Cleanup(func() { RegisterBuiltinTemplateRunner(name, original.plain) })
-			var calls [][]string
-			deps := mediaFramesFake(t, &calls)
-			if name == mediaFetchBuiltinName {
-				deps.run = func(context.Context, string, []string) (videoComposeCommandOutput, error) {
-					return videoComposeCommandOutput{stdout: []byte(`{"title":"Demo"}`)}, nil
-				}
-			}
-			RegisterBuiltinTemplateRunner(name, func(ctx context.Context, p json.RawMessage, in []string, out string) ([]string, error) {
-				if name == mediaFetchBuiltinName {
-					return runMediaFetchBuiltin(ctx, p, in, out, deps)
-				}
-				return runVideoFramesBuiltin(ctx, p, in, out, deps)
-			})
-			ws := t.TempDir()
-			if err := os.WriteFile(filepath.Join(ws, "video.mp4"), videoComposeTestMP4(true), 0600); err != nil {
-				t.Fatal(err)
-			}
-			req := worker.TemplateRunRequest{JobID: "job", TemplateKey: name, Runner: json.RawMessage(fmt.Sprintf(`{"kind":"builtin","handler":%q}`, name))}
-			if name == mediaFetchBuiltinName {
-				req.InputSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"url":{"type":"string"},"info_only":{"type":"boolean"}}}`)
-				req.Params = json.RawMessage(`{"url":"https://example.com","info_only":true}`)
-			} else {
-				req.InputSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"timestamps":{"type":"array","items":{"type":"number"}}}}`)
-				times := make([]int, 15)
-				for i := range times {
-					times[i] = i * 10
-				}
-				req.Params, _ = json.Marshal(map[string]any{"timestamps": times})
-				req.InputFiles = json.RawMessage(`[{"path":"video.mp4","node_path":"video.mp4","node_id":"n1"}]`)
-			}
-			req = verifiedTemplateRequest(t, req)
-			ops := liveTemplateRunOps{workspaceDir: ws, nodeID: "n1"}
-			res, err := ops.Run(context.Background(), req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := 1
-			if name == videoFramesBuiltinName {
-				want = 46
-			}
-			if len(res.Outputs) != want {
-				t.Fatalf("outputs %d, want %d", len(res.Outputs), want)
-			}
-			if name == videoFramesBuiltinName {
-				for _, ref := range []string{`[{"path":"../outside.mp4","node_path":"../outside.mp4","node_id":"n1"}]`, `[{"path":"escape.mp4","node_path":"escape.mp4","node_id":"n1"}]`} {
-					outside := mediaFramesFixture(t)
-					if strings.Contains(ref, "escape.mp4") {
-						if err := os.Symlink(outside, filepath.Join(ws, "escape.mp4")); err != nil {
-							t.Skipf("symlink unavailable: %v", err)
-						}
-					}
-					req.InputFiles = json.RawMessage(ref)
-					before := len(calls)
-					if _, err := ops.Run(context.Background(), req); err == nil {
-						t.Fatal("workspace escape accepted")
-					}
-					if len(calls) != before {
-						t.Fatal("workspace escape reached tool")
-					}
-				}
-			}
-		})
+		}
+		req.InputFiles = json.RawMessage(ref)
+		before := len(calls)
+		if _, err := ops.Run(context.Background(), req); err == nil {
+			t.Fatal("workspace escape accepted")
+		}
+		if len(calls) != before {
+			t.Fatal("workspace escape reached tool")
+		}
 	}
 }
 

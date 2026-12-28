@@ -1,3 +1,0 @@
-# Install alongside Node.js >=22 and ffmpeg on a media-capable node.
-# Refresh this pin with engine releases; automatic refresh is tracked in #2776.
-yt-dlp[default]==2026.12.12

@@ -6,7 +6,7 @@ and `RunNodeJobNode.run` forwards the registered schemas and file metadata.
 Platform main already supplies both schema fields (aceteam#10445); no coordinator
 schema change is needed for citadel-cli#1160. This is the node framework for
 citadel-cli#1149 / aceteam#10427. The compiled-in registry currently exposes
-`papercraft-render`, `audio-mix`, and the media handlers documented in
+`papercraft-render`, `audio-mix`, and the frame extraction handler documented in
 [Media job templates](media-job-templates.md), among others.
 
 The platform sends string-valued payload fields:
