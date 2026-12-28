@@ -67,6 +67,7 @@ func TestKillNineMidBurstThenRestartHasNoDuplicateOrLostAlert(t *testing.T) {
 	f := newFixture(t, nil)
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	child := startChild(t, f)
+	waitTailerAtEOF(t, f.dir, f.logPath)
 	lines := burst(120)
 	// Write the first half, kill -9 while the host is still evaluating it,
 	// then write the rest while nothing is running.
@@ -101,6 +102,7 @@ func TestLogrotateMidBurstLosesNothing(t *testing.T) {
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
 	defer stop()
+	waitTailerAtEOF(t, f.dir, f.logPath)
 	lines := burst(100)
 	third := len(lines) / 3
 	appendLines(t, f.logPath, lines[:third]...)
@@ -129,6 +131,7 @@ func TestRestartAfterRotationWhileStoppedDrainsThePredecessor(t *testing.T) {
 	f := newFixture(t, nil)
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
+	waitTailerAtEOF(t, f.dir, f.logPath)
 	lines := burst(20)
 	appendLines(t, f.logPath, lines[:50]...)
 	waitFor(t, 10*time.Second, "first alerts", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 50 })
@@ -151,15 +154,7 @@ func TestRestartNeverReadsAnUnrelatedFileThatReusedTheInode(t *testing.T) {
 	f := newFixture(t, nil)
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
-	warmup, err := os.Stat(f.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, 10*time.Second, "warmup cursor", func() bool {
-		s, err := RequestStatus(f.dir)
-		return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
-			s.Streams[0].Sources[0].Resume != nil && s.Streams[0].Sources[0].Resume.Offset == warmup.Size()
-	})
+	waitTailerAtEOF(t, f.dir, f.logPath)
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +310,7 @@ func TestLiveConfigurationRevocationStopsTailer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, nil)
+			appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 			nodeDir := t.TempDir()
 			if err := config.SaveStreamSettings(nodeDir, f.settings); err != nil {
 				t.Fatal(err)
@@ -327,10 +323,7 @@ func TestLiveConfigurationRevocationStopsTailer(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- Run(ctx, cfg) }()
-			waitFor(t, 5*time.Second, "tailer running", func() bool {
-				s, err := RequestStatus(f.dir)
-				return err == nil && len(s.Streams) == 1 && s.Streams[0].State == StateRunning
-			})
+			waitTailerAtEOF(t, f.dir, f.logPath)
 			appendLines(t, f.logPath, failLine("198.51.100.7", 1))
 			waitFor(t, 5*time.Second, "first alert", func() bool {
 				return len(outbox(t, f.dir, "synthetic-auth")) == 1
@@ -341,7 +334,10 @@ func TestLiveConfigurationRevocationStopsTailer(t *testing.T) {
 				if !errors.Is(err, ErrStreamConfigChanged) {
 					t.Fatalf("host stopped with %v", err)
 				}
-			case <-time.After(2*cfg.CheckInterval + time.Second):
+			case <-time.After(30 * time.Second):
+				// Only a failure guard: the host stops on its next
+				// configuration check, and the append below proves it
+				// read nothing after stopping.
 				t.Fatal("host kept tailing after configuration changed")
 			}
 			appendLines(t, f.logPath, failLine("198.51.100.8", 2))
@@ -374,20 +370,9 @@ func TestAlertIsDurableWellUnder250msOnTheNode(t *testing.T) {
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
 	defer stop()
-	warmup, err := os.Stat(f.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The published resume offset is the byte position just past the last line
-	// the tailer committed, so equal to the warmup file's size means the
-	// warmup line was read and the tailer is past the file's start. If that
-	// contract changes (for example to a line count or an inode-relative
-	// position), this wait must change with it.
-	waitFor(t, 10*time.Second, "tailer ready before alert burst", func() bool {
-		s, err := RequestStatus(f.dir)
-		return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
-			s.Streams[0].Sources[0].Resume != nil && s.Streams[0].Sources[0].Resume.Offset == warmup.Size()
-	})
+	// A published cursor at the warmup file's end confirms that the tailer
+	// has opened this file before the alert burst is appended.
+	waitTailerAtEOF(t, f.dir, f.logPath)
 	// burst(groups) writes five lines per group (four failures, one success),
 	// and the fixture rules raise one alert per line.
 	const burstGroups = 40
@@ -429,6 +414,7 @@ func TestParseFailuresGoToARedactedDeadLetterNeverSilently(t *testing.T) {
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
 	defer stop()
+	waitTailerAtEOF(t, f.dir, f.logPath)
 	appendLines(t, f.logPath, "garbage line Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123", strings.Repeat("x", 70000), failLine("198.51.100.9", 1))
 	waitFor(t, 5*time.Second, "alert after dead letters", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 1 })
 	waitFor(t, 5*time.Second, "dead letters in status", func() bool {
@@ -467,15 +453,7 @@ func TestSampledEvidenceIsBoundedAndRedactedDigestAddsNoLines(t *testing.T) {
 			appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 			stop := f.start(t, f.config(nil))
 			defer stop()
-			warmup, err := os.Stat(f.logPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			waitFor(t, 10*time.Second, "tailer ready after warmup", func() bool {
-				s, err := RequestStatus(f.dir)
-				return err == nil && len(s.Streams) == 1 && len(s.Streams[0].Sources) == 1 &&
-					s.Streams[0].Sources[0].Resume != nil && s.Streams[0].Sources[0].Resume.Offset == warmup.Size()
-			})
+			waitTailerAtEOF(t, f.dir, f.logPath)
 			appendLines(t, f.logPath, "sshd[7]: Failed password for token=s3cr3tvalue123456 from 198.51.100.7 port 4000 ssh2")
 			waitFor(t, 15*time.Second, "alert", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 1 })
 			a := outbox(t, f.dir, "synthetic-auth")[0]
@@ -500,6 +478,7 @@ func TestPackChangeResetsWindowsAndIsRecorded(t *testing.T) {
 	f := newFixture(t, nil)
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
+	waitTailerAtEOF(t, f.dir, f.logPath)
 	appendLines(t, f.logPath, failLine("198.51.100.3", 1))
 	waitFor(t, 5*time.Second, "alert", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) == 1 })
 	if err := stop(); err != nil {

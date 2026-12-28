@@ -129,19 +129,22 @@ and each can only stop work:
 
 1. The `enabled` flag file in the state directory. Remove it to stop the agent.
 2. Any open issue in the repository labelled `release-hold`.
-3. The agent's own lock (separate from the stage A lock the child takes).
-4. Selection: exactly one draft whose tag is a stable `vX.Y.Z` above every
+3. The release-script pin (`release-scripts.pin`) must match the local agent
+   checkout. The clone is checked against the same pin before any cloned script
+   runs. The pin includes the agent, release scripts, `scripts/releasesign` and
+   `internal/releasesig`.
+4. The agent's own lock (separate from the stage A lock the child takes).
+5. Selection: exactly one draft whose tag is a stable `vX.Y.Z` above every
    published release, with one CI receipt matching the draft target, the full
-   CI asset set and no stage A or manifest signature asset. More than one
-   such draft, or any malformed or partial draft, refuses.
-5. The ledger (`ledger.json`): a release ID with an entry is never tried again.
+   CI asset set, including both unsigned DMGs, and no completed-stage receipt
+   or stage B asset.
+   More than one such draft, or any malformed or partial draft, refuses.
+6. The ledger (`ledger.json`): a release ID with an entry is never tried again.
    The entry is written before stage A starts; remove it by hand to allow a retry.
-6. The release-script pin (`release-scripts.pin`): the digest that
-   `scripts/stage_a_agent.py pin-digest <checkout>` prints for the reviewed
-   release scripts. A fresh clone of `origin/release/vX.Y.Z` with a different
-   digest refuses before any of its scripts run. The pin covers the Python and
-   shell release scripts, `scripts/releasesign` and `internal/releasesig`; other
-   packages compiled by `go run ./scripts/releasesign` rely on branch protection.
+
+The pin is the digest that `scripts/stage_a_agent.py pin-digest <checkout>`
+prints for the reviewed tree. Other packages compiled by
+`go run ./scripts/releasesign` rely on branch protection.
 
 It then runs the preflight and the Apple-only command from that clone with a
 scrubbed environment (`GOTOOLCHAIN=local`), records the outcome and removes the

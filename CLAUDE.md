@@ -1130,6 +1130,19 @@ and `acp.support: yes` must agree. `TestRegistry*` in `seat_acp_test.go` and
 `TestLaneSeat*` in `internal/lanerun/seat_test.go` pin it; `docs/lane-run.md`
 records what was observed of the real CLI.
 
+`appexplore.Run` (`internal/appexplore`, citadel-cli#2746) is the app explorer engine over its own `Driver`
+interface (the device side is `appdrive`; no adapter is wired yet). `Normalize` decides a screen's skeleton (content
+text, values and digit runs dropped) and `screenSet.match` which known screen it is (exact hash, else Jaccard at
+`SameScreenThreshold`). `Gate.Check` is the only thing that lets an action reach the driver: the deny list
+(`DefaultDeny` plus `deny_extra`, overridable per exact label by `allow_override`), never a secure field, and `type`
+only with a profile fixture key; a refusal goes back to the chooser and the element is marked blocked, so an
+insistent chooser cannot act on it. An exhausted screen is left with Back and no chooser call. A missing
+`login_marker` stops the run (`login_lost`) and nothing signs in. `answerAlert` answers permission prompts with
+Don't Allow unless `permission_prompts.allow` names them. `buildMap` owns map.json's canonical order, replaces
+element keys with per-screen opaque ids, and omits element labels, identifiers and traits. It holds no time, so one
+fake app explored twice gives identical bytes. `ParseProfile` owns profile.yaml (strict). `FirstUntried`
+is the test chooser; the model chooser is separate work. Tests: `internal/appexplore` (a fake app graph).
+
 `appdrive.Client` (`internal/appdrive`, first slice of citadel-cli#2745) is the W3C WebDriver client for a local
 Appium 2 server: `NewClient` accepts only a plain http loopback origin and never follows redirects, and `Client.do`
 retries only idempotent reads on a transport error, never an action that may have reached the device. `Platform`
@@ -1176,6 +1189,13 @@ no live guard or helper as `HealthError`, which makes the reconcile engine start
 stop through (`transitionStep`). `ContainerRuntime.PreflightNetworkNone` refuses any `network_mode: none` compose file on
 podman-compose, which can drop the setting silently; a new compose up site must call it. Tests: `cmd/workspace_egress_test.go` (real guard, fake engine) and
 `TestWorkspaceEgressRuntime`, which only `.github/workflows/workspace-egress.yml` runs, on real engines.
+
+`sandboxegress.Proxy` (`internal/sandboxegress`, first slice of citadel-cli#2536) is the agent task sandbox's
+filtering proxy: CONNECT only, `ParseAllowlist` owns which names a task may list, and every resolved answer must pass
+`egresspolicy.Policy` before the proxy dials the checked address. Each attempt is one `Record` with a closed-set
+reason; `RunLog` is the bounded collector for the run record. Nothing wires it yet: the create job's
+`egress_allowlist` field waits on the platform task schema, and every container still uses network `none`. See
+`docs/sandbox-egress.md`. Tests: `internal/sandboxegress/proxy_test.go`.
 
 Citadel CLI is an on-premise agent for the AceTeam Sovereign Compute Fabric. It connects self-hosted hardware (nodes) to the AceTeam cloud control plane, enabling users to run AI workloads (LLM inference via vLLM, Ollama, llama.cpp) on their own infrastructure while managing them through AceTeam's cloud platform.
 
@@ -1309,7 +1329,10 @@ build and upload on every push, never behind a path filter. The Windows stage
 signs the app before it rebuilds the setup. Install and uninstall close a running
 app with `citadel-desktop.exe --quit`; the uninstaller removes a `CitadelDesktop`
 HKCU Run value only when it starts that installation's app, so app sign-in start
-must use that name. `scripts/test-windows-app-setup.ps1` covers this in CI.
+must use that name. The uninstaller's `un.RunValueStarts` decides whether the
+`CitadelWorker` Run value is this installation's: by the executable path it
+starts (quoting, case and slashes normalized), never by its arguments.
+`scripts/test-windows-app-setup.ps1` covers both in CI.
 
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
@@ -2750,6 +2773,16 @@ citadel mesh chat --model M "hi"    # one-shot chat to a uniquely-named model
 citadel mesh chat --node N "hi"     # pick a node (hostname or mesh IP) explicitly
 ```
 
+`citadel mesh status [--json]` (citadel-cli#2212, first slice) is this node's own
+tunnel and per-peer view for the desktop app. `network.BuildMeshStatus` owns the
+fixed JSON schema (`MeshStatusSchemaVersion`; add fields, never rename them), the
+same-owner peer filter and the path rule (a peer's `Relay` is its home region even
+while direct, so it is reported only when no direct or peer-relay path is in use).
+The control-plane state comes from the worker's marker, not this process, and
+`cmd.collectMeshStatus` reports a down tunnel with a closed-set detail, never error
+text. Rate is the caller's job from two readings; ping, the panel and the tray are
+later slices.
+
 ### On-node SOCKS5 egress relay + relay-only mode (`citadel egress-relay`, #787/#980/#1033)
 
 The egress relay (`internal/egressrelay`) lets ANOTHER same-org citadel node on
@@ -3430,6 +3463,18 @@ Reporting is on the observability path, never the apply path. The full-wipe
 guard in `internal/reconcile/loop.go` refuses the destructive converge and still
 reports, deliberately leaving `AppliedRevision` empty because nothing was
 applied. `TestRefuseFullWipeReportOmitsAppliedRevision` pins that.
+
+### Local module supervision (citadel-cli#2535, first slice)
+
+`supervise.Prober` owns the health probes (http and tcp dial loopback only with no proxy
+or redirect; command is an argv through a `CommandRunner`, `ContainerCommandRunner` for
+the runtime seam) and fails closed on any error, timeout or missing seam;
+`HealthCheck.Validate` decides what a check may name. `supervise.Supervisor.Step` owns
+the restart decision per `RestartPolicy`, the burst budget (`Backoff`, reset by
+`HealthyResetAfter` of healthy uptime, lifetime `RestartCount` kept), the crash record
+and the immediate, rate-limited unresponsive push. A container target must run with the
+engine restart policy `no`. Nothing wires it yet: the wire fields wait on the control
+plane freezing the proto field numbers. Tests: `internal/supervise`.
 
 ### Provenance-scoped uninstall + the WhatsApp bridge as a module (citadel#624 Part 1)
 
