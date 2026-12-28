@@ -336,24 +336,30 @@ func lineCount(text string) int {
 // changed between them), no bytes from the earlier capture are returned; the
 // visible screen is scrubbed on its own instead.
 func scrubVisible(extended, visible string, extra ...string) string {
-	lines := lineCount(visible)
-	if lines == 0 {
+	if visible == "" {
 		return ""
 	}
-	top := strings.SplitN(visible, "\n", 2)[0]
-	cut := 0
-	for skip := lineCount(extended) - lines; skip > 0; skip-- {
-		next := strings.IndexByte(extended[cut:], '\n')
-		if next < 0 {
-			break
+	visibleLines := strings.Split(visible, "\n")
+	extendedLines := strings.Split(extended, "\n")
+	offset := len(extendedLines) - len(visibleLines)
+	if offset < 0 {
+		return scrubText(visible, extra...)
+	}
+	for i := 1; i < len(visibleLines); i++ {
+		if visibleLines[i] != extendedLines[offset+i] {
+			return scrubText(visible, extra...)
 		}
-		cut += next + 1
 	}
-	first := extended[cut:]
-	if end := strings.IndexByte(first, '\n'); end >= 0 {
-		first = first[:end]
+	top := visibleLines[0]
+	first := extendedLines[offset]
+	cut := 0
+	for i := 0; i < offset; i++ {
+		cut += len(extendedLines[i]) + 1
 	}
-	if len(first) < len(top) || !strings.HasSuffix(first, top) {
+	if offset > 0 && top == "" {
+		return scrubText(visible, extra...)
+	}
+	if top != first && (top == "" || len(first) < len(top) || !strings.HasSuffix(first, top)) {
 		return scrubText(visible, extra...)
 	}
 	cut += len(first) - len(top)

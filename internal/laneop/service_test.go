@@ -435,6 +435,10 @@ func TestScrubVisibleKeepsOnlyTheVisibleLines(t *testing.T) {
 		// The reads disagree: earlier capture bytes are not returned.
 		{"h1\nchanged line\nv2", "other\nv2", "other\nv2"},
 		{"h1\nprivate history old line\nv2", "other\nv2", "other\nv2"},
+		// Blank top line and a grown screen must not cut into history.
+		{"h1\nh2\nv1", "\nv1\nnew", "\nv1\nnew"},
+		{"h1\nh2\n\nbody", "\nbody\nnew", "\nbody\nnew"},
+		{"h1\nold border\nv1", "border\nv1\nnew", "border\nv1\nnew"},
 	} {
 		if got := scrubVisible(tc.extended, tc.visible); got != tc.want {
 			t.Fatalf("scrubVisible(%q, %q) = %q, want %q", tc.extended, tc.visible, got, tc.want)
