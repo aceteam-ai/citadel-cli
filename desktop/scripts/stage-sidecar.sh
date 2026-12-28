@@ -26,7 +26,13 @@ case "$target" in
 esac
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-if ! version="$(cd "$repo_dir" && git describe --tags --always)"; then
+if [[ -n "${CITADEL_RELEASE_VERSION:-}" ]]; then
+  if [[ ! "$CITADEL_RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo 'Invalid Citadel release helper version' >&2
+    exit 1
+  fi
+  version="$CITADEL_RELEASE_VERSION"
+elif ! version="$(cd "$repo_dir" && git describe --tags --always)"; then
   echo 'Could not determine the Citadel helper version' >&2
   exit 1
 fi
@@ -41,7 +47,7 @@ mkdir -p "$(dirname "$output")"
   cd "$repo_dir"
   CGO_ENABLED=0 GOOS="$go_os" GOARCH="$go_arch" go build -buildvcs=false \
     -tags=ts_omit_peerapiserver \
-    -ldflags="-X github.com/aceteam-ai/citadel-cli/cmd.Version=$version" \
+    -ldflags="-X github.com/aceteam-ai/citadel-cli/cmd.version=$version" \
     -o "$output" ./cmd/citadel
 )
 chmod 755 "$output"
