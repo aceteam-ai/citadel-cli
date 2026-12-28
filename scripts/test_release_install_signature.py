@@ -165,31 +165,110 @@ verify_darwin_binary "$2"
         self.sig.write_text(self.sig.read_text().rstrip()[:-1] + ',"extra":1}\n')
         self.assertNotEqual(self.verify().returncode, 0)
 
-    def powershell_interpreters(self):
-        required = os.environ.get("CITADEL_REQUIRE_POWERSHELL", "")
+    @staticmethod
+    def required_powershell(environ, os_name):
+        """Which PowerShell editions must run: "both", "pwsh" or "" (optional).
+
+        GitHub Actions sets GITHUB_ACTIONS itself, so an unset selector there
+        still requires the runner's interpreters instead of skipping.
+        """
+        required = environ.get("CITADEL_REQUIRE_POWERSHELL", "")
         if required not in ("", "both", "pwsh"):
-            self.fail("invalid CITADEL_REQUIRE_POWERSHELL setting")
-        names = ("powershell", "pwsh") if required == "both" else (
-            ("pwsh",) if required == "pwsh" else ("powershell", "pwsh"))
-        interpreters = []
-        for name in names:
+            raise AssertionError("invalid CITADEL_REQUIRE_POWERSHELL setting")
+        if not required and environ.get("GITHUB_ACTIONS") == "true":
+            required = "both" if os_name == "nt" else "pwsh"
+        return required
+
+    @staticmethod
+    def powershell_edition(shell):
+        """Ask the interpreter for its edition; None when it cannot say."""
+        try:
+            result = subprocess.run(
+                [shell, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSEdition"],
+                capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        edition = result.stdout.strip()
+        if result.returncode != 0 or edition not in ("Desktop", "Core"):
+            return None
+        return edition
+
+    def powershell_interpreters(self, environ=None, os_name=None):
+        environ = os.environ if environ is None else environ
+        required = self.required_powershell(environ, os.name if os_name is None else os_name)
+        # The edition comes from the interpreter, not its name: a local
+        # "powershell" may be an alias for PowerShell 7.
+        by_edition = {}
+        for name in ("powershell", "pwsh"):
             shell = shutil.which(name)
             if shell is None:
-                if required:
-                    self.fail(f"required PowerShell interpreter is missing: {name}")
                 continue
-            interpreters.append((shell, "Desktop" if name == "powershell" else "Core"))
+            edition = self.powershell_edition(shell)
+            if edition is None:
+                if required:
+                    self.fail(f"cannot read the edition of required PowerShell interpreter: {shell}")
+                continue
+            by_edition.setdefault(edition, shell)
+        needed = {"both": ("Desktop", "Core"), "pwsh": ("Core",)}.get(required, ())
+        missing = [edition for edition in needed if edition not in by_edition]
+        if missing:
+            self.fail("required PowerShell edition is missing: " + ", ".join(missing))
+        interpreters = [(by_edition[edition], edition)
+                        for edition in ("Desktop", "Core") if edition in by_edition]
         if not interpreters:
             self.skipTest("PowerShell is not installed on this test host")
         return interpreters
 
     def test_required_powershell_interpreters_fail_when_missing(self):
         for required in ("both", "pwsh"):
-            with self.subTest(required=required), mock.patch.dict(
-                os.environ, {"CITADEL_REQUIRE_POWERSHELL": required}
-            ), mock.patch("shutil.which", return_value=None):
-                with self.assertRaisesRegex(AssertionError, "required PowerShell interpreter is missing"):
-                    self.powershell_interpreters()
+            with self.subTest(required=required), mock.patch(
+                "shutil.which", return_value=None
+            ):
+                with self.assertRaisesRegex(AssertionError, "required PowerShell edition is missing"):
+                    self.powershell_interpreters({"CITADEL_REQUIRE_POWERSHELL": required}, "nt")
+
+    def test_unset_selector_in_github_actions_still_requires_powershell(self):
+        actions = {"GITHUB_ACTIONS": "true"}
+        self.assertEqual(self.required_powershell(actions, "nt"), "both")
+        self.assertEqual(self.required_powershell(actions, "posix"), "pwsh")
+        self.assertEqual(self.required_powershell({}, "nt"), "")
+        self.assertEqual(self.required_powershell(
+            {"GITHUB_ACTIONS": "true", "CITADEL_REQUIRE_POWERSHELL": "pwsh"}, "nt"), "pwsh")
+        with self.assertRaisesRegex(AssertionError, "invalid CITADEL_REQUIRE_POWERSHELL"):
+            self.required_powershell({"CITADEL_REQUIRE_POWERSHELL": "Both"}, "nt")
+        for os_name, missing in (("nt", "Desktop, Core"), ("posix", "Core")):
+            with self.subTest(os_name=os_name), mock.patch("shutil.which", return_value=None):
+                with self.assertRaisesRegex(AssertionError, "edition is missing: " + missing):
+                    self.powershell_interpreters(actions, os_name)
+        with mock.patch("shutil.which", return_value=None):
+            with self.assertRaises(unittest.SkipTest):
+                self.powershell_interpreters({}, "posix")
+
+    def test_local_powershell_alias_is_identified_by_edition(self):
+        def which(name):
+            return f"/opt/bin/{name}"
+
+        # Both names resolve to PowerShell 7: one Core run, never a Desktop claim.
+        with mock.patch("shutil.which", side_effect=which), mock.patch.object(
+            self, "powershell_edition", return_value="Core"
+        ):
+            self.assertEqual(self.powershell_interpreters({}, "posix"),
+                             [("/opt/bin/powershell", "Core")])
+            with self.assertRaisesRegex(AssertionError, "edition is missing: Desktop"):
+                self.powershell_interpreters({"CITADEL_REQUIRE_POWERSHELL": "both"}, "nt")
+        with mock.patch("shutil.which", side_effect=which), mock.patch.object(
+            self, "powershell_edition",
+            side_effect=lambda shell: "Core" if shell.endswith("pwsh") else "Desktop",
+        ):
+            self.assertEqual(self.powershell_interpreters({"CITADEL_REQUIRE_POWERSHELL": "both"}, "nt"),
+                             [("/opt/bin/powershell", "Desktop"), ("/opt/bin/pwsh", "Core")])
+        with mock.patch("shutil.which", side_effect=which), mock.patch.object(
+            self, "powershell_edition", return_value=None
+        ):
+            with self.assertRaisesRegex(AssertionError, "cannot read the edition"):
+                self.powershell_interpreters({"CITADEL_REQUIRE_POWERSHELL": "pwsh"}, "posix")
+            with self.assertRaises(unittest.SkipTest):
+                self.powershell_interpreters({}, "posix")
 
     @staticmethod
     def powershell_edition_check(edition):
