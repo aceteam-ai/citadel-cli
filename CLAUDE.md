@@ -1309,7 +1309,10 @@ build and upload on every push, never behind a path filter. The Windows stage
 signs the app before it rebuilds the setup. Install and uninstall close a running
 app with `citadel-desktop.exe --quit`; the uninstaller removes a `CitadelDesktop`
 HKCU Run value only when it starts that installation's app, so app sign-in start
-must use that name. `scripts/test-windows-app-setup.ps1` covers this in CI.
+must use that name. The uninstaller's `un.RunValueStarts` decides whether the
+`CitadelWorker` Run value is this installation's: by the executable path it
+starts (quoting, case and slashes normalized), never by its arguments.
+`scripts/test-windows-app-setup.ps1` covers both in CI.
 
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
