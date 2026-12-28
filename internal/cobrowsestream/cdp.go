@@ -677,6 +677,125 @@ func (c *cdpClient) selectAt(m InputMessage) (map[string]any, error) {
 	return value, nil
 }
 
+// readSelection reads only the current, visible DOM selection. It never reads
+// the browser clipboard or an input value. Error codes are fixed so neither
+// logs nor audit can accidentally carry page text.
+func (c *cdpClient) readSelection() (string, string) {
+	if c.unsafeCapture.Load() || c.captureUnavailable.Load() {
+		return "", "unavailable"
+	}
+	const expr = `(function(){
+		const selection = window.getSelection();
+		if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return {error:"empty"};
+		const active = document.activeElement;
+		if (active && /^(INPUT|TEXTAREA)$/i.test(active.tagName)) return {error:"forbidden"};
+		const range = selection.getRangeAt(0);
+		if (range.startContainer.getRootNode() !== document ||
+			range.endContainer.getRootNode() !== document) return {error:"hidden"};
+		const text = selection.toString();
+		if (!text) return {error:"empty"};
+		if (text.length > 4096 || new TextEncoder().encode(text).length > 4096) return {error:"too_large"};
+		const visibleColor = color => {
+			if (color === "transparent") return false;
+			const match = /^(?:rgba?|color)\((.*)\)$/i.exec(color);
+			if (!match) return false;
+			const value = match[1];
+			const alpha = value.includes("/") ? value.split("/").pop().trim() :
+				value.split(",").length === 4 ? value.split(",")[3].trim() : "1";
+			return Number.isFinite(Number(alpha)) && Number(alpha) > 0;
+		};
+		const visible = (node, rects) => {
+			const element = node.parentElement;
+			if (!element || !rects.length) return false;
+			for (let el = element; el; el = el.parentElement) {
+				if (el.hidden || el.inert || el.getAttribute("aria-hidden") === "true" ||
+					/^(INPUT|TEXTAREA)$/i.test(el.tagName) || el.getAttribute("type") === "password") return false;
+				const style = getComputedStyle(el);
+				if (style.display === "none" || style.visibility !== "visible" ||
+					style.contentVisibility === "hidden" || Number(style.opacity) === 0 ||
+					style.clip !== "auto" || style.clipPath !== "none" ||
+					(style.webkitTextSecurity && style.webkitTextSecurity !== "none") ||
+					!visibleColor(style.color) || !visibleColor(style.webkitTextFillColor)) return false;
+				const bounds = el.getBoundingClientRect();
+				for (const r of rects) {
+					if (style.overflowX !== "visible" && (r.left < bounds.left || r.right > bounds.right)) return false;
+					if (style.overflowY !== "visible" && (r.top < bounds.top || r.bottom > bounds.bottom)) return false;
+				}
+			}
+			return rects.every(r => {
+				if (r.width <= 0 || r.height <= 0 || r.left < 0 || r.top < 0 ||
+					r.right > innerWidth || r.bottom > innerHeight) return false;
+				const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+				return hit && (hit === element || element.contains(hit) || hit.contains(element));
+			});
+		};
+		const root = range.commonAncestorContainer;
+		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+		let node = root.nodeType === Node.TEXT_NODE ? root : walker.nextNode();
+		let count = 0;
+		let visibleCount = 0;
+		for (; node; node = walker.nextNode()) {
+			if (!range.intersectsNode(node)) continue;
+			if (++count > 256) return {error:"too_complex"};
+			const slice = document.createRange();
+			slice.selectNodeContents(node);
+			if (slice.compareBoundaryPoints(Range.START_TO_START, range) < 0)
+				slice.setStart(range.startContainer, range.startOffset);
+			if (slice.compareBoundaryPoints(Range.END_TO_END, range) > 0)
+				slice.setEnd(range.endContainer, range.endOffset);
+			const rects = Array.from(slice.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+			if (!slice.toString().trim() && rects.length === 0) continue;
+			if (!visible(node, rects)) return {error:"hidden"};
+			visibleCount++;
+		}
+		return visibleCount ? {text} : {error:"hidden"};
+	})()`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	frameTree, err := c.command(ctx, "Page.getFrameTree", nil)
+	if err != nil {
+		return "", "unavailable"
+	}
+	tree, _ := frameTree["frameTree"].(map[string]any)
+	frame, _ := tree["frame"].(map[string]any)
+	frameID, _ := frame["id"].(string)
+	if frameID == "" {
+		return "", "unavailable"
+	}
+	world, err := c.command(ctx, "Page.createIsolatedWorld", map[string]any{"frameId": frameID, "worldName": "citadel-selection-read"})
+	if err != nil || world["executionContextId"] == nil {
+		return "", "unavailable"
+	}
+	res, err := c.command(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true, "contextId": world["executionContextId"]})
+	if c.unsafeCapture.Load() || c.captureUnavailable.Load() {
+		return "", "unavailable"
+	}
+	if err != nil || res["exceptionDetails"] != nil {
+		return "", "unavailable"
+	}
+	remote, ok := res["result"].(map[string]any)
+	if !ok {
+		return "", "unavailable"
+	}
+	value, ok := remote["value"].(map[string]any)
+	if !ok {
+		return "", "unavailable"
+	}
+	if code, ok := value["error"].(string); ok {
+		switch code {
+		case "empty", "forbidden", "hidden", "too_large", "too_complex":
+			return "", code
+		default:
+			return "", "unavailable"
+		}
+	}
+	text, ok := value["text"].(string)
+	if !ok || text == "" || len(text) > maxSelectionBytes {
+		return "", "too_large"
+	}
+	return text, ""
+}
+
 // mouseButton defaults an empty/unknown button to "none" so a bare mouseMoved
 // (no button) is valid CDP.
 func mouseButton(b string) string {
