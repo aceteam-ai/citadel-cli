@@ -81,6 +81,14 @@ type Permissions struct {
 	// sets it, since a workspace tenant must not lift their own limit.
 	WorkspaceUncappedDisk bool `yaml:"workspace_uncapped_disk,omitempty" json:"workspace_uncapped_disk,omitempty"`
 
+	// ShareCompute lets a setup-page PC (SetupPosture set) run the compute
+	// job types, embeddings and local inference, for AceTeam
+	// (citadel-cli#1932). Default off. Only the human at the PC turns it on:
+	// the setup page, the local viewer or `citadel permission share-compute`.
+	// No remote config path sets it. On a node without the posture it changes
+	// nothing.
+	ShareCompute bool `yaml:"share_compute,omitempty" json:"share_compute,omitempty"`
+
 	// CobrowsePublicOnly runs every remote (node-wide) co-browse session behind
 	// an egress guard that refuses loopback, private, link-local and mesh
 	// addresses, so a remote agent cannot reach this machine's home network

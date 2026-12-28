@@ -30,9 +30,12 @@ func (f *fakeNodePerms) hooks() *NodePermissionHooks {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.sets = append(f.sets, surface+"="+strconv.FormatBool(enabled))
-			if surface == SurfaceFiles {
+			switch surface {
+			case SurfaceFiles:
 				f.state.Files = enabled
-			} else {
+			case SurfaceCompute:
+				f.state.Compute = enabled
+			default:
 				f.state.Shell = enabled
 			}
 			return f.state, nil
@@ -208,6 +211,41 @@ func TestNodePermissionSetNeedsConfirmation(t *testing.T) {
 	var st NodePermissionState
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil || !st.Available || st.Shell || !st.PublicOnly {
 		t.Fatalf("state: %+v %v", st, err)
+	}
+}
+
+// TestNodePermissionComputeNeedsSecondConfirmation (citadel-cli#1932): sharing
+// compute needs "confirm_compute": true on both pages; turning it off does not.
+func TestNodePermissionComputeNeedsSecondConfirmation(t *testing.T) {
+	for _, setup := range []bool{false, true} {
+		srv, fake, base := newPermsServer(t, setup)
+		good := map[string]string{"Origin": base, csrfHeader: srv.bearer, "Content-Type": "application/json"}
+		for _, body := range []string{
+			`{"confirm":true,"surface":"compute","enabled":true}`,
+			`{"confirm":true,"surface":"compute","enabled":true,"confirm_compute":false}`,
+			`{"confirm":true,"surface":"compute","enabled":true,"confirm_shell":true}`,
+		} {
+			if r := permsRequest(t, srv, base, "POST", body, good, true); r.StatusCode == http.StatusOK {
+				t.Errorf("setup=%v: %s accepted", setup, body)
+			}
+		}
+		if got := fake.calls(); len(got) != 0 {
+			t.Fatalf("setup=%v: a refused request changed a permission: %v", setup, got)
+		}
+		if r := permsRequest(t, srv, base, "POST", `{"confirm":true,"surface":"compute","enabled":true,"confirm_compute":true}`, good, true); r.StatusCode != http.StatusOK {
+			t.Fatalf("setup=%v: compute with both confirmations: %d", setup, r.StatusCode)
+		}
+		var st NodePermissionState
+		resp := permsRequest(t, srv, base, "GET", "", good, true)
+		if err := json.NewDecoder(resp.Body).Decode(&st); err != nil || !st.Compute || st.Shell {
+			t.Fatalf("setup=%v: state %+v %v", setup, st, err)
+		}
+		if r := permsRequest(t, srv, base, "POST", `{"confirm":true,"surface":"compute","enabled":false}`, good, true); r.StatusCode != http.StatusOK {
+			t.Fatalf("setup=%v: compute off: %d", setup, r.StatusCode)
+		}
+		if got := fake.calls(); strings.Join(got, ",") != "compute=true,compute=false" {
+			t.Fatalf("setup=%v: calls %v", setup, got)
+		}
 	}
 }
 

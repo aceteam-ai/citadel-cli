@@ -858,6 +858,14 @@ files|shell`): strict load, never a rewrite from defaults, one `[permission]
 audit` log line per change. Both pages serve it at `/api/node-permissions`
 (`localviewer.NodePermissionHooks`, behind the guard, cookie and bearer); Shell
 on needs `confirm_shell` and still fails closed without a passcode.
+The same writer owns the share-compute grant (`Permissions.ShareCompute`,
+surface `compute`, `citadel permission share-compute`, on needs
+`confirm_compute`, #1932): default off, reset by `writeSetupPosture`, kept from
+disk by `savePermissionsChecked`, and set by no remote path.
+`worker.setupPostureComputeJobTypes` decides which job types it admits under
+the posture, read live per job through `worker.SetShareComputeSource`; a
+refused one gets `ReasonShareComputeOff`. A job already running is not stopped
+by a revocation.
 `TestNodePermissionGrantHasNoMCPPath` pins which files may call the grant, and
 `TestEnrolledBridgeCannotGrantOnAPosturePC` drives the enrolled bridge's backend
 fallthrough into the refusal. `cmd.disconnectThisPC` (page and `citadel local
