@@ -278,6 +278,17 @@ must pass the local image-config check after pulling. Contract and sandbox label
 remain mandatory. Tests in `cobrowse_container_platform_test.go` execute a fake
 `ContainerEngine` process, not a real engine or registry.
 
+`platform.BrowserRuntimeSnapshot` owns the heartbeat `browser_runtime` block
+(citadel-cli#1766, first slice of C8): `browserRuntimeState` maps the runner's
+discovery health check (never a pull) to a closed state set, and the slot counts
+are the node-wide session manager's. `status.Collector` derives the `browser`
+capability tag from the same read on every collection (`withTag`, which never
+writes into the cached capabilities), so the tag is never advertised without a
+`ready` block. It names no queue. `meeting` is still the module or host-stack
+signal: deriving it from the runtime waits until meetings run on per-session
+containers (C6). Tests: `internal/platform/browser_runtime_status_test.go`,
+`internal/status/browser_runtime_test.go`.
+
 The explicit `citadel appliance apply` command (citadel-cli#1890) reuses
 `writeSetupPosture`, with the closed `appliance` audit source, and the existing
 atomic config/update owners. It saves `browser_appliance`, `browser_slots` and
