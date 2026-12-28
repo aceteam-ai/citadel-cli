@@ -50,8 +50,11 @@ draft; publication remains a third, explicit human decision.
    `~/.config/citadel-release/stage-a-attestation-ed25519.pem` on the Mac.
    The release machine pins its matching public key at
    `~/.config/citadel-release/stage-a-attestation-ed25519.pub.pem`, outside
-   the repository. Neither key may be an updater-trusted release key. The
-   private file must be regular and accessible only to its owner. Provision
+   the repository. Neither key may be an updater-trusted release key. Each
+   file must be a regular file (not a symlink) owned by the user running the
+   command; the private file must be accessible only to that user and the
+   public file must not be writable by group or others. Each is opened once
+   and judged on the open file (`releasesign.readKeyFile`). Provision
    these files manually until the setup helper lands; the release command
    does not create keys.
 5. On the release machine, pin the expected 10-character Apple team ID in
@@ -77,9 +80,11 @@ scripts/stage-a-preflight.sh --profile alternate-profile
 It checks the selected keychain's owner and unlock state, its one valid
 Developer ID Application identity, signing and verification of a temporary
 copy of a system binary, a read-only notary history query, GitHub release-read
-access and the local Go version against `go.mod` with automatic toolchain
-download disabled. It removes the temporary copy and never selects or changes
-a draft release. Each failure reports a fixed reason without tool output.
+access, the local Go version against `go.mod` with automatic toolchain
+download disabled, and that the stage A attestation private key loads
+(`releasesign check-attest-key`, which prints only the key id). It removes
+the temporary copy and never selects or changes a draft release. Each failure
+reports a fixed reason without tool output.
 The Apple-only path also takes a fixed per-user stage A lock before it can
 make a network write; a concurrent manual or agent run refuses without
 touching the draft.
@@ -89,25 +94,34 @@ scripts/notarize-draft.sh vX.Y.Z --apple-only
 scripts/notarize-draft.sh vX.Y.Z --apple-only --profile alternate-profile
 ```
 
-The command checks the CI receipt and all six original archive digests before
-opening the Darwin archives. It signs each `citadel` Mach-O with hardened
-runtime and a timestamp, verifies the code signature, submits a temporary ZIP
+Release note: the Apple-only path selects the configured signing keychain;
+`notarytool` finds its stored profile through the user's default keychain
+search list. The path creates an attestation, holds a per-user stage A lock,
+and checks the attestation key before submitting assets to Apple.
+
+The command checks the CI receipt and all original asset digests before
+opening the Darwin archives, and checks the attestation private key before
+any notary submission, so a missing or invalid key refuses before Apple sees
+the archives. The key check and the attestation run Go with
+`GOTOOLCHAIN=local`. It signs each `citadel` Mach-O with hardened runtime and a
+timestamp, verifies the code signature, submits a temporary ZIP
 to `notarytool` using the stored profile, requires `Accepted`, and rechecks with
 `codesign --verify --strict --verbose=2`. For the bare CLI it then requires
 `codesign --verify --strict -R=notarized --check-notarization`, following
 [Apple's guidance for non-app code](https://developer.apple.com/forums/thread/130560).
 This performs an online ticket lookup and refuses if unavailable or unsuccessful.
 Neither `spctl` nor `syspolicy_check` app assessment is used for bare executables,
-and the script never attempts to staple them. It repacks both tarballs and replaces **only those
-two Darwin assets**, adding `macos-stage-a.json` and its detached attestation
+and the script never attempts to staple them. It repacks both tarballs, signs
+and staples both macOS apps and DMGs, then replaces the four Darwin assets,
+adding `macos-stage-a.json` and its detached attestation
 signature `macos-stage-a.json.sig` in the same upload. The original `checksums.txt`,
-other four archives and CI receipt remain unchanged. The old checksum manifest
+other assets and CI receipt remain unchanged. The old checksum manifest
 is intentionally not valid for the transformed Darwin assets until Stage B.
 The Mac reads only the separate stage A attestation key. It never reads the
 offline release key or creates a manifest signature.
 
-The bounded version-2 receipt binds the release ID, tag and CI source commit,
-all six original digests, both new Darwin archive/binary digests, the signing
+The bounded version-3 receipt binds the release ID, tag and CI source commit,
+the original digests, the new Darwin archive, binary and DMG digests, the signing
 team ID, accepted notary submission IDs and successful strict code-signature and
 notarization-requirement checks (`codesign_notarization_verified=true`). Older
 version-1 assessment receipts refuse; operators must reconcile any existing draft
@@ -129,19 +143,22 @@ and each can only stop work:
 
 1. The `enabled` flag file in the state directory. Remove it to stop the agent.
 2. Any open issue in the repository labelled `release-hold`.
-3. The agent's own lock (separate from the stage A lock the child takes).
-4. Selection: exactly one draft whose tag is a stable `vX.Y.Z` above every
+3. The release-script pin (`release-scripts.pin`) must match the local agent
+   checkout. The clone is checked against the same pin before any cloned script
+   runs. The pin includes the agent, release scripts, `scripts/releasesign` and
+   `internal/releasesig`.
+4. The agent's own lock (separate from the stage A lock the child takes).
+5. Selection: exactly one draft whose tag is a stable `vX.Y.Z` above every
    published release, with one CI receipt matching the draft target, the full
-   CI asset set and no stage A or manifest signature asset. More than one
-   such draft, or any malformed or partial draft, refuses.
-5. The ledger (`ledger.json`): a release ID with an entry is never tried again.
+   CI asset set, including both unsigned DMGs, and no completed-stage receipt
+   or stage B asset.
+   More than one such draft, or any malformed or partial draft, refuses.
+6. The ledger (`ledger.json`): a release ID with an entry is never tried again.
    The entry is written before stage A starts; remove it by hand to allow a retry.
-6. The release-script pin (`release-scripts.pin`): the digest that
-   `scripts/stage_a_agent.py pin-digest <checkout>` prints for the reviewed
-   release scripts. A fresh clone of `origin/release/vX.Y.Z` with a different
-   digest refuses before any of its scripts run. The pin covers the Python and
-   shell release scripts, `scripts/releasesign` and `internal/releasesig`; other
-   packages compiled by `go run ./scripts/releasesign` rely on branch protection.
+
+The pin is the digest that `scripts/stage_a_agent.py pin-digest <checkout>`
+prints for the reviewed tree. Other packages compiled by
+`go run ./scripts/releasesign` rely on branch protection.
 
 It then runs the preflight and the Apple-only command from that clone with a
 scrubbed environment (`GOTOOLCHAIN=local`), records the outcome and removes the

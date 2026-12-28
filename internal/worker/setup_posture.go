@@ -65,7 +65,44 @@ var setupPostureAllowedJobTypes = map[string]struct{}{
 	JobTypeFileSemanticSearch:   {},
 }
 
-var setupPostureSource atomic.Pointer[func() bool]
+// setupPostureComputeJobTypes run on a setup-page PC only while the human at
+// the PC has granted compute sharing (citadel-cli#1932). The grant is read
+// live at every job and defaults to off, and no remote config path sets it.
+// They use the PC's CPU or GPU through a local engine; they read no file and
+// run no command. Every other inference or engine-management type stays
+// refused.
+var setupPostureComputeJobTypes = map[string]struct{}{
+	JobTypeEmbedding:    {},
+	JobTypeLLMInference: {},
+}
+
+// ReasonShareComputeOff refuses a compute job on a setup-page PC whose human
+// has not granted compute sharing, or has revoked it.
+const ReasonShareComputeOff = "share_compute_off"
+
+const shareComputeRefusalMessage = "this PC was connected to AceTeam from its setup page and does not share its compute; " +
+	"a person at this PC can turn on compute sharing on its setup page"
+
+var (
+	setupPostureSource atomic.Pointer[func() bool]
+	shareComputeSource atomic.Pointer[func() bool]
+)
+
+// SetShareComputeSource installs the live share-compute grant reader. cmd
+// installs it beside the posture source. Nil (the default) reads as not
+// granted, so compute jobs stay refused on a posture PC.
+func SetShareComputeSource(f func() bool) {
+	if f == nil {
+		shareComputeSource.Store(nil)
+		return
+	}
+	shareComputeSource.Store(&f)
+}
+
+func shareComputeGranted() bool {
+	src := shareComputeSource.Load()
+	return src != nil && (*src)()
+}
 
 // SetSetupPostureSource installs the live posture reader. cmd installs it in
 // an init(), so both worker entry points (citadel work and the control center)
@@ -86,6 +123,12 @@ func setupPostureRefusal(jobType string) error {
 	src := setupPostureSource.Load()
 	if src == nil || !(*src)() {
 		return nil
+	}
+	if _, compute := setupPostureComputeJobTypes[jobType]; compute {
+		if shareComputeGranted() {
+			return nil
+		}
+		return setupPostureError{&jobs.ShellRefusal{Reason: ReasonShareComputeOff, Message: shareComputeRefusalMessage}}
 	}
 	return setupPostureError{&jobs.ShellRefusal{Reason: ReasonSetupPosture, Message: setupPostureRefusalMessage}}
 }

@@ -202,6 +202,12 @@ func TestCIStatusProjectionThermalPause(t *testing.T) {
 	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"thermal","reading":"cpu 88C","since":"2026-12-20T01:00:00Z"}]`) {
 		t.Fatalf("wire: %s", b)
 	}
+	// The idle guard reports only that the user is there: no time at all.
+	snap.PauseReasons = []cirunner.PauseReason{{Guard: cirunner.GuardOwnerActive, Reading: cirunner.OwnerReadingActive}}
+	b, _ = json.Marshal(ciStatusFrom(snap))
+	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"owner_active","reading":"active"}]`) {
+		t.Fatalf("owner_active wire: %s", b)
+	}
 }
 
 func TestHottestGPUCelsius(t *testing.T) {
@@ -251,5 +257,31 @@ func TestCIRunnerCommandSkipsStartupHooks(t *testing.T) {
 	other, _, _ := rootCmd.Find([]string{"status"})
 	if isCIRunnerCommand(other) {
 		t.Fatal("unrelated command exempted")
+	}
+}
+
+func TestCIRoleSupportedPlatforms(t *testing.T) {
+	for goos, want := range map[string]bool{"linux": true, "windows": true, "darwin": false, "freebsd": false} {
+		if got := ciRoleSupported(goos); got != want {
+			t.Errorf("ciRoleSupported(%q) = %v, want %v", goos, got, want)
+		}
+	}
+}
+
+// TestCIFirewallApplyHostOnLinkFlag: the flag the Windows host passes through
+// wsl.exe exists, is hidden, and a malformed or unprivileged set is refused
+// before anything is written.
+func TestCIFirewallApplyHostOnLinkFlag(t *testing.T) {
+	f := ciRunnerFirewallApplyCmd.Flags().Lookup("host-onlink")
+	if f == nil || !f.Hidden {
+		t.Fatalf("host-onlink flag = %+v", f)
+	}
+	if os.Geteuid() != 0 {
+		if err := setCIHostOnLink("203.0.113.0/24"); err == nil {
+			t.Fatal("a non-root caller persisted host prefixes")
+		}
+	}
+	if err := setCIHostOnLink("203.0.113.1/24"); err == nil {
+		t.Fatal("an unmasked prefix was accepted")
 	}
 }

@@ -479,12 +479,29 @@ func (h *MeetingJoinHandler) selectMedia(p meetingJoinParams) MeetingMedia {
 	return h.defaultSelectMedia(p)
 }
 
-// defaultSelectMedia picks the containerized meeting module when it is healthy on
-// this node, else the in-process host stack (backwards compat: pre-provisioned
-// host-stack nodes keep working). The container is preferred because its /health
+// defaultSelectMedia picks, in order: a browser-runtime container of this
+// meeting's own when the runtime is ready (citadel-cli#1764), the shared
+// containerized meeting module when it is healthy on this node, else the
+// in-process host stack (backwards compat: pre-provisioned host-stack nodes keep
+// working). The shared module is preferred over the host because its /health
 // is a stronger signal (it proves non-silent audio capture via the canary tone)
 // and it needs no host chrome/pulse/Xvfb/ffmpeg.
 func (h *MeetingJoinHandler) defaultSelectMedia(p meetingJoinParams) MeetingMedia {
+	if meetingsDir, ok := h.sessionContainerMeetingsDir(); ok {
+		launch := h.launchSession
+		if launch == nil {
+			launch = launchPlatformMeetingSession
+		}
+		return newSessionContainerMedia(
+			"meeting",
+			p.MeetingID,
+			meetingsDir,
+			meetingWavRelPath(p.MeetingID),
+			meetingWavPath(h.WorkspaceDir, p.MeetingID),
+			p.mediaLifetime(),
+			launch,
+		)
+	}
 	if h.containerMediaHealthy() {
 		return newContainerMedia(
 			p.MeetingID,
@@ -494,6 +511,28 @@ func (h *MeetingJoinHandler) defaultSelectMedia(p meetingJoinParams) MeetingMedi
 		)
 	}
 	return newHostMedia(p.MeetingID, h.ProfileDir, meetingWavPath(h.WorkspaceDir, p.MeetingID))
+}
+
+// sessionContainerMeetingsDir reports whether this meeting can run in its own
+// browser-runtime container, and the absolute host meetings dir the container
+// mounts (created owner-only when absent). Any failure keeps the older backends.
+func (h *MeetingJoinHandler) sessionContainerMeetingsDir() (string, bool) {
+	ready := h.sessionRuntimeReady
+	if ready == nil {
+		ready = platform.MeetingSessionRuntimeReady
+	}
+	if ready() != nil || h.WorkspaceDir == "" {
+		return "", false
+	}
+	ws, err := filepath.Abs(h.WorkspaceDir)
+	if err != nil {
+		return "", false
+	}
+	dir := filepath.Join(ws, "meetings")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", false
+	}
+	return dir, true
 }
 
 // containerMediaHealthy reports whether the containerized meeting module is up
@@ -576,10 +615,18 @@ type MeetingJoinHandler struct {
 	backupCreds func() (baseURL, token string)
 	// runDockerExec / backupHTTPClient / diskPressureFn are test seams; nil uses
 	// the real docker-exec, HTTP, and gopsutil implementations respectively.
-	// runDockerExec receives the full `docker` argv (i.e. args[0] == "exec").
+	// runDockerExec receives the full engine argv: "exec" into the shared
+	// module, or "run" for the per-session runtime image.
 	runDockerExec    func(ctx context.Context, args ...string) ([]byte, error)
 	backupHTTPClient *http.Client
 	diskPressureFn   func(dir string) bool
+
+	// sessionRuntimeReady / launchSession / transcodeArgs are the per-session
+	// container seams (citadel-cli#1764); nil uses the platform's
+	// browser-runtime container runner.
+	sessionRuntimeReady func() error
+	launchSession       meetingSessionLauncher
+	transcodeArgs       func(meetingsDir, in, out string, bitrateKbps int) ([]string, error)
 }
 
 func (h *MeetingJoinHandler) meetingNow() time.Time {
@@ -847,7 +894,7 @@ func (h *MeetingJoinHandler) Execute(ctx JobContext, job *nexus.Job) (result []b
 	// backing up.
 	backupCtx := ctx
 	backupCtx.Ctx = transcriptionCtx
-	h.backupAndPrune(backupCtx, job, p, recordedPath)
+	h.backupAndPrune(backupCtx, job, p, recordedPath, transcodeTargetFor(media))
 
 	if recorderErr != nil {
 		// end_reason "cancelled" (citadel#488) means the job's context was

@@ -79,6 +79,9 @@ type doctorReport struct {
 	browserReadiness    []browserReadinessCheck
 	webUINotice         string
 	meshChat            *meshChatDoctorStatus
+	// localFlowCleanup lists pending local-flow-run container cleanup markers.
+	// Informational: it does not affect the exit code.
+	localFlowCleanup []string
 	// hardwareTarget is the node's detected per-hardware target
 	// (citadel-cli#1367). hardwareTargetKnown is false when the NVIDIA probe
 	// was inconclusive and the NVIDIA default was assumed.
@@ -188,6 +191,9 @@ func runDoctorChecks() doctorReport {
 	r.updateDiagnostics, r.updateDiagnosisNote = currentManagedUpdateDiagnostics()
 	r.browserReadiness = cobrowseReadiness(nodePermissionsDir(), productionBrowserReadinessProbes())
 	r.meshChat = currentMeshChatDoctor()
+	if dir, err := liveLocalFlowDeps().stateDir(); err == nil {
+		r.localFlowCleanup = localFlowCleanupDoctorWarnings(dir)
+	}
 	if resolveNodeDirOverride() == "" {
 		if state, err := apps.LoadState(); err == nil {
 			if _, installed := state.Get("ollama-webui"); installed {
@@ -406,6 +412,13 @@ func renderDoctorReport(w io.Writer, r doctorReport) {
 	}
 
 	renderMeshChatDoctor(w, r.meshChat)
+
+	if len(r.localFlowCleanup) > 0 {
+		headerColor.Fprintln(w, "\nLOCAL FLOW CLEANUP")
+		for _, warning := range r.localFlowCleanup {
+			fmt.Fprintf(w, "  %s %s\n", warnColor.Sprint("[WARN]"), warning)
+		}
+	}
 
 	headerColor.Fprintln(w, "\nWORKER UPDATE INSTALL")
 	fmt.Fprintln(w, "  (informational: privilege-separated installs are supported; effective permissions require the worker's own preflight)")

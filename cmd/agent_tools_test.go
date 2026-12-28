@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -12,13 +13,127 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/redisapi"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
 )
+
+func TestControlResubscribeRequiresRestartAfterIdentityChange(t *testing.T) {
+	const orgID = "fixture-org"
+	oldQueue := nodeQueueName(orgID, "1001")
+	firstPoll := make(chan struct{})
+	releaseFirstPoll := make(chan struct{})
+	laterPoll := make(chan struct{}, 1)
+	var polls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/fabric/redis/ping":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/fabric/redis/jobs/consume":
+			if polls.Add(1) == 1 {
+				close(firstPoll)
+				select {
+				case <-r.Context().Done():
+				case <-releaseFirstPoll:
+				}
+				return
+			}
+			select {
+			case laterPoll <- struct{}{}:
+			default:
+			}
+			_ = json.NewEncoder(w).Encode(redisapi.ConsumeResponse{Messages: []redisapi.StreamMessage{{
+				ID: "1-0", Data: redisapi.StreamMessageData{JobID: "after-change", Type: "SHELL_COMMAND", Payload: `{"command":"true"}`},
+			}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	source := worker.NewAPISource(worker.APISourceConfig{
+		BaseURL:     server.URL,
+		Token:       "synthetic-token",
+		PinnedQueue: oldQueue,
+		QueueNames:  []string{oldQueue},
+		BlockMs:     10000,
+		LogFn:       func(string, string) {},
+	})
+	state := worker.NewWorkerState()
+	state.SetQueues(source.QueueNames())
+	state.SetPerNodeQueue(oldQueue)
+	fence := &agentIntakeFence{}
+	runner := worker.NewRunner(source, nil, worker.RunnerConfig{
+		WorkerID: "fixture-worker", NodeID: "1001", State: state, ActivityFn: func(string, string) {},
+	})
+	fence.attach(runner)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	t.Cleanup(func() {
+		close(releaseFirstPoll)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("runner did not stop")
+		}
+		server.Close()
+	})
+	select {
+	case <-firstPoll:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control worker did not start polling its pinned queue")
+	}
+	previous := getResubscribeNodeID
+	getResubscribeNodeID = func(context.Context) string { return "2002" }
+	t.Cleanup(func() { getResubscribeNodeID = previous })
+
+	result, err := buildAgentProviders(context.Background(), agentProviderDeps{
+		state:           state,
+		source:          source,
+		intakeFence:     fence,
+		headscaleNodeID: "1001",
+		role:            config.WorkerRoleControl,
+		deviceConfig:    &DeviceConfig{OrgID: orgID},
+	}).Resubscribe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := result.(map[string]any)
+	if !ok || got["ok"] != false || got["restart_required"] != true {
+		t.Fatalf("resubscribe result = %#v, want restart required", result)
+	}
+	if !runner.IsDraining() {
+		t.Fatal("worker kept consuming its former node queue")
+	}
+	if snapshot := state.Snapshot(); snapshot.PerNodeQueue != "" || len(snapshot.Queues) != 0 {
+		t.Fatalf("drained worker still advertises active queues: %+v", snapshot)
+	}
+	// A later consume would receive a job for the former identity. The drain
+	// must cancel the active poll and prevent another request or claim.
+	select {
+	case <-laterPoll:
+		t.Fatal("worker polled and could claim a job after identity changed")
+	case <-time.After(250 * time.Millisecond):
+	}
+	if got := polls.Load(); got != 1 || runner.ActiveJobs() != 0 {
+		t.Fatalf("worker kept claiming after identity change: polls=%d active=%d", got, runner.ActiveJobs())
+	}
+}
+
+func TestAgentIntakeFenceStopsRunnerAttachedAfterMismatch(t *testing.T) {
+	fence := &agentIntakeFence{}
+	fence.stop()
+	runner := worker.NewRunner(nil, nil, worker.RunnerConfig{})
+	fence.attach(runner)
+	if !runner.IsDraining() {
+		t.Fatal("runner attached after an identity change was not drained")
+	}
+}
 
 func TestAgentDoctorHealthy(t *testing.T) {
 	s := worker.NewWorkerState()

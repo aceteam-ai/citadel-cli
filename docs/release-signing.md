@@ -65,6 +65,15 @@ by `release_draft.release_branch`. A release spans hours (draft build, Windows
 stage, canary, Apple stage, publication), so no stage reads `main`: main keeps
 moving and cannot make an in-flight draft unsignable.
 
+The canary is `scripts/release-canary.sh vX.Y.Z <ssh-target>` (#2751): it
+installs the draft's checksum-verified linux binary on a test node with a
+timestamped backup, restarts the one active worker unit (refusing when it
+cannot tell which) and prints PASS or FAIL for version, consuming, loopback or
+mesh listeners, a post-quantum peer handshake and new worker log errors. The
+report holds counts and fixed words only, so it can go into the bump PR.
+`--rollback <ssh-target>` restores the backup. `release_canary.evaluate` owns
+the verdicts; `scripts/test_release_canary.py` pins them on recorded fixtures.
+
 0. **Cut.** From any checkout:
 
    ```bash
@@ -150,6 +159,12 @@ moving and cannot make an in-flight draft unsignable.
    a copy, but the signer requires equality with the successful workflow log.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
+   `scripts/release.sh --draft-status` is read-only: it lists each draft with
+   its stage (`unsigned`, `stage_a_done` or `signed`, from uploaded asset names)
+   and age, and exits 2 when an `unsigned` draft is two hours old or its age
+   cannot be read (`release_draft.draft_status`). The release operator's loop
+   runs it and alerts on exit 2; it runs on the release side so the alert still
+   fires when the Mac is down.
 4. Complete the separate Apple-only Stage A and the Windows stage described
    below. On the operator's offline-key release machine, with a clean
    checkout of fresh `origin/release/vX.Y.Z` and authenticated GitHub CLI, use the receipt digests

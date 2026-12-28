@@ -166,6 +166,32 @@ func waitFor(t testing.TB, limit time.Duration, what string, ok func() bool) {
 	}
 }
 
+// waitTailerAtEOF waits until the file source has published a cursor at the
+// current end of the log. A runner reports StateRunning before its tailer has
+// opened the file, and a tailer with no checkpoint starts at EOF, so a line
+// appended before this cursor appears can be skipped as GapStartedAtEOF
+// (#2469). Waiting on the cursor, not on the clock, is what makes the next
+// append new data. The file must exist with no lines appended since start.
+func waitTailerAtEOF(t testing.TB, dir, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino, ok := fileInode(info)
+	if !ok {
+		t.Fatal("log inode unavailable")
+	}
+	waitFor(t, 10*time.Second, "tailer cursor at end of log", func() bool {
+		s, err := RequestStatus(dir)
+		if err != nil || len(s.Streams) != 1 || len(s.Streams[0].Sources) == 0 {
+			return false
+		}
+		r := s.Streams[0].Sources[0].Resume
+		return r != nil && r.Path == path && r.Inode == ino && r.Offset == info.Size()
+	})
+}
+
 func appendLines(t testing.TB, path string, lines ...string) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)

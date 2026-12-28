@@ -37,6 +37,9 @@ class FakeRunner(release.Runner):
         if argv[:2] == ['go', 'version']:
             assert env['GOTOOLCHAIN'] == 'local'
             return self.go_version
+        if argv[:4] == ['go', 'run', './scripts/releasesign', 'check-attest-key']:
+            assert env['GOTOOLCHAIN'] == 'local'
+            return 'stage A attestation key ok: key_id=synthetic\n'
         if argv[:2] in (['codesign', '--force'], ['codesign', '--verify'],
                         ['xcrun', 'notarytool']):
             return ''
@@ -98,6 +101,7 @@ class StageAPreflightTests(unittest.TestCase):
         self.assertIn(('xcrun', 'notarytool', 'history', '--keychain-profile',
                        'citadel-notary'), commands)
         self.assertIn(('api', 'releases?per_page=1'), commands)
+        self.assertIn(('go', 'run', './scripts/releasesign', 'check-attest-key'), commands)
         sign = next(command for command in commands if command[:2] == ('codesign', '--force'))
         self.assertEqual(sign[sign.index('--keychain') + 1],
                          str(self.root / 'login.keychain-db'))
@@ -130,6 +134,7 @@ class StageAPreflightTests(unittest.TestCase):
              '--keychain-profile citadel-notary` to see the cause'),
             (('api', 'releases?per_page=1'), 'GitHub release read failed'),
             (('go', 'version'), 'Go toolchain does not satisfy go.mod'),
+            (('go', 'run'), 'stage A attestation private key is unavailable or invalid'),
         )
         for failure, expected in cases:
             with self.subTest(failure=failure):

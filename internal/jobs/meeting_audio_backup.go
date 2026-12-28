@@ -11,7 +11,11 @@
 //     running meeting container (`docker exec citadel-meeting ffmpeg …`). The
 //     meeting module ships ffmpeg+libopus, so this needs no host ffmpeg (not
 //     guaranteed on arbitrary nodes) and no meeting-service image change — the
-//     same pattern as ollama_pull.go's `docker exec citadel-ollama`.
+//     same pattern as ollama_pull.go's `docker exec citadel-ollama`. A meeting
+//     that ran in its own browser-runtime container (citadel-cli#1764) has no
+//     container left to exec into by then, so ffmpeg runs in a one-shot,
+//     networkless container from the same pinned image instead
+//     (transcodeEngineArgs, browserruntime.TranscodeSpec).
 //  2. Upload the Opus bytes to the backend contract from aceteam #6088:
 //     POST {base}/api/meetings/{meeting_id}/audio with a Bearer device key and
 //     Content-Type audio/ogg;codecs=opus. The job's meeting_id IS the
@@ -32,12 +36,14 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/platformhttp"
 )
 
@@ -142,11 +148,54 @@ func backupExecUIDGID() (int, int) {
 	return os.Getuid(), os.Getgid()
 }
 
+// transcodeTarget says where the backup's ffmpeg runs.
+type transcodeTarget int
+
+const (
+	// transcodeInSharedModule execs ffmpeg in the running shared meeting
+	// module (meetingContainerName).
+	transcodeInSharedModule transcodeTarget = iota
+	// transcodeInRuntimeImage runs ffmpeg in a one-shot container from the
+	// pinned browser-runtime image (citadel-cli#1764): a per-session meeting
+	// container is already removed when the backup runs.
+	transcodeInRuntimeImage
+)
+
+// transcodeTargetFor picks the transcode target that matches the media the
+// meeting ran on.
+func transcodeTargetFor(media MeetingMedia) transcodeTarget {
+	if cm, ok := media.(*containerMedia); ok && cm.perSession() {
+		return transcodeInRuntimeImage
+	}
+	return transcodeInSharedModule
+}
+
+// transcodeEngineArgs returns the container-engine argv that writes the
+// meeting's Opus next to its WAV under the workspace meetings dir.
+func (h *MeetingJoinHandler) transcodeEngineArgs(p meetingJoinParams, where transcodeTarget) ([]string, error) {
+	if where == transcodeInSharedModule {
+		wavContainer := path.Join(meetingContainerWorkspaceMount, meetingWavRelPath(p.MeetingID))
+		opusContainer := path.Join(meetingContainerWorkspaceMount, meetingOpusRelPath(p.MeetingID))
+		uid, gid := backupExecUIDGID()
+		return transcodeDockerArgs(meetingContainerName, wavContainer, opusContainer, meetingAudioBitrateKbps, uid, gid), nil
+	}
+	ws, err := filepath.Abs(h.WorkspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	build := h.transcodeArgs
+	if build == nil {
+		build = platform.MeetingTranscodeArgs
+	}
+	name := sanitizeMeetingFilename(p.MeetingID)
+	return build(filepath.Join(ws, "meetings"), name+".wav", name+".opus", meetingAudioBitrateKbps)
+}
+
 // backupAndPrune is the best-effort post-recording step: upload an Opus backup
 // (when enabled) and then run the retention sweep. It NEVER returns an error and
 // never touches the meeting result — the transcript is the source of truth; the
 // backup and prune are bonuses that must not regress the meeting job.
-func (h *MeetingJoinHandler) backupAndPrune(ctx JobContext, job *nexus.Job, p meetingJoinParams, recordedWavPath string) {
+func (h *MeetingJoinHandler) backupAndPrune(ctx JobContext, job *nexus.Job, p meetingJoinParams, recordedWavPath string, where transcodeTarget) {
 	maxAge := h.AudioRetentionAge
 	if maxAge <= 0 {
 		maxAge = defaultBackupRetentionAge
@@ -154,7 +203,7 @@ func (h *MeetingJoinHandler) backupAndPrune(ctx JobContext, job *nexus.Job, p me
 
 	uploadConfirmed := false
 	if h.AudioBackupEnabled {
-		uploadConfirmed = h.uploadAudioBackup(ctx, job, p)
+		uploadConfirmed = h.uploadAudioBackup(ctx, job, p, where)
 	}
 
 	// Protect the just-recorded WAV from the disk-pressure branch. Its age is ~0
@@ -172,14 +221,15 @@ func (h *MeetingJoinHandler) backupAndPrune(ctx JobContext, job *nexus.Job, p me
 // confirmed the upload (HTTP 201). Every failure logs and returns false — the
 // caller keeps the local WAV (and the retention sweep later prunes any stray
 // .opus from a failed upload).
-func (h *MeetingJoinHandler) uploadAudioBackup(ctx JobContext, job *nexus.Job, p meetingJoinParams) bool {
-	wavContainer := path.Join(meetingContainerWorkspaceMount, meetingWavRelPath(p.MeetingID))
-	opusContainer := path.Join(meetingContainerWorkspaceMount, meetingOpusRelPath(p.MeetingID))
+func (h *MeetingJoinHandler) uploadAudioBackup(ctx JobContext, job *nexus.Job, p meetingJoinParams, where transcodeTarget) bool {
 	opusHost := meetingOpusPath(h.WorkspaceDir, p.MeetingID)
 
-	// 1) Transcode WAV -> Opus in the meeting container (no host ffmpeg needed).
-	uid, gid := backupExecUIDGID()
-	args := transcodeDockerArgs(meetingContainerName, wavContainer, opusContainer, meetingAudioBitrateKbps, uid, gid)
+	// 1) Transcode WAV -> Opus with the image's ffmpeg (no host ffmpeg needed).
+	args, err := h.transcodeEngineArgs(p, where)
+	if err != nil {
+		ctx.Log("warn", "     - [Job %s] audio backup transcode skipped (non-fatal): %v", job.ID, err)
+		return false
+	}
 	run := h.runDockerExec
 	if run == nil {
 		run = runDockerExecReal

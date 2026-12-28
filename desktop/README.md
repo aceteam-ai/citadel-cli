@@ -151,6 +151,21 @@ From the repository root, `./build-dmg.sh` is a compatibility dispatcher to that
 
 The two artifacts remain separate. Universal binaries and mixed-architecture bundles are rejected. Both entrypoints intentionally pass `--no-sign`; their output is not distributable until the Developer ID signing, Apple notarization, stapling, native installer acceptance, and publishing gates are implemented and accepted. There is no legacy Terminal-launcher packaging path.
 
+## Install from a published macOS release
+
+Download `citadel_vX.Y.Z_darwin_arm64.dmg` for Apple Silicon or
+`citadel_vX.Y.Z_darwin_amd64.dmg` for an Intel Mac from the published release.
+Use the same release's `checksums.txt` and `checksums.txt.sig` to verify the
+download before opening it. The published disk image contains a signed,
+notarized, stapled `Citadel.app` and its matching CLI helper. Open the DMG,
+drag `Citadel.app` to Applications, eject the DMG, then launch the app from
+Applications. macOS may ask for confirmation on first launch.
+
+The local builder above still produces unsigned development images. The
+release Apple stage signs, notarizes and staples both the app and its DMG;
+its `macos-stage-a.json` receipt binds each disk image to the signed release
+manifest. Native install and upgrade acceptance remains a release gate.
+
 The builder rechecks derived paths after helper staging and again after Tauri,
 before inspecting or reporting the generated artifacts. The required app
 directories, plist and executables must not be symlinks; executables must be
