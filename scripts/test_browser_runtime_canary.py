@@ -5,8 +5,10 @@ import io
 import json
 import pathlib
 import re
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -19,6 +21,7 @@ HEALTHY = {'status': 'healthy', 'canary': {'ok': True, 'rms_dbfs': -21.4, 'floor
 
 def inspect(arch='arm64', variant='v8', major='120', contract='1'):
     return {
+        'Id': 'sha256:' + 'a' * 64,
         'Os': 'linux',
         'Architecture': arch,
         'Variant': variant,
@@ -129,6 +132,9 @@ class JudgeTests(unittest.TestCase):
             (200, {'status': 'healthy', 'canary': {'ok': True, 'rms_dbfs': -60.0}}),
             (200, {'status': 'healthy', 'canary': {'ok': True, 'rms_dbfs': True}}),
             (200, {'status': 'healthy', 'canary': {'ok': True, 'rms_dbfs': '-20'}}),
+            (200, {'status': 'healthy', 'canary': {'ok': True, 'rms_dbfs': float('nan')}}),
+            (200, {'status': 'healthy', 'canary': {'ok': True, 'rms_dbfs': float('inf')}}),
+            (200, {'status': 'healthy', 'canary': {'ok': True, 'rms_dbfs': float('-inf')}}),
             (200, {'status': 'healthy', 'canary': {'ok': 'yes', 'rms_dbfs': -20.0}}),
             (200, None),
         ]:
@@ -145,10 +151,56 @@ class JudgeTests(unittest.TestCase):
             brc.judge_majors({'linux/amd64': '120', 'linux/arm64': '119'})
 
     def test_parse_port_is_loopback_only(self):
-        self.assertEqual(brc.parse_port('0.0.0.0:1\n127.0.0.1:49153\n'), 49153)
-        for bad in ['', '0.0.0.0:49153', '[::]:49153', '127.0.0.1:0', '127.0.0.1:x']:
+        self.assertEqual(brc.parse_port('[::1]:49153\n127.0.0.1:49153\n'), 49153)
+        for bad in ['', '0.0.0.0:49153', '[::]:49153', '127.0.0.1:0', '127.0.0.1:x',
+                    '127.0.0.1:49153\n0.0.0.0:49153', '0.0.0.0:1\n127.0.0.1:49153',
+                    '[::1]:49153']:
             with self.assertRaises(brc.Failed):
                 brc.parse_port(bad)
+
+    def test_health_uses_direct_loopback_connection_without_redirects_or_proxies(self):
+        with mock.patch.dict('os.environ', {'HTTP_PROXY': 'http://proxy.invalid:3128'}), \
+                mock.patch.object(brc.http.client, 'HTTPConnection') as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 302
+            response.read.return_value = json.dumps(HEALTHY).encode()
+            status, body = brc.Engine().health(49153)
+            connection.assert_called_once_with('127.0.0.1', 49153, timeout=20)
+            connection.return_value.request.assert_called_once_with('GET', '/health')
+            connection.return_value.close.assert_called_once()
+            self.assertEqual(status, 302)
+            with self.assertRaises(brc.Failed):
+                brc.judge_health(status, body, 'p')
+
+    def test_health_rejects_nonstandard_json_constants(self):
+        with mock.patch.object(brc.http.client, 'HTTPConnection') as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            for constant in ('NaN', 'Infinity', '-Infinity'):
+                response.read.return_value = (
+                    '{"status":"healthy","canary":{"ok":true,"rms_dbfs":'
+                    + constant + '}}').encode()
+                self.assertEqual(brc.Engine().health(49153), (200, None))
+
+    def test_health_accepts_direct_healthy_response(self):
+        with mock.patch.object(brc.http.client, 'HTTPConnection') as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(HEALTHY).encode()
+            self.assertEqual(brc.Engine().health(49153), (200, HEALTHY))
+
+    def test_seccomp_path_must_be_clean_regular_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = pathlib.Path(root) / 'profile.json'
+            path.write_text('{}')
+            brc.validate_seccomp(str(path))
+            link = pathlib.Path(root) / 'link.json'
+            link.symlink_to(path)
+            for bad in ('', 'relative.json', str(path.parent / '..' / path.parent.name / path.name),
+                        str(path) + ',unconfined', str(path) + '=x', str(path) + '\n',
+                        str(path) + "'", str(link), str(path.parent)):
+                with self.assertRaises(brc.Failed, msg=bad):
+                    brc.validate_seccomp(bad)
 
     def test_run_args_follow_the_session_contract(self):
         args = brc.run_args('img@sha256:' + 'a' * 64, 'linux/arm64', 'n', 'network-id',
@@ -197,6 +249,24 @@ class MainTests(unittest.TestCase):
         self.assertEqual([c[c.index('--platform') + 1] for c in runs], ['linux/amd64', 'linux/arm64'])
         self.assertEqual(len({c[c.index('--network') + 1] for c in runs}), 2)
         self.assertEqual(len([c for c in engine.calls if c[:2] == ('network', 'create')]), 2)
+        self.assertTrue(all(c[-1] == 'sha256:' + 'a' * 64 for c in runs))
+
+    def test_image_reference_is_checked_before_inspect(self):
+        for image in ('--privileged', 'bad image', 'bad\nimage'):
+            engine = FakeEngine(self.images())
+            code, _, err = run_main([f'linux/arm64={image}'], engine)
+            self.assertEqual(code, 1)
+            self.assertIn('invalid image reference', err)
+            self.assertEqual(engine.calls, [])
+
+    def test_image_inspect_requires_immutable_id(self):
+        image = inspect()
+        image['Id'] = 'moving-tag'
+        engine = FakeEngine({'b': image})
+        code, _, err = run_main(['linux/arm64=b'], engine)
+        self.assertEqual(code, 1)
+        self.assertIn('image inspect returned no immutable ID', err)
+        self.assertFalse(any(call[0] == 'run' for call in engine.calls))
 
     def test_swapped_images_fail(self):
         code, _, err = run_main(['linux/amd64=b', 'linux/arm64=a'], FakeEngine(self.images()))

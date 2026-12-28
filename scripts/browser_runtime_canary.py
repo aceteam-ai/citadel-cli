@@ -29,15 +29,16 @@ container output.
 """
 
 import argparse
+import http.client
 import json
+import math
+import os
 import pathlib
 import re
 import secrets
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 # Mirrors internal/browserruntime (ControlContainerPort, the image labels) and
 # meetingd.CANARY_FLOOR_DBFS. A drift fails test_browser_runtime_canary.py.
@@ -114,9 +115,29 @@ def judge_health(status, body, platform):
     if not isinstance(canary, dict) or canary.get('ok') is not True:
         raise Failed(f'{platform}: /health carries no passing audio canary')
     rms = canary.get('rms_dbfs')
-    if isinstance(rms, bool) or not isinstance(rms, (int, float)) or rms <= CANARY_FLOOR_DBFS:
+    if isinstance(rms, bool) or not isinstance(rms, (int, float)):
         raise Failed(f'{platform}: audio canary level is not above the silence floor')
-    return float(rms)
+    try:
+        rms = float(rms)
+    except (OverflowError, ValueError):
+        raise Failed(f'{platform}: audio canary level is not above the silence floor') from None
+    if not math.isfinite(rms) or rms <= CANARY_FLOOR_DBFS:
+        raise Failed(f'{platform}: audio canary level is not above the silence floor')
+    return rms
+
+
+def validate_image(image):
+    if not image or image.startswith('-') or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                                                   for c in image):
+        raise Failed('invalid image reference')
+
+
+def validate_seccomp(seccomp):
+    path = pathlib.Path(seccomp)
+    if (not seccomp or not path.is_absolute() or os.path.normpath(seccomp) != seccomp
+            or any(c in ',=\'"' or ord(c) < 32 or ord(c) == 127 for c in seccomp)
+            or not path.is_file() or path.is_symlink()):
+        raise Failed('seccomp profile must be an absolute, clean regular file')
 
 
 def run_args(image, platform, name, network, seccomp, uid=DEFAULT_UID, gid=DEFAULT_UID):
@@ -148,11 +169,25 @@ def run_args(image, platform, name, network, seccomp, uid=DEFAULT_UID, gid=DEFAU
 
 def parse_port(output):
     """`docker port NAME 8102/tcp` prints lines like 127.0.0.1:49153."""
+    selected = None
     for line in output.splitlines():
-        host, sep, port = line.strip().rpartition(':')
-        if sep and host == '127.0.0.1' and port.isdigit() and 0 < int(port) < 65536:
-            return int(port)
-    raise Failed('control port is not published on loopback')
+        line = line.strip()
+        if not line:
+            continue
+        if re.fullmatch(r'\[::1\]:[0-9]{1,5}', line):
+            continue
+        match = re.fullmatch(r'127\.0\.0\.1:([0-9]{1,5})', line)
+        if match is None or not 0 < int(match.group(1)) < 65536:
+            raise Failed('control port is not published on loopback')
+        if selected is None:
+            selected = int(match.group(1))
+    if selected is None:
+        raise Failed('control port is not published on loopback')
+    return selected
+
+
+def reject_json_constant(value):
+    raise ValueError(f'non-standard JSON constant: {value}')
 
 
 class Engine:
@@ -168,17 +203,18 @@ class Engine:
         return proc.stdout
 
     def health(self, port):
-        url = f'http://127.0.0.1:{port}/health'
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=20)
         try:
-            with urllib.request.urlopen(url, timeout=20) as resp:  # noqa: S310 -- fixed loopback URL
-                return resp.status, json.loads(resp.read(65536))
-        except urllib.error.HTTPError as err:
+            conn.request('GET', '/health')
+            resp = conn.getresponse()
             try:
-                return err.code, json.loads(err.read(65536))
+                return resp.status, json.loads(resp.read(65536), parse_constant=reject_json_constant)
             except ValueError:
-                return err.code, None
-        except (OSError, ValueError):
+                return resp.status, None
+        except (OSError, http.client.HTTPException):
             return None, None
+        finally:
+            conn.close()
 
 
 def wait_health(engine, port, platform, timeout=None, interval=HEALTH_INTERVAL, clock=time.monotonic, sleep=time.sleep):
@@ -200,10 +236,15 @@ def wait_health(engine, port, platform, timeout=None, interval=HEALTH_INTERVAL, 
 
 def validate(engine, image, platform, seccomp, name, **wait):
     """Validate one platform; returns (chromium major, canary rms)."""
+    validate_image(image)
+    validate_seccomp(seccomp)
     inspect = json.loads(engine.run('image', 'inspect', image))
     if not isinstance(inspect, list) or len(inspect) != 1:
         raise Failed(f'{platform}: image is not present locally')
     labels = judge_platform(inspect[0], platform)
+    image_id = inspect[0].get('Id')
+    if not isinstance(image_id, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', image_id):
+        raise Failed(f'{platform}: image inspect returned no immutable ID')
     network = ''
     container = ''
     try:
@@ -212,7 +253,7 @@ def validate(engine, image, platform, seccomp, name, **wait):
         if not re.fullmatch(r'[0-9a-f]{12,64}', created):
             raise Failed(f'{platform}: network create returned no ID')
         network = created
-        started = engine.run(*run_args(image, platform, name, network, seccomp)).strip()
+        started = engine.run(*run_args(image_id, platform, name, network, seccomp)).strip()
         if not re.fullmatch(r'[0-9a-f]{12,64}', started):
             raise Failed(f'{platform}: container run returned no ID')
         container = started
