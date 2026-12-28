@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,5 +78,28 @@ func TestPermissionExpiryStartupMonitorRevertsOfflineGrant(t *testing.T) {
 	defer stop()
 	if got := config.LoadPermissions(dir); got.Shell || len(got.ExpiresAt) != 0 {
 		t.Fatal("startup did not persist expired grant before returning")
+	}
+}
+
+func TestLegacyDesktopDisableThroughWholePolicyRevokesBrowser(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "permissions.yaml"), []byte("desktop: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A prior unrelated save must not turn the inherited Browser grant into
+	// an independent grant.
+	if err := toggleNodePermission(dir, "Services", false); err != nil {
+		t.Fatal(err)
+	}
+	p := config.LoadPermissions(dir)
+	if !p.Browser {
+		t.Fatal("legacy browser grant was not loaded")
+	}
+	p.Desktop = false
+	if err := savePermissionsChecked(dir, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := config.LoadPermissions(dir); got.Desktop || got.Browser {
+		t.Fatalf("whole-policy Desktop disable left Browser enabled: %+v", got)
 	}
 }

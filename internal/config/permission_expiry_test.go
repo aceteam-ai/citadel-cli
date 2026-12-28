@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -192,6 +193,64 @@ func TestPermissionExpiryLegacyBrowserInheritsDesktopDeadline(t *testing.T) {
 	p, err = LoadPermissionsStrict(dir)
 	if err != nil || !p.Desktop || p.Browser {
 		t.Fatalf("legacy fallback extended Browser expiry: %+v %v", p, err)
+	}
+	if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+		p.Services = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p := LoadPermissions(dir); p.Browser {
+		t.Fatal("unrelated save resurrected expired Browser grant")
+	}
+}
+
+func TestLegacyDesktopDisableRevokesInheritedBrowserAcrossSaves(t *testing.T) {
+	for _, saveFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unrelated_save_%t", saveFirst), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, permissionsFile), []byte("desktop: true\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if saveFirst {
+				if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+					p.Services = false
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if p := LoadPermissions(dir); !p.Desktop || !p.Browser || !p.BrowserInherited {
+				t.Fatalf("legacy browser grant not linked: %+v", p)
+			}
+			if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+				return p.SetSurface("desktop", false, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if p := LoadPermissions(dir); p.Desktop || p.Browser {
+				t.Fatalf("desktop disable left inherited browser enabled: %+v", p)
+			}
+			// An explicit Browser grant is independent of later Desktop changes.
+			if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+				return p.SetSurface("browser", true, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+				return p.SetSurface("desktop", true, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+				return p.SetSurface("desktop", false, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if p := LoadPermissions(dir); !p.Browser || p.BrowserInherited {
+				t.Fatalf("explicit browser grant was not independent: %+v", p)
+			}
+		})
 	}
 }
 

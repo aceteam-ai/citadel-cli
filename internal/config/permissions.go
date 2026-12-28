@@ -65,6 +65,9 @@ type Permissions struct {
 	// ExpiresAt holds optional node-clock deadlines for enabled surfaces.
 	// Absence means permanent. Gates must use a freshly loaded policy.
 	ExpiresAt map[string]time.Time `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
+	// BrowserInherited keeps a legacy Desktop grant linked across saves until
+	// the owner explicitly sets Browser. It is local policy metadata only.
+	BrowserInherited bool `yaml:"browser_inherited,omitempty" json:"-"`
 
 	// Harness is the local saved setting for the future typed harness driver.
 	// Default off, independent of Shell and all other access surfaces. This
@@ -206,13 +209,30 @@ func loadPermissionsRaw(configDir string) (*Permissions, error) {
 		return nil, fmt.Errorf("parse browser permission: %w", err)
 	}
 	if _, present := presence["browser"]; !present {
+		p.BrowserInherited = true
 		p.Browser = p.Desktop
-		_, browserDeadlinePresent := p.ExpiresAt["browser"]
-		if deadline, ok := p.ExpiresAt["desktop"]; ok && !browserDeadlinePresent {
+	}
+	p.syncInheritedBrowser()
+	return p, nil
+}
+
+func (p *Permissions) syncInheritedBrowser() {
+	if !p.BrowserInherited {
+		return
+	}
+	if !p.Desktop {
+		p.Browser = false
+		delete(p.ExpiresAt, "browser")
+		return
+	}
+	if !p.Browser {
+		return
+	}
+	if _, present := p.ExpiresAt["browser"]; !present {
+		if deadline, ok := p.ExpiresAt["desktop"]; ok {
 			p.ExpiresAt["browser"] = deadline
 		}
 	}
-	return p, nil
 }
 
 // SavePermissions writes permissions to the config directory. The file is
@@ -241,6 +261,7 @@ func savePermissions(configDir string, p *Permissions) error {
 			next.ExpiresAt[surface] = deadline
 		}
 	}
+	next.syncInheritedBrowser()
 	data, err := yaml.Marshal(&next)
 	if err != nil {
 		return fmt.Errorf("marshal permissions: %w", err)

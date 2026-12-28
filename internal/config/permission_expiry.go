@@ -30,6 +30,12 @@ func (p *Permissions) SetSurface(surface string, enabled bool, expiresAt *time.T
 	if enabled && expiresAt != nil && expiresAt.IsZero() {
 		return fmt.Errorf("expiresAt must be a nonzero RFC 3339 timestamp")
 	}
+	linkedDeadline := false
+	if surface == "desktop" && p.BrowserInherited {
+		browserDeadline, hasBrowserDeadline := p.ExpiresAt["browser"]
+		desktopDeadline, hasDesktopDeadline := p.ExpiresAt["desktop"]
+		linkedDeadline = !hasBrowserDeadline || (hasDesktopDeadline && browserDeadline.Equal(desktopDeadline))
+	}
 	*flag = enabled
 	delete(p.ExpiresAt, surface)
 	if enabled && expiresAt != nil {
@@ -37,6 +43,17 @@ func (p *Permissions) SetSurface(surface string, enabled bool, expiresAt *time.T
 			p.ExpiresAt = make(map[string]time.Time)
 		}
 		p.ExpiresAt[surface] = expiresAt.UTC()
+	}
+	if surface == "browser" {
+		p.BrowserInherited = false
+	} else if surface == "desktop" {
+		if p.BrowserInherited {
+			p.Browser = enabled
+			if linkedDeadline {
+				delete(p.ExpiresAt, "browser")
+			}
+		}
+		p.syncInheritedBrowser()
 	}
 	return nil
 }
