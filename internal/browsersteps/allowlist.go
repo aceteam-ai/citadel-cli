@@ -22,6 +22,8 @@ type Allowlist struct {
 // V1Hosts is the egress allowlist of browser-steps v1.
 var V1Hosts = []string{"aceteam.ai"}
 
+var hostnameIDNA = idna.New(idna.MapForLookup(), idna.StrictDomainName(true))
+
 // NewAllowlist validates entries: each must be a lowercase DNS name with at
 // least two labels, not an IP address and not a bare public suffix.
 func NewAllowlist(hosts ...string) (Allowlist, error) {
@@ -65,6 +67,9 @@ func (a Allowlist) Permits(raw string) bool {
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
 		return false
 	}
+	if strings.ContainsAny(u.Host, "[]") {
+		return false
+	}
 	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
@@ -95,13 +100,22 @@ func normalHost(host string) (string, bool) {
 	if _, isAddr := browserurl.ParseBrowserHost(host); isAddr || browserurl.LooksNumericHost(host) {
 		return "", false
 	}
-	ascii, err := idna.Lookup.ToASCII(host)
+	ascii, err := hostnameIDNA.ToASCII(host)
 	if err != nil || ascii == "" || len(ascii) > 253 {
 		return "", false
 	}
+	if _, isAddr := browserurl.ParseBrowserHost(ascii); isAddr || browserurl.LooksNumericHost(ascii) {
+		return "", false
+	}
 	for _, label := range strings.Split(ascii, ".") {
-		if label == "" || len(label) > 63 {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return "", false
+			}
 		}
 	}
 	return ascii, true
