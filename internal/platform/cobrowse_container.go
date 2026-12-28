@@ -1141,6 +1141,13 @@ func (m *CobrowseSessionManager) recoverContainer(rec sessionRecord, dir, regDir
 			proc, err = ad.adoptContainer(rec, dir)
 		}
 	}
+	if err == nil {
+		if rerr := adoptDownloadRouting(proc, dir); rerr != nil {
+			// Never keep a container browser whose downloads are no longer confined.
+			_ = proc.stop()
+			err = fmt.Errorf("download routing could not be restored: %w", rerr)
+		}
+	}
 	if errors.Is(err, errCDPCheck) || errors.Is(err, errRecordNotOurs) {
 		// Transient, or not ours to judge: leave the record exactly as it is.
 		log.Printf("[cobrowse] leaving container session %s for a later check: %v", rec.ID, err)
@@ -1185,6 +1192,9 @@ func (m *CobrowseSessionManager) recoverContainer(rec sessionRecord, dir, regDir
 	// (citadel-cli#1738 S3).
 	s.console.dropUntilNow() // see Recover
 	s.startChooserWatch(proc.debugPort)
+	if proc.downloadFailed != nil {
+		go m.watchDownloadGuard(s.id, proc.downloadFailed, proc.downloadStopped)
+	}
 	log.Printf("[cobrowse] re-adopted container session %s (generation %d)", rec.ID, s.generation)
 	m.startEgressSweep()
 	return nil
