@@ -219,7 +219,7 @@ func TestControllerThermalPauseRetiresIdleAndResumes(t *testing.T) {
 	if len(sup.retired) != 1 || len(sup.slots) != 1 || sup.slots[0].StartedAt == nil {
 		t.Fatalf("pause must retire only the idle slot: retired=%v slots=%+v", sup.retired, sup.slots)
 	}
-	if len(broker.releases) != 1 || broker.releases[0] != "thermal_pause" {
+	if len(broker.releases) != 1 || broker.releases[0] != "retired_idle" {
 		t.Fatalf("idle registration not released: %v", broker.releases)
 	}
 	sup.mu.Lock()

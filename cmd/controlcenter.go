@@ -2421,7 +2421,9 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	if err != nil {
 		return err
 	}
-	controlNodeID, err := controlWorkerIdentity(ctx, role, deviceConfig)
+	// The TUI starts this worker from ccOnNetworkConnect after a successful
+	// connect. Refuse a control source if that connection has since gone away.
+	controlNodeID, err := controlCenterWorkerIdentity(ctx, role, deviceConfig, network.IsGlobalConnected, controlWorkerIdentity)
 	if err != nil {
 		return err
 	}

@@ -11,9 +11,9 @@
 // no permission key of its own; it stays available. DefaultPermissions and
 // every other enrollment path are unchanged.
 //
-// setNodeSurface is the one writer for the page's Files and Shell toggles and
-// for `citadel permission files|shell`. It loads strictly and refuses a file
-// it cannot parse, so a damaged file is never rewritten from the defaults
+// setNodeSurface is the one writer for the page's Files, Shell and share
+// compute toggles and for `citadel permission files|shell|share-compute`. It
+// loads strictly and refuses a file it cannot parse, so a damaged file is never rewritten from the defaults
 // (which would turn services, SSH and provisioning back on and drop the
 // public-only guard). Each change is logged as one
 // `[permission] audit <surface>=<on|off> actor=human via=<surface>` line.
@@ -71,6 +71,7 @@ func writeSetupPosture(permissionsDir, meetingDir string, source ...string) erro
 	p.Harness = false
 	p.Streams = false
 	p.ComputerUse = false
+	p.ShareCompute = false
 	p.Services, p.SSH, p.Provision = false, false, false
 	p.CobrowsePublicOnly = true
 	p.SetupPosture = config.SetupPostureCobrowseOnly
@@ -119,19 +120,36 @@ func init() {
 	// runs only the allowlisted job types on a setup-page PC, read live.
 	var cache setupPostureCache
 	worker.SetSetupPostureSource(func() bool { return cache.active(nodePermissionsDir()) })
+	// The share-compute grant (#1932) is read the same way, per job.
+	worker.SetShareComputeSource(func() bool { return cache.shareCompute(nodePermissionsDir()) })
 }
 
-// setupPostureCache answers the per-job posture check from the last parse
-// while the permissions file's size and modification time are unchanged, so
-// a busy fleet worker stats the file per job instead of parsing it.
+// setupPostureCache answers the per-job posture and share-compute checks from
+// the last parse while the permissions file's size and modification time are
+// unchanged, so a busy fleet worker stats the file per job instead of parsing
+// it.
 type setupPostureCache struct {
-	mu     sync.Mutex
-	dir    string
-	key    string
-	result bool
+	mu      sync.Mutex
+	dir     string
+	key     string
+	result  bool
+	compute bool
 }
 
+// active reports whether the setup posture is set.
 func (c *setupPostureCache) active(dir string) bool {
+	posture, _ := c.read(dir)
+	return posture
+}
+
+// shareCompute reports whether the human granted compute sharing. A file that
+// cannot be parsed reads as not granted.
+func (c *setupPostureCache) shareCompute(dir string) bool {
+	_, compute := c.read(dir)
+	return compute
+}
+
+func (c *setupPostureCache) read(dir string) (posture, compute bool) {
 	key := "missing"
 	if fi, err := os.Stat(filepath.Join(dir, "permissions.yaml")); err == nil {
 		key = fmt.Sprintf("%d/%d", fi.Size(), fi.ModTime().UnixNano())
@@ -141,11 +159,15 @@ func (c *setupPostureCache) active(dir string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if key != "" && key == c.key && dir == c.dir {
-		return c.result
+		return c.result, c.compute
 	}
 	c.result = config.SetupPostureActive(dir)
+	c.compute = false
+	if p, err := config.LoadPermissionsStrict(dir); err == nil {
+		c.compute = p.ShareCompute
+	}
 	c.dir, c.key = dir, key
-	return c.result
+	return c.result, c.compute
 }
 
 // clearSetupPosture removes the SetupPosture marker, loading strictly so a
@@ -166,13 +188,15 @@ func clearSetupPosture(permissionsDir string) error {
 	return nil
 }
 
-// errUnknownSurface is setNodeSurface's refusal of anything but files/shell.
-var errUnknownSurface = errors.New("only files and shell can be changed here")
+// errUnknownSurface is setNodeSurface's refusal of anything but
+// files/shell/compute.
+var errUnknownSurface = errors.New("only files, shell and compute sharing can be changed here")
 
-// setNodeSurface turns Files or Shell on or off in permissionsDir and logs the
-// change as an audit line naming via (setup_page, viewer or cli).
+// setNodeSurface turns Files, Shell or the share-compute grant on or off in
+// permissionsDir and logs the change as an audit line naming via (setup_page,
+// viewer or cli).
 func setNodeSurface(permissionsDir, surface string, enabled bool, via string, expiry ...*time.Time) (*config.Permissions, error) {
-	if surface != localviewer.SurfaceFiles && surface != localviewer.SurfaceShell {
+	if surface != localviewer.SurfaceFiles && surface != localviewer.SurfaceShell && surface != localviewer.SurfaceCompute {
 		return nil, errUnknownSurface
 	}
 	var deadline *time.Time
@@ -180,6 +204,10 @@ func setNodeSurface(permissionsDir, surface string, enabled bool, via string, ex
 		deadline = expiry[0]
 	}
 	p, err := config.UpdatePermissions(permissionsDir, func(p *config.Permissions) error {
+		if surface == localviewer.SurfaceCompute {
+			p.ShareCompute = enabled
+			return nil
+		}
 		return p.SetSurface(surface, enabled, deadline)
 	})
 	if err != nil {
@@ -240,6 +268,7 @@ func nodePermissionState(d nodePermissionDeps) (localviewer.NodePermissionState,
 		Available:  true,
 		Files:      p.Files,
 		Shell:      p.Shell,
+		Compute:    p.ShareCompute,
 		Console:    p.Console,
 		Desktop:    p.Desktop,
 		Passcode:   p.HasPasscode(),

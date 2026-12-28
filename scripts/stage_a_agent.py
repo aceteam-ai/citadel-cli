@@ -2,10 +2,10 @@
 """Unattended Apple stage A: pick one unsigned CI draft and run stage A once.
 
 One invocation is one poll. The gates run in a fixed order and each one can
-only stop work: the local enable flag, the remote hold label, the agent lock,
-draft selection, the per-release ledger, then the release-script pin on a
-fresh private clone of origin/release/<tag>. Only then does it run the
-read-only preflight and `scripts/notarize-draft.sh <tag> --apple-only` from
+only stop work: the local enable flag, the remote hold label, the release-script
+pin, the agent lock, draft selection, then the per-release ledger. A fresh
+private clone of origin/release/<tag> must match the same pin. Only then does it
+run the read-only preflight and `scripts/notarize-draft.sh <tag> --apple-only` from
 that clone. Every check that matters for the draft itself stays in
 `release_draft.sign_draft`; the selection here is a cheap pre-filter.
 
@@ -67,6 +67,7 @@ PINNED_FILES = (
     'scripts/release.sh',
     'scripts/release_draft.py',
     'scripts/release_version.py',
+    'scripts/stage_a_agent.py',
     'scripts/stage-a-preflight.sh',
     'scripts/windows_sign.py',
 )
@@ -203,12 +204,11 @@ def classify(release):
         return 'skip', 'published'
     names = {a.get('name') for a in release.get('assets') or [] if isinstance(a, dict)}
     stage_a = {release_draft.APPLE_RECEIPT, release_draft.APPLE_ATTESTATION}
-    if names & stage_a:
-        if stage_a <= names:
-            return 'skip', 'stage A done'
+    if names & stage_a and not stage_a <= names:
         return 'invalid', 'draft has partial stage A assets'
-    if 'checksums.txt.sig' in names:
-        return 'invalid', 'draft has a manifest signature without stage A'
+    if names & {'checksums.txt.sig', release_draft.WINDOWS_RECEIPT} or \
+            release_draft.NOTARIZED_MARKER in (release.get('body') or ''):
+        return 'invalid', 'draft already has stage B output'
     tag = release.get('tag_name')
     try:
         require(isinstance(tag, str), 'invalid tag')
@@ -224,6 +224,8 @@ def classify(release):
         return 'invalid', 'draft does not carry exactly one valid CI receipt'
     if receipt['tag'] != tag or release.get('target_commitish') != receipt['commit']:
         return 'invalid', 'draft receipt does not match the draft'
+    if stage_a <= names:
+        return 'skip', 'stage A done'
     return 'candidate', ''
 
 
@@ -390,7 +392,7 @@ def run_stage(state, host, release, ledger, pin):
         shutil.rmtree(workspace, ignore_errors=True)
 
 
-def run_once(state, host):
+def run_once(state, host, pin_root=None):
     """One poll. Returns a fixed status word; raises Refused on a refusal."""
     state = pathlib.Path(state)
     if not private_dir(state) or not (state / ENABLE_FLAG).is_file():
@@ -399,11 +401,13 @@ def run_once(state, host):
     require(isinstance(hold, list), 'invalid hold query response')
     if hold:
         return 'held'
+    pin = read_pin(state)
+    require(pin_digest(pin_root or pathlib.Path(__file__).parent.parent) == pin,
+            'release scripts differ from the pinned set; review and re-pin')
     with agent_lock(state) as acquired:
         if not acquired:
             return 'busy'
         ledger = read_ledger(state)
-        pin = read_pin(state)
         release = select(list_releases(host), ledger)
         if release is None:
             return 'idle'

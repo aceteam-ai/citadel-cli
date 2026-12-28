@@ -65,6 +65,7 @@ func savePermissionsChecked(dir string, p *config.Permissions) error {
 		next.Streams = cur.Streams
 		next.ComputerUse = cur.ComputerUse
 		next.WorkspaceUncappedDisk = cur.WorkspaceUncappedDisk
+		next.ShareCompute = cur.ShareCompute
 		next.Browser = cur.Browser
 		next.BrowserInherited = cur.BrowserInherited
 		next.ContainerHost = cur.ContainerHost
