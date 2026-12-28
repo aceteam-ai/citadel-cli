@@ -13,6 +13,9 @@ func TestBrowserPermissionUpgrade(t *testing.T) {
 	}{
 		{"legacy denied", "desktop: false\n", false, false},
 		{"legacy allowed", "desktop: true\n", true, true},
+		{"legacy setup posture", "desktop: false\nsetup_posture: cobrowse_only\n", true, false},
+		{"legacy appliance posture", "desktop: false\nsetup_posture: appliance\n", true, false},
+		{"explicit setup posture denial", "browser: false\ndesktop: false\nsetup_posture: cobrowse_only\n", false, false},
 		{"browser only", "browser: true\ndesktop: false\n", true, false},
 		{"desktop only", "browser: false\ndesktop: true\n", false, true},
 		{"fresh", "{}\n", false, false},

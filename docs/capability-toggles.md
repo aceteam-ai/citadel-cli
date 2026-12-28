@@ -122,14 +122,17 @@ capture and input independently.
 Use the Control Center Built-in Services **Browser** toggle or
 `citadel permission browser on|off`. Changes take effect on the next job and
 produce the standard `[permission] audit browser=on|off actor=human via=...` line.
+Control Center records the same audit line for each permission toggle.
 Remote `APPLY_DEVICE_CONFIG` accepts `browserEnabled` on the same per-node stream
 as `desktopEnabled`; setup posture blocks remote grants while allowing revocation.
-Heartbeats report `permissions.browser`, including the live applied value.
+Heartbeats report the saved `permissions.browser` value and the worker's applied
+Browser value separately.
 A disabled Browser returns `browser_disabled` with instructions to enable it.
 
 When loading an older permissions file without `browser`, Browser inherits the
-stored `desktop` value. No previously denied node is automatically granted
-Browser access. Saving writes an explicit `browser` value, so later Desktop
+stored `desktop` value. A file with a setup posture retains its existing
+co-browse session access even when Desktop is off. Other previously denied
+nodes stay denied. Saving writes an explicit `browser` value, so later Desktop
 changes do not change Browser. Explicit `browser: false` always stays off.
 
 ### Enforcement points (all must hold; each fails closed)

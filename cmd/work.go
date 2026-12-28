@@ -4675,7 +4675,7 @@ func permissionsToHeartbeatWithApplied(desired, applied *config.Permissions) *he
 		state.Applied = &heartbeat.AppliedPermissionState{
 			Console:  applied.Console,
 			Desktop:  applied.Desktop,
-			Browser:  desired.Browser,
+			Browser:  applied.Browser,
 			Files:    applied.Files,
 			Services: applied.Services,
 			SSH:      applied.SSH,

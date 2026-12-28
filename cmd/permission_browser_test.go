@@ -75,18 +75,19 @@ func TestBrowserControlCenterToggle(t *testing.T) {
 	}
 }
 
-func TestBrowserHeartbeatReportsLivePermission(t *testing.T) {
+func TestBrowserHeartbeatSeparatesDesiredAndAppliedPermission(t *testing.T) {
 	applied := config.DefaultPermissions()
 	desired := *applied
 	desired.Browser = true
 	state := permissionsToHeartbeatWithApplied(&desired, applied)
-	if !state.Browser || state.Desktop || state.Applied == nil || !state.Applied.Browser {
+	if !state.Browser || state.Desktop || state.Applied == nil || state.Applied.Browser {
 		t.Fatalf("heartbeat = %+v", state)
 	}
 	desired.Browser = false
+	applied.Browser = true
 	state = permissionsToHeartbeatWithApplied(&desired, applied)
-	if state.Browser || state.Applied.Browser {
-		t.Fatal("revocation not reported")
+	if state.Browser || !state.Applied.Browser {
+		t.Fatal("desired and applied permissions were conflated")
 	}
 }
 

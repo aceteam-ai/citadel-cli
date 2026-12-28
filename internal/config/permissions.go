@@ -211,7 +211,9 @@ func decodePermissions(data []byte, p *Permissions) error {
 		return err
 	}
 	if legacy.Browser == nil {
-		p.Browser = p.Desktop
+		// Existing setup-page and appliance nodes ran co-browse sessions
+		// without Desktop. Keep that access when upgrading their files.
+		p.Browser = p.Desktop || p.SetupPosture != ""
 	}
 	return nil
 }
