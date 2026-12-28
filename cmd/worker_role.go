@@ -39,6 +39,15 @@ func controlWorkerIdentity(ctx context.Context, role config.WorkerRole, dc *Devi
 	return controlWorkerIdentityFrom(ctx, dc.OrgID, network.GetGlobalNodeID, sleepCtx)
 }
 
+// controlCenterWorkerIdentity keeps the reconnect check adjacent to identity
+// selection, before the Control Center can construct a pinned job source.
+func controlCenterWorkerIdentity(ctx context.Context, role config.WorkerRole, dc *DeviceConfig, connected func() bool, identity func(context.Context, config.WorkerRole, *DeviceConfig) (string, error)) (string, error) {
+	if role == config.WorkerRoleControl && !connected() {
+		return "", fmt.Errorf("control worker network unavailable; refusing shared queue fallback")
+	}
+	return identity(ctx, role, dc)
+}
+
 // Explicit I/O seams keep identity retry tests away from the live network.
 func controlWorkerIdentityFrom(ctx context.Context, orgID string, lookup func(context.Context) string, pause func(context.Context, time.Duration) bool) (string, error) {
 	if strings.TrimSpace(orgID) == "" {
