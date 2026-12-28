@@ -1309,7 +1309,10 @@ build and upload on every push, never behind a path filter. The Windows stage
 signs the app before it rebuilds the setup. Install and uninstall close a running
 app with `citadel-desktop.exe --quit`; the uninstaller removes a `CitadelDesktop`
 HKCU Run value only when it starts that installation's app, so app sign-in start
-must use that name. `scripts/test-windows-app-setup.ps1` covers this in CI.
+must use that name. The uninstaller's `un.RunValueStarts` decides whether the
+`CitadelWorker` Run value is this installation's: by the executable path it
+starts (quoting, case and slashes normalized), never by its arguments.
+`scripts/test-windows-app-setup.ps1` covers both in CI.
 
 **Signed releases (aceteam#12089).** `update.Client.DownloadAndVerify`, the one
 download path behind auto-update, `citadel update install` and AGENT_UPDATE,
@@ -2749,6 +2752,16 @@ citadel mesh models --json          # includes unreachable nodes + their errors
 citadel mesh chat --model M "hi"    # one-shot chat to a uniquely-named model
 citadel mesh chat --node N "hi"     # pick a node (hostname or mesh IP) explicitly
 ```
+
+`citadel mesh status [--json]` (citadel-cli#2212, first slice) is this node's own
+tunnel and per-peer view for the desktop app. `network.BuildMeshStatus` owns the
+fixed JSON schema (`MeshStatusSchemaVersion`; add fields, never rename them), the
+same-owner peer filter and the path rule (a peer's `Relay` is its home region even
+while direct, so it is reported only when no direct or peer-relay path is in use).
+The control-plane state comes from the worker's marker, not this process, and
+`cmd.collectMeshStatus` reports a down tunnel with a closed-set detail, never error
+text. Rate is the caller's job from two readings; ping, the panel and the tray are
+later slices.
 
 ### On-node SOCKS5 egress relay + relay-only mode (`citadel egress-relay`, #787/#980/#1033)
 
