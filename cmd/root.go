@@ -149,6 +149,10 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isCIRunnerCommand(cmd) {
 			return
 		}
+		// The root-owned sandbox firewall setup must work before node startup.
+		if cmd.Parent() != nil && cmd.Parent().Name() == "sandbox-firewall" {
+			return
+		}
 		// The workspace helper runs inside an isolated container and has no
 		// node identity or startup state. Its only transport is a mounted
 		// owner-only socket to the node's held egress guard. Profile admission

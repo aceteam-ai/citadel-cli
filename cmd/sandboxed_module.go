@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
@@ -35,6 +36,9 @@ const sandboxExposureDoctorNote = "sandboxed helper modules are refused on this 
 // sandboxHostExposedServices checks desired configuration and running
 // containers. Any unknown result refuses dispatch.
 func sandboxHostExposedServices(ctx context.Context, rt catalog.ContainerRuntime) ([]string, error) {
+	if err := sandboxFirewallReady(ctx); err != nil {
+		return nil, fmt.Errorf("host-input firewall unavailable: %w", err)
+	}
 	manifest, configDir, err := findAndReadManifest()
 	if err != nil {
 		return nil, err

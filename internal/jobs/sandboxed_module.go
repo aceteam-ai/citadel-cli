@@ -160,6 +160,11 @@ func defaultSandboxRuntimeDeps() sandboxRuntimeDeps {
 
 func probeSandboxedRuntime(ctx context.Context, d sandboxRuntimeDeps) SandboxedRuntimeStatus {
 	rt := d.selectRuntime()
+	// Rootless Podman remains closed until its real integration proof includes
+	// an unmanaged host listener behind the verified host-input firewall.
+	if rt.IsPodman() && rt.Rootless {
+		return SandboxedRuntimeStatus{Reason: "rootless Podman sandbox isolation proof is pending"}
+	}
 	if err := d.preflight(rt); err != nil {
 		return SandboxedRuntimeStatus{Reason: "container runtime cannot enforce sandbox cgroup limits: " + err.Error()}
 	}
@@ -171,7 +176,7 @@ func probeSandboxedRuntime(ctx context.Context, d sandboxRuntimeDeps) SandboxedR
 	}
 	exposed, err := d.hostExposure(ctx, rt)
 	if err != nil {
-		return SandboxedRuntimeStatus{Reason: "cannot verify host exposure: check the manifest, compose files, and selected runtime inspection"}
+		return SandboxedRuntimeStatus{Reason: "cannot verify host exposure: install and check the root-owned sandbox firewall, manifest, compose files, and selected runtime inspection"}
 	}
 	if len(exposed) > 0 {
 		return SandboxedRuntimeStatus{Reason: "host exposure detected: " + strings.Join(exposed, ", ")}

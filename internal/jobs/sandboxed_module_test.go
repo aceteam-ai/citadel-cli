@@ -117,6 +117,17 @@ func TestSandboxedModuleCapabilitiesPreset(t *testing.T) {
 
 func TestProbeSandboxedRuntime(t *testing.T) {
 	ctx := context.Background()
+	t.Run("rootless Podman remains unavailable pending live isolation proof", func(t *testing.T) {
+		d := fakeDeps(nil, nil, true)
+		d.selectRuntime = func() catalog.ContainerRuntime { return catalog.ContainerRuntime{EngineBin: "podman", Rootless: true} }
+		st := probeSandboxedRuntime(ctx, d)
+		if st.Available || !strings.Contains(st.Reason, "proof is pending") {
+			t.Fatalf("status = %+v", st)
+		}
+		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) {
+			t.Fatalf("dispatch must refuse rootless Podman: %v", err)
+		}
+	})
 
 	t.Run("exposure uses the selected runtime and caller context", func(t *testing.T) {
 		d := fakeDeps(nil, nil, true)

@@ -52,11 +52,11 @@
 // the bridge's own gateway IP, i.e. host services bound to 0.0.0.0. Compose
 // cannot block that. The dispatch guard (jobs.EnsureSandboxedModuleAvailable)
 // checks every manifest compose file and every running container in the selected
-// runtime, refusing exposure or an unknown result. `citadel doctor` warns about
-// embedded engines. Still open: host listeners outside that runtime (a native
-// engine or another host process) are not covered without a host firewall
-// rule, and the isolation proof has run on rootful Docker only, not on rootless
-// Podman. Until both close, no consumer may run untrusted input on this profile.
+// runtime, refusing exposure or an unknown result. The Linux host-input
+// firewall must also be installed by root and verified live before the node
+// reports this profile available. `citadel doctor` warns about embedded engines.
+// Rootless Podman isolation, including an unmanaged host listener, still needs
+// a passing integration proof before any consumer runs untrusted input here.
 //
 // services is a leaf package (pure, yaml only); the runtime-seam probe, the typed
 // dispatch-refusal error, and the #1287 lifecycle preset live in internal/jobs

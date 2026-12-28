@@ -1,0 +1,46 @@
+//go:build linux
+
+package cmd
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestSandboxFirewallFailClosed(t *testing.T) {
+	valid := "table inet citadel_sandbox {\n" +
+		"chain input {\n" +
+		"type filter hook input priority -200; policy accept;\n" +
+		"ct state established,related accept\n" +
+		"ip saddr 10.200.0.0/16 drop\n" +
+		"}\n}\n"
+	if err := checkSandboxFirewallChain(valid); err != nil {
+		t.Fatalf("valid firewall refused: %v", err)
+	}
+	for name, changed := range map[string]string{
+		"missing drop":       strings.Replace(valid, "ip saddr 10.200.0.0/16 drop\n", "", 1),
+		"accept before drop": strings.Replace(valid, "ip saddr 10.200.0.0/16 drop", "ip saddr 10.200.0.0/16 accept\nip saddr 10.200.0.0/16 drop", 1),
+		"wrong subnet":       strings.Replace(valid, "10.200.0.0/16", "10.201.0.0/16", 1),
+		"wrong hook":         strings.Replace(valid, "hook input", "hook output", 1),
+		"missing state":      strings.Replace(valid, "ct state established,related accept", "accept", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkSandboxFirewallChain(changed); err == nil {
+				t.Fatal("weakened firewall was accepted")
+			}
+		})
+	}
+	if !strings.Contains(sandboxFirewallScript(true), "delete table inet citadel_sandbox\nadd table") {
+		t.Fatal("replacement must be a single nftables transaction")
+	}
+	if !strings.Contains(sandboxFirewallUnitText("/usr/bin/citadel"), "ExecStart=/usr/bin/citadel sandbox-firewall apply") {
+		t.Fatal("root-owned unit must apply the firewall")
+	}
+	sudoers, err := sandboxFirewallSudoersText("citadel-worker")
+	if err != nil || sudoers != "citadel-worker ALL=(root) NOPASSWD: /usr/sbin/nft list chain inet citadel_sandbox input\n" {
+		t.Fatalf("sudoers probe rule = %q, %v", sudoers, err)
+	}
+	if _, err := sandboxFirewallSudoersText("worker ALL=(ALL) NOPASSWD: ALL"); err == nil {
+		t.Fatal("sudoers input injection accepted")
+	}
+}
