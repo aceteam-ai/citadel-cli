@@ -29,12 +29,21 @@ def inspect(arch='arm64', variant='v8', major='120', contract='1'):
 class FakeEngine:
     """Stands in for the docker CLI; images maps reference to inspect object."""
 
-    def __init__(self, images, health=None, recorded='120\n'):
+    def __init__(self, images, health=None, recorded='120\n', fail_run=False,
+                 fail_network_create=False):
         self.images = images
         self.answers = list(health or [(200, HEALTHY)])
         self.recorded = recorded
         self.calls = []
         self.running = set()
+        self.networks = set()
+        self.next_id = 0
+        self.fail_run = fail_run
+        self.fail_network_create = fail_network_create
+
+    def new_id(self):
+        self.next_id += 1
+        return f'{self.next_id:064x}'
 
     def run(self, *args):
         self.calls.append(args)
@@ -42,12 +51,27 @@ class FakeEngine:
             if args[2] not in self.images:
                 raise brc.Failed('docker image failed')
             return json.dumps([self.images[args[2]]])
+        if args[:2] == ('network', 'create'):
+            if self.fail_network_create:
+                raise brc.Failed('docker network failed')
+            network = self.new_id()
+            self.networks.add(network)
+            return network + '\n'
+        if args[:2] == ('network', 'rm'):
+            self.networks.discard(args[2])
+            return ''
         if args[0] == 'run':
-            self.running.add(args[args.index('--name') + 1])
-            return 'id\n'
+            if self.fail_run:
+                raise brc.Failed('docker run failed')
+            assert args[args.index('--network') + 1] in self.networks
+            container = self.new_id()
+            self.running.add(container)
+            return container + '\n'
         if args[0] == 'port':
+            assert args[1] in self.running
             return '127.0.0.1:49153\n'
         if args[0] == 'exec':
+            assert args[1] in self.running
             return self.recorded
         if args[0] == 'rm':
             self.running.discard(args[2])
@@ -127,12 +151,14 @@ class JudgeTests(unittest.TestCase):
                 brc.parse_port(bad)
 
     def test_run_args_follow_the_session_contract(self):
-        args = brc.run_args('img@sha256:' + 'a' * 64, 'linux/arm64', 'n', '/abs/seccomp.json')
+        args = brc.run_args('img@sha256:' + 'a' * 64, 'linux/arm64', 'n', 'network-id',
+                            '/abs/seccomp.json')
         joined = ' '.join(args)
         for want in [
             '--platform linux/arm64', '--pull never', '--user 10001:10001', '--cap-drop ALL',
             '--security-opt no-new-privileges', '--security-opt seccomp=/abs/seccomp.json',
-            '--read-only', f'-p 127.0.0.1::{brc.CONTROL_PORT}', '-e MEETING_REQUIRE_SANDBOX=1',
+            '--read-only', '--network network-id', f'-p 127.0.0.1::{brc.CONTROL_PORT}',
+            '-e MEETING_REQUIRE_SANDBOX=1',
         ]:
             self.assertIn(want, joined)
         self.assertEqual(args[-1], 'img@sha256:' + 'a' * 64)
@@ -166,8 +192,11 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn('linux/arm64: ok (chromium 120', out)
         self.assertEqual(engine.running, set(), 'every canary container is removed')
+        self.assertEqual(engine.networks, set(), 'every canary network is removed')
         runs = [c for c in engine.calls if c[0] == 'run']
         self.assertEqual([c[c.index('--platform') + 1] for c in runs], ['linux/amd64', 'linux/arm64'])
+        self.assertEqual(len({c[c.index('--network') + 1] for c in runs}), 2)
+        self.assertEqual(len([c for c in engine.calls if c[:2] == ('network', 'create')]), 2)
 
     def test_swapped_images_fail(self):
         code, _, err = run_main(['linux/amd64=b', 'linux/arm64=a'], FakeEngine(self.images()))
@@ -192,6 +221,28 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('linux/arm64: audio canary captured silence', err)
         self.assertEqual(engine.running, set())
+        self.assertEqual(engine.networks, set())
+
+    def test_run_name_collision_does_not_remove_another_container(self):
+        engine = FakeEngine(self.images(), fail_run=True)
+        other = 'f' * 64
+        engine.running.add(other)
+        code, _, err = run_main(['linux/arm64=b'], engine)
+        self.assertEqual(code, 1)
+        self.assertIn('docker run failed', err)
+        self.assertEqual(engine.running, {other})
+        self.assertEqual(engine.networks, set())
+        self.assertFalse(any(c[0] == 'rm' for c in engine.calls))
+
+    def test_network_creation_failure_does_not_remove_another_network(self):
+        engine = FakeEngine(self.images(), fail_network_create=True)
+        other = 'f' * 64
+        engine.networks.add(other)
+        code, _, err = run_main(['linux/arm64=b'], engine)
+        self.assertEqual(code, 1)
+        self.assertIn('docker network failed', err)
+        self.assertEqual(engine.networks, {other})
+        self.assertFalse(any(c[:2] == ('network', 'rm') for c in engine.calls))
 
     def test_bad_targets_fail(self):
         for argv, want in [

@@ -31,6 +31,8 @@ container output.
 import argparse
 import json
 import pathlib
+import re
+import secrets
 import subprocess
 import sys
 import time
@@ -117,9 +119,8 @@ def judge_health(status, body, platform):
     return float(rms)
 
 
-def run_args(image, platform, name, seccomp, uid=DEFAULT_UID, gid=DEFAULT_UID):
-    """The per-session run contract (browserruntime.RunSpec.Args), on the default
-    network, with --platform so the engine runs exactly the image under test."""
+def run_args(image, platform, name, network, seccomp, uid=DEFAULT_UID, gid=DEFAULT_UID):
+    """The per-session run contract on a fresh network for this canary."""
     owner = f'uid={uid},gid={gid}'
     return [
         'run', '-d',
@@ -127,6 +128,7 @@ def run_args(image, platform, name, seccomp, uid=DEFAULT_UID, gid=DEFAULT_UID):
         '--pull', 'never',
         '--name', name,
         '--label', f'{CANARY_LABEL}=1',
+        '--network', network,
         '--user', f'{uid}:{gid}',
         '--cap-drop', 'ALL',
         '--security-opt', 'no-new-privileges',
@@ -202,17 +204,33 @@ def validate(engine, image, platform, seccomp, name, **wait):
     if not isinstance(inspect, list) or len(inspect) != 1:
         raise Failed(f'{platform}: image is not present locally')
     labels = judge_platform(inspect[0], platform)
+    network = ''
+    container = ''
     try:
-        engine.run(*run_args(image, platform, name, seccomp))
-        port = parse_port(engine.run('port', name, f'{CONTROL_PORT}/tcp'))
+        created = engine.run('network', 'create', '--driver', 'bridge',
+                             '--label', f'{CANARY_LABEL}=1', f'{name}-net').strip()
+        if not re.fullmatch(r'[0-9a-f]{12,64}', created):
+            raise Failed(f'{platform}: network create returned no ID')
+        network = created
+        started = engine.run(*run_args(image, platform, name, network, seccomp)).strip()
+        if not re.fullmatch(r'[0-9a-f]{12,64}', started):
+            raise Failed(f'{platform}: container run returned no ID')
+        container = started
+        port = parse_port(engine.run('port', container, f'{CONTROL_PORT}/tcp'))
         rms = wait_health(engine, port, platform, **wait)
-        recorded = engine.run('exec', name, 'cat', CHROMIUM_MAJOR_FILE)
+        recorded = engine.run('exec', container, 'cat', CHROMIUM_MAJOR_FILE)
         major = judge_major(labels.get(LABEL_CHROMIUM_MAJOR, ''), recorded, platform)
     finally:
-        try:
-            engine.run('rm', '-f', name)
-        except Failed:
-            pass
+        if container:
+            try:
+                engine.run('rm', '-f', container)
+            except Failed:
+                pass
+        if network:
+            try:
+                engine.run('network', 'rm', network)
+            except Failed:
+                pass
     return major, rms
 
 
@@ -227,7 +245,7 @@ def main(argv=None, engine=None):
     seen = set()
     for target in args.targets:
         platform, _, image = target.partition('=')
-        name = 'browser-runtime-canary-' + platform.replace('/', '-')
+        name = 'browser-runtime-canary-' + platform.replace('/', '-') + '-' + secrets.token_hex(8)
         try:
             parse_platform(platform)
             if platform in seen:
