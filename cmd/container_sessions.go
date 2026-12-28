@@ -224,6 +224,34 @@ func newContainerSessionCommands(nodeDir *string) []*cobra.Command {
 			},
 		})
 	}
+	out = append(out, &cobra.Command{
+		Use:   "destroy <name>",
+		Short: "Erase a container session no longer declared: container, volume and sealed credentials",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, names []string) error {
+			if declaredsession.ValidateName(names[0]) != nil {
+				return declaredsession.ErrConfig
+			}
+			selected, err := selectedDeclaredNodeDir(cmd, *nodeDir)
+			if err != nil {
+				return err
+			}
+			if err := refuseDestroyDeclared(selected, names[0]); err != nil {
+				return err
+			}
+			runner, err := newContainerSessionRunner(selected, false)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 3*time.Minute)
+			defer cancel()
+			if err := runner.Destroy(ctx, names[0]); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s destroyed\n", names[0])
+			return nil
+		},
+	})
 	credential := &cobra.Command{Use: "credential", Short: "Manage a container session's sealed credentials"}
 	credential.AddCommand(&cobra.Command{
 		Use:   "set <name> <credential>",
@@ -250,6 +278,24 @@ func newContainerSessionCommands(nodeDir *string) []*cobra.Command {
 		},
 	})
 	return append(out, credential)
+}
+
+// refuseDestroyDeclared keeps destroy from erasing a session the node still
+// declares (the boot reconciler would otherwise treat it as never started).
+// An unreadable sessions.yaml refuses too: it cannot prove the name is gone.
+// A node with no sessions.yaml at all declares nothing.
+func refuseDestroyDeclared(nodeDir, name string) error {
+	snapshot, err := declaredsession.LoadConfig(nodeDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot read the session declarations, refusing to destroy %q: %w", name, err)
+	}
+	if _, ok := snapshot.Lookup(name); ok {
+		return fmt.Errorf("%q is still declared; remove it from sessions.yaml before destroying it", name)
+	}
+	return nil
 }
 
 // setContainerCredential seals one declared credential, merging into whatever
