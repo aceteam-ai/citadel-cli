@@ -48,6 +48,7 @@
         <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-files"> Use files</label></p><p class="muted">Read, create and overwrite files in the Citadel workspace, and upload them to web pages.</p>
         <details><summary>Which folders</summary><p>Default workspace: <code id="perm-workspace"></code> <button id="reveal-workspace" type="button">Show in folder</button> <span id="reveal-workspace-message" role="status"></span></p><p id="perm-read-folders"></p></details>
         <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-shell"> Run commands</label></p><p class="muted">Commands can read, change or delete files. A node passcode is also required.</p>
+        <p class="permission-row"><label><input type="checkbox" role="switch" id="perm-compute"> Share compute</label></p><p class="muted">AceTeam may run embeddings and local AI models here. That uses this PC's processor and graphics card and raises its power draw while a job runs. It doesn't open files or run commands.</p>
         <p class="permission-row"><button id="perm-passcode" type="button">Set passcode...</button></p><p id="perm-passcode-state" class="muted">Set a passcode before allowing commands.</p>
         <p class="permission-row">Terminal and screen <span id="perm-other-state" class="right">Off</span></p><p id="node-perms-message" role="status"></p>
       </section>

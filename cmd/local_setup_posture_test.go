@@ -490,7 +490,7 @@ func TestSetNodeSurfaceRefusesADamagedFile(t *testing.T) {
 func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 	rt := newLocalCobrowseRuntime(localCobrowseOptions{ownerDir: func() string { return t.TempDir() }, browser: newCmdFakeBrowser(), policy: allowAllURLs})
 	defer rt.close()
-	names := []string{"local_permission_set", "local_files_enable", "local_shell_enable", "local_node_permissions", "local_disconnect", "local_worker_start", "local_passcode_set", "local_node_passcode", "local_set_passcode", "local_update_enable", "local_reveal", "local_connect_replace"}
+	names := []string{"local_permission_set", "local_files_enable", "local_shell_enable", "local_node_permissions", "local_disconnect", "local_worker_start", "local_passcode_set", "local_node_passcode", "local_set_passcode", "local_update_enable", "local_reveal", "local_connect_replace", "local_share_compute", "local_compute_enable"}
 	var lines []string
 	for i, n := range names {
 		lines = append(lines, `{"jsonrpc":"2.0","id":`+jsonString2(i+1)+`,"method":"tools/call","params":{"name":"`+n+`","arguments":{"surface":"shell","enabled":true}}}`)
