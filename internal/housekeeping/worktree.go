@@ -32,7 +32,7 @@ type WorktreeEvidence struct {
 // so Git's ownership check limits that to repositories the caller owns.
 // Callers must not treat this as cleanup authorization.
 func InspectWorktree(ctx context.Context, path string) (WorktreeEvidence, error) {
-	if ctx == nil || path == "" || !filepath.IsAbs(path) {
+	if ctx == nil || path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return WorktreeEvidence{}, ErrWorktreeInspect
 	}
 	info, err := os.Lstat(path)
