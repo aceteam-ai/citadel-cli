@@ -340,7 +340,9 @@ directories but not their child directories. An empty root is valid.
 
 The result contains entry/file counts, logical bytes for regular files only,
 and the newest mtime including directories and the root. It retains no names
-or paths. Directory bytes are excluded. Hard links may be counted more than
+or paths in the result. A read error names the quoted root-relative path of the
+failing entry and stage, never the caller's absolute root. Directory bytes are
+excluded. Hard links may be counted more than
 once, sparse files are logical sizes, timestamps are not verified activity
 history, and a concurrent walk is not an atomic snapshot. The result is not an
 estimate of physically reclaimable space or evidence of complete live state.

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -18,22 +19,28 @@ var (
 	ErrTreeCanceled    = errors.New("housekeeping_tree_canceled")
 )
 
-// treeReadError says which read failed and at what depth (#2470), so a failed
-// inspection can be traced without an entry name. The stage is a fixed token
-// and the depth a number: neither carries a path, so the no-names contract of
-// InspectTree holds. errors.Is matches ErrTreeRead.
+// treeReadError says which read failed, on which quoted root-relative path,
+// and at what depth (#2470), so sibling failures are distinguishable without
+// retaining the caller's absolute root or any file contents. errors.Is matches
+// ErrTreeRead.
 type treeReadError struct {
 	stage string
+	path  string
 	depth int
 }
 
 func (e treeReadError) Error() string {
-	return fmt.Sprintf("%s: %s at depth %d", ErrTreeRead.Error(), e.stage, e.depth)
+	return fmt.Sprintf("%s: %s %q at depth %d", ErrTreeRead.Error(), e.stage, e.path, e.depth)
 }
 
 func (e treeReadError) Is(target error) bool { return target == ErrTreeRead }
 
-func treeRead(stage string, depth int) error { return treeReadError{stage: stage, depth: depth} }
+func treeRead(stage, path string, depth int) error {
+	if path == "" {
+		path = "."
+	}
+	return treeReadError{stage: stage, path: path, depth: depth}
+}
 
 // TreeLimits are mandatory. They bound retained directory entries, traversal
 // depth and aggregate work, not the duration of an individual filesystem call.
@@ -73,7 +80,9 @@ func (t TreeInventory) Observation(observedAt time.Time) Observation {
 
 // InspectTree inspects only a caller-opened root. It opens directories, never
 // file contents, and never writes or removes entries. It retains no entry
-// names in the result or errors. The caller retains ownership of root.
+// names or paths in the result. A read error names only the quoted
+// root-relative path of the failing entry, never the caller's absolute root.
+// The caller retains ownership of root.
 //
 // Symlinks and non-regular entries are refused when observed. Directory identity
 // is checked after opening, but this is not a race-free safety proof. os.Root
@@ -115,9 +124,9 @@ func inspectTree(ctx context.Context, root *os.Root, limits TreeLimits, cutoff t
 	}
 	rootInfo, err := root.Stat(".")
 	if err != nil || !rootInfo.IsDir() {
-		return TreeInventory{}, treeRead("stat_root", 0)
+		return TreeInventory{}, treeRead("stat_root", ".", 0)
 	}
-	if err := inspectDirectory(ctx, root, rootInfo, limits, 0, &result, cutoff, ages); err != nil {
+	if err := inspectDirectory(ctx, root, rootInfo, limits, ".", 0, &result, cutoff, ages); err != nil {
 		return TreeInventory{}, err
 	}
 	if ages != nil {
@@ -127,13 +136,13 @@ func inspectTree(ctx context.Context, root *os.Root, limits TreeLimits, cutoff t
 	return result, nil
 }
 
-func inspectDirectory(ctx context.Context, root *os.Root, rootInfo os.FileInfo, limits TreeLimits, depth int, result *TreeInventory, cutoff time.Time, ages *agedCounts) (err error) {
+func inspectDirectory(ctx context.Context, root *os.Root, rootInfo os.FileInfo, limits TreeLimits, rel string, depth int, result *TreeInventory, cutoff time.Time, ages *agedCounts) (err error) {
 	if ctx.Err() != nil {
 		return ErrTreeCanceled
 	}
 	info, err := root.Stat(".")
 	if err != nil || !info.IsDir() {
-		return treeRead("stat_directory", depth)
+		return treeRead("stat_directory", rel, depth)
 	}
 	if !sameFilesystem(rootInfo, info) {
 		return ErrTreeUnsupported
@@ -143,11 +152,11 @@ func inspectDirectory(ctx context.Context, root *os.Root, rootInfo os.FileInfo, 
 	}
 	dir, err := root.Open(".")
 	if err != nil {
-		return treeRead("open_directory", depth)
+		return treeRead("open_directory", rel, depth)
 	}
 	defer func() {
 		if closeErr := dir.Close(); err == nil && closeErr != nil {
-			err = treeRead("close_directory", depth)
+			err = treeRead("close_directory", rel, depth)
 		}
 	}()
 	for {
@@ -156,7 +165,7 @@ func inspectDirectory(ctx context.Context, root *os.Root, rootInfo os.FileInfo, 
 		}
 		entries, readErr := dir.ReadDir(64)
 		if readErr != nil && readErr != io.EOF {
-			return treeRead("read_directory", depth)
+			return treeRead("read_directory", rel, depth)
 		}
 		for _, entry := range entries {
 			if ctx.Err() != nil {
@@ -165,9 +174,10 @@ func inspectDirectory(ctx context.Context, root *os.Root, rootInfo os.FileInfo, 
 			if result.Entries >= uint64(limits.MaxEntries) {
 				return ErrTreeLimit
 			}
+			entryPath := filepath.Join(rel, entry.Name())
 			info, statErr := root.Lstat(entry.Name())
 			if statErr != nil {
-				return treeRead("lstat_entry", depth)
+				return treeRead("lstat_entry", entryPath, depth)
 			}
 			if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
 				return ErrTreeUnsupported
@@ -185,23 +195,23 @@ func inspectDirectory(ctx context.Context, root *os.Root, rootInfo os.FileInfo, 
 				}
 				child, openErr := root.OpenRoot(entry.Name())
 				if openErr != nil {
-					return treeRead("open_child", depth)
+					return treeRead("open_child", entryPath, depth)
 				}
 				opened, statErr := child.Stat(".")
 				var walkErr error
 				if statErr != nil || !os.SameFile(info, opened) {
-					walkErr = treeRead("verify_child", depth)
+					walkErr = treeRead("verify_child", entryPath, depth)
 				} else if !sameFilesystem(rootInfo, opened) {
 					walkErr = ErrTreeUnsupported
 				} else {
-					walkErr = inspectDirectory(ctx, child, rootInfo, limits, depth+1, result, cutoff, ages)
+					walkErr = inspectDirectory(ctx, child, rootInfo, limits, entryPath, depth+1, result, cutoff, ages)
 				}
 				closeErr := child.Close()
 				if walkErr != nil {
 					return walkErr
 				}
 				if closeErr != nil {
-					return treeRead("close_child", depth)
+					return treeRead("close_child", entryPath, depth)
 				}
 			} else {
 				if info.Size() < 0 || uint64(info.Size()) > math.MaxUint64-result.LogicalBytes {

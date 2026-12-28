@@ -225,14 +225,14 @@ func TestInspectTreeCanceledAndClosedRootsReturnFiniteErrors(t *testing.T) {
 	if !errors.Is(err, ErrTreeRead) || got != (TreeInventory{}) || strings.Contains(fmt.Sprint(err), dir) {
 		t.Fatal("closed root error exposed input", got, err)
 	}
-	if !strings.Contains(err.Error(), "stat_root at depth 0") {
+	if !strings.Contains(err.Error(), `stat_root "." at depth 0`) {
 		t.Fatal("closed root error does not name the failing read", err)
 	}
 }
 
-// A read that fails below the root names its stage and depth, never the
-// entry (#2470).
-func TestInspectTreeReadErrorNamesStageNotPath(t *testing.T) {
+// A read that fails below the root names its stage, quoted root-relative path
+// and depth, never the caller's absolute root (#2470).
+func TestInspectTreeReadErrorNamesRelativePathNotRoot(t *testing.T) {
 	dir := t.TempDir()
 	nested := filepath.Join(dir, "secret-name")
 	if err := os.Mkdir(nested, 0700); err != nil {
@@ -259,8 +259,20 @@ func TestInspectTreeReadErrorNamesStageNotPath(t *testing.T) {
 		t.Fatal("unreadable child accepted", got, err)
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "at depth 0") || strings.Contains(msg, "secret-name") || strings.Contains(msg, dir) {
-		t.Fatal("read error does not name its stage, or names a path:", msg)
+	if !strings.Contains(msg, `"secret-name" at depth 0`) || strings.Contains(msg, dir) {
+		t.Fatal("read error does not name its relative path, or exposed the root:", msg)
+	}
+}
+
+func TestTreeReadErrorsDistinguishSiblingPathsAtSameDepth(t *testing.T) {
+	first := treeRead("open_child", filepath.Join("parent", "first"), 2)
+	second := treeRead("open_child", filepath.Join("parent", "second"), 2)
+	if first.Error() == second.Error() {
+		t.Fatal("sibling failures at the same depth are indistinguishable")
+	}
+	if !strings.Contains(first.Error(), `"`+filepath.Join("parent", "first")+`"`) ||
+		!strings.Contains(second.Error(), `"`+filepath.Join("parent", "second")+`"`) {
+		t.Fatalf("sibling errors do not name their relative paths: %q %q", first, second)
 	}
 }
 
