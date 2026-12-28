@@ -1823,6 +1823,12 @@ is written before any paste, and a redelivered offer replays it without calling
 tmux. The message reaches tmux only on stdin, through a bracketed paste. Enter
 is pressed only when `laneop.ReadScreen` shows an empty, framed input box before
 the paste and exactly the message after it. Unrecognized screens refuse.
+A message holding LF refuses (`multiline_unsupported`) before any tmux call,
+because tmux adds the paste markers only when the pane asked for them;
+`draftHolds` accepts a collapsed-paste placeholder only when its line count
+matches, and a key press seen after Enter makes the outcome unknown.
+`Service.capture` scrubs history lines above the screen too
+(`scrubVisible`), so a secret wrapped across the top edge cannot escape.
 A send refusal is a successful result with `status: rejected`, because the
 server reads send status only from an end event. `jobprivacy.Retained` drops
 the message and the bind ticket from every retained rendering. The recognizer
