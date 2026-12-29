@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/catrust"
 	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
@@ -336,13 +337,24 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 }
 
 // localDoctorServer resolves the server the way the other commands do
-// (explicit flag, environment, saved api_base_url, default) from local state
-// only. Local-mode commands skip the root pre-run that resolves it for every
-// other command, so the doctor resolves it here.
+// (explicit flag, environment, saved api_base_url or private-CA binding,
+// default) from local state only. Local-mode commands skip the root pre-run
+// that resolves it for every other command, so the doctor resolves it here.
 func localDoctorServer() (string, bool, error) {
+	return localDoctorServerWithState(getDeviceConfigFromFile(), nodeConfigDirFn(), network.ResolveControlURL())
+}
+
+func localDoctorServerWithState(cfg *DeviceConfig, nodeDir, nexus string) (string, bool, error) {
 	saved := ""
-	if cfg := getDeviceConfigFromFile(); cfg != nil {
+	if cfg != nil {
 		saved = strings.TrimSpace(cfg.APIBaseURL)
+	}
+	if saved == "" {
+		var err error
+		saved, err = catrust.AuthOriginForNexus(nodeDir, nexus)
+		if err != nil {
+			return "", false, err
+		}
 	}
 	url, err := resolveServerSelection(rootServerSelection(saved))
 	return url, saved != "" && err == nil, err

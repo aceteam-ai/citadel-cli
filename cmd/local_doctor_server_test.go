@@ -3,9 +3,15 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
@@ -90,6 +96,57 @@ func TestRootServerSelectionUsesSavedAndRefusesSwitch(t *testing.T) {
 	}
 	if _, err := resolveServerSelection(rootServerSelection("server.example.test")); !errors.Is(err, errServerSwitch) {
 		t.Fatalf("a different named server on an enrolled PC must refuse, got %v", err)
+	}
+}
+
+func TestLocalDoctorServerHonorsPersistedPrivateCABinding(t *testing.T) {
+	t.Setenv("CITADEL_SERVER", "")
+	t.Setenv("CITADEL_AUTH_HOST", "")
+	dir := t.TempDir()
+	nexus := "https://nexus.tenant.test"
+	auth := "https://web.tenant.test"
+	pem := makePrivateCATestCA(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	digest := sha256.Sum256(pem)
+	record, err := json.Marshal(map[string]any{
+		"version": 1, "auth_origin": auth, "nexus_origin": nexus,
+		"sha256": hex.EncodeToString(digest[:]), "pem": string(pem),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityDir := filepath.Join(dir, "identity")
+	if err := os.Mkdir(identityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(identityDir, "control-ca.json")
+	if err := os.WriteFile(path, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cfg := range []*DeviceConfig{nil, {APIBaseURL: ""}} {
+		got, saved, err := localDoctorServerWithState(cfg, dir, nexus)
+		if err != nil || !saved || got != auth {
+			t.Fatalf("persisted binding: got %q, saved %v, err %v", got, saved, err)
+		}
+	}
+	selected := func() (string, bool, error) { return localDoctorServerWithState(nil, dir, nexus) }
+	if _, _, err := setupServerForEnrollment(selected, defaultControlPlaneServer); !errors.Is(err, errSetupServerMismatch) {
+		t.Fatalf("setup switched away from persisted binding: %v", err)
+	}
+	t.Setenv("CITADEL_SERVER", "https://other.example.test")
+	if _, _, err := selected(); !errors.Is(err, errServerSwitch) {
+		t.Fatalf("explicit server switched away from persisted binding: %v", err)
+	}
+	t.Setenv("CITADEL_SERVER", "")
+
+	if err := os.WriteFile(path, []byte(`{"version":1,"auth_origin":"https://web.tenant.test"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, saved, err := selected(); err == nil || got != "" || saved {
+		t.Fatalf("corrupt binding did not fail closed: got %q, saved %v, err %v", got, saved, err)
+	}
+	if _, _, err := setupServerForEnrollment(selected, defaultControlPlaneServer); err == nil {
+		t.Fatal("setup ignored corrupt private CA binding")
 	}
 }
 
