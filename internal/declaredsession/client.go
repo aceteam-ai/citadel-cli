@@ -12,6 +12,9 @@ type Client struct {
 	mu     sync.Mutex
 	stream bool
 	closed bool
+	// web binds a client returned by Manager.DialWeb to the web channel even
+	// when the caller omits AttachOptions.Web.
+	web bool
 }
 
 func DialHolder(ctx context.Context, session *SessionStore) (*Client, error) {
@@ -133,6 +136,7 @@ func (c *Client) Attach(ctx context.Context, opts AttachOptions) (*Attachment, e
 	request := frame("attach")
 	request.Incarnation, request.ReadOnly, request.TakeControl = c.hello.Incarnation, opts.ReadOnly, opts.TakeControl
 	request.Cols, request.Rows = opts.Cols, opts.Rows
+	request.Web = opts.Web || c.web
 	if c.framed.write(ctx, request) != nil {
 		return nil, ErrProtocol
 	}
