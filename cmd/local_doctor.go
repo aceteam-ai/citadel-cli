@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/catrust"
 	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
@@ -26,6 +27,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 type localDoctorDeps struct {
@@ -47,6 +49,13 @@ type localDoctorDeps struct {
 	// userWorker reports the per-user background worker (citadel-cli#1867 C3).
 	// Nil means not checked (non-Windows). It must only read state.
 	userWorker func() userWorkerState
+	// server reports the control plane this PC enrolls with, and whether it
+	// came from a saved enrollment (citadel-cli#1912). Nil means not checked.
+	// It must only read local state.
+	server func() (url string, saved bool, err error)
+	// setupPage omits the CLI's --server advice from the setup page. Its
+	// enrollment path does not yet use that selector.
+	setupPage bool
 	// exe is how fix lines refer to citadel (the full path, quoted if needed).
 	exe string
 }
@@ -83,6 +92,7 @@ func realLocalDoctorDeps(skipLaunch bool) localDoctorDeps {
 			return localaudit.Verify(filepath.Join(stateDir, localaudit.DirName))
 		},
 		uploads: localcobrowse.NewUploadSettings(stateDir, os.Getenv("CITADEL_LOCAL_UPLOADS")).Status,
+		server:  localDoctorServer,
 		exe:     "citadel",
 	}
 	if exe, err := citadelExecutable(); err == nil {
@@ -147,6 +157,9 @@ type localDoctorCheck struct {
 	Status string `json:"status"`
 	What   string `json:"what"`
 	Detail string `json:"detail"`
+	// Display is safe page copy for the Server line only. Other raw details
+	// can contain local paths and must remain in the copied report.
+	Display string `json:"display,omitempty"`
 	// Reason is a code the setup page has its own copy for; the command does
 	// not print it.
 	Reason string `json:"reason,omitempty"`
@@ -284,6 +297,27 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 		warn("Harness", fmt.Sprintf("no agent app is configured yet. Fix: %s local config copilot (or claude-code, claude-desktop, codex, opencode)", d.exe))
 	}
 
+	if d.server != nil {
+		switch url, saved, err := d.server(); {
+		case err != nil:
+			if d.setupPage && errors.Is(err, errSetupServerMismatch) {
+				warn("Server", "Setup enrollment cannot use the selected server. Start setup with the compatibility auth-service setting.")
+			} else {
+				warn("Server", fmt.Sprintf("%v. Fix: run `%s whoami` to see the saved server, and name that one", err, d.exe))
+			}
+		default:
+			detail := url + " (not enrolled yet)"
+			if !d.setupPage {
+				detail = url + " (not enrolled yet; --server chooses another AceTeam)"
+			}
+			if saved {
+				detail = url + " (saved enrollment)"
+			}
+			ok("Server", detail)
+			checks[len(checks)-1].Display = detail
+		}
+	}
+
 	if d.userWorker != nil {
 		uw := d.userWorker()
 		first := len(checks)
@@ -301,6 +335,55 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 
 	return checks, failed
 }
+
+// localDoctorServer resolves the server the way the other commands do
+// (explicit flag, environment, saved api_base_url or private-CA binding,
+// default) from local state only. Local-mode commands skip the root pre-run
+// that resolves it for every other command, so the doctor resolves it here.
+func localDoctorServer() (string, bool, error) {
+	return localDoctorServerWithState(getDeviceConfigFromFile(), nodeConfigDirFn(), network.ResolveControlURL())
+}
+
+func localDoctorServerWithState(cfg *DeviceConfig, nodeDir, nexus string) (string, bool, error) {
+	saved := ""
+	if cfg != nil {
+		saved = strings.TrimSpace(cfg.APIBaseURL)
+	}
+	if saved == "" {
+		var err error
+		saved, err = catrust.AuthOriginForNexus(nodeDir, nexus)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	url, err := resolveServerSelection(rootServerSelection(saved))
+	return url, saved != "" && err == nil, err
+}
+
+// rootServerSelection reads the root's persistent server flags, which every
+// subcommand shares, so a caller without its own cobra command (the setup
+// page) resolves the same selection the command line asked for.
+func rootServerSelection(saved string) serverSelection {
+	sel := serverSelection{
+		Env: os.Getenv("CITADEL_SERVER"), LegacyEnv: os.Getenv("CITADEL_AUTH_HOST"), Saved: saved,
+	}
+	if rootPersistentFlags == nil {
+		return sel
+	}
+	if f := rootPersistentFlags.Lookup("server"); f != nil {
+		sel.Flag, sel.FlagSet = f.Value.String(), f.Changed
+	}
+	if f := rootPersistentFlags.Lookup("auth-service"); f != nil {
+		sel.LegacyFlag, sel.LegacyFlagSet = f.Value.String(), f.Changed
+	}
+	return sel
+}
+
+// rootPersistentFlags is set in init: referring to rootCmd from a function
+// that rootCmd itself reaches would be an initialization cycle.
+var rootPersistentFlags *pflag.FlagSet
+
+func init() { rootPersistentFlags = rootCmd.PersistentFlags() }
 
 // minHeadlessMajor is the first Chromium release with --headless=new.
 const minHeadlessMajor = platform.MinHeadlessBrowserMajor
