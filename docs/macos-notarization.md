@@ -55,7 +55,7 @@ draft; publication remains a third, explicit human decision.
    command; the private file must be accessible only to that user and the
    public file must not be writable by group or others. Each is opened once
    and judged on the open file (`releasesign.readKeyFile`). Provision
-   these files manually until the setup helper lands; the release command
+   these files with the stage A setup helper below; the release command
    does not create keys.
 5. On the release machine, pin the expected 10-character Apple team ID in
    `~/.config/citadel-release/expected-apple-team-id`. Keep the file owned by
@@ -136,8 +136,9 @@ Consumers must require a successful stage A command exit.
 
 ### Unattended stage A agent (one poll)
 
-`scripts/stage_a_agent.py run` performs one poll; a later slice installs it as a
-per-user LaunchAgent. Its state directory (default `~/.citadel-stage-a`) must be
+`scripts/stage_a_agent.py run` performs one poll. The per-user LaunchAgent
+installed below invokes it. The agent unlocks the signing keychain after its
+draft and pin checks. Its state directory (default `~/.citadel-stage-a`) must be
 owned by the user with no group or other access. The gates run in this order,
 and each can only stop work:
 
@@ -160,12 +161,79 @@ The pin is the digest that `scripts/stage_a_agent.py pin-digest <checkout>`
 prints for the reviewed tree. Other packages compiled by
 `go run ./scripts/releasesign` rely on branch protection.
 
-It then runs the preflight and the Apple-only command from that clone with a
+It unlocks the dedicated keychain after the draft and pin checks, then runs
+the preflight and the Apple-only command from that clone with a
 scrubbed environment (`GOTOOLCHAIN=local`), records the outcome and removes the
 clone. Success requires exit 0 and a final `STAGE_A_SHA256` line. Each stage run
 writes one owner-only log of at most 256 KiB under `logs/`, and only the newest
 20 are kept. The agent reads only the hold-label issue query and the release list;
 it never edits a draft body, signs a manifest or publishes.
+
+### One-time LaunchAgent setup on the Mac
+
+Use a reviewed, clean checkout whose release scripts match the next release
+branch. Run these steps while logged in to the Mac's GUI as the account that
+will sign. Do not run the helper as root. Installation leaves the agent
+disabled and does not run a release.
+
+1. Outside this repository, prepare a Developer ID Application `.p12` and its
+   export passphrase, an App Store Connect team API `.p8` key and its key and
+   issuer IDs, and a fine-grained GitHub token for this repository. The token
+   needs repository contents read, issues read, actions read, checks read,
+   pull requests read, and releases read/write. Give the token an expiry.
+2. Run `scripts/stage-a-agent.sh install`. For a new signing keychain, the
+   helper generates a password, stores it as one generic item in the login
+   keychain, imports the `.p12`, sets the codesign partition list, and stores
+   the notary profile in the signing keychain. It prompts for the identity
+   passphrase and GitHub token. `security` receives those values through its
+   interactive stdin; `gh auth login` receives the token on stdin.
+   `notarytool store-credentials` receives the API private key through the
+   `.p8` file. It has no stdin form for the key, key ID and issuer ID, so the
+   helper passes only the file path and public identifiers on argv. The GitHub
+   login check uses the same scrubbed environment as the LaunchAgent, so an
+   install-shell token cannot stand in for stored authentication. Remove
+   the `.p12` and `.p8` files after confirming setup. A complete pre-existing
+   signing keychain and working notary profile are preserved; partial
+   pre-existing setup is refused for manual reconciliation.
+3. The helper generates a separate stage A Ed25519 attestation key, writes
+   an owner-only release-script pin, installs the Aqua LaunchAgent and leaves
+   it disabled. Copy only the attestation public key and approved team ID to
+   the release host's local config. Never move the release-signing private key
+   to the Mac. The plist has a 300-second interval, runs at login in the GUI
+   session and contains no secret in arguments or environment. Its stdout and
+   stderr paths are under the private agent log directory. The runner caps
+   each release log at 256 KiB and retains only 20; the helper truncates the
+   launchd files if they exceed 256 KiB before a poll.
+4. Verify locally on the Mac: `scripts/stage-a-agent.sh status`,
+   `scripts/stage-a-preflight.sh`, and a disabled invocation of
+   `scripts/stage-a-agent.sh run`. Inspect the installed plist with
+   `plutil -lint` and confirm its arguments and environment contain no secret.
+   Inspect the live `security`, `xcrun`, `gh` and `openssl` process arguments
+   for each credential step. The Linux fake-runner tests cannot prove native
+   prompt behavior. Confirm the notary profile's read-only history query and
+   a scratch codesign from the LaunchAgent's GUI session.
+5. After reviewing the pin and draft list, run `scripts/stage-a-agent.sh
+   enable`. Watch the first poll and its bounded log. `scripts/stage-a-agent.sh
+   disable` is the local kill switch. An open `release-hold` issue is the
+   remote hold. After a reviewed release-script change, disable, update the
+   checkout, run `scripts/stage-a-agent.sh pin`, then re-enable. Never clear a
+   refusal ledger entry automatically.
+6. To remove this setup, run `scripts/stage-a-agent.sh uninstall`. It disables
+   the job, boots it out of launchd, removes the plist, pin and helper-created
+   attestation key, logs out only the helper-added GitHub account when its
+   stored credential is unchanged, removes only its added keychain search-list
+   entry and deletes a helper-created signing keychain. It removes the stored
+   keychain password item from login; other
+   login-keychain items are unchanged. It retains the ledger and logs for
+   operator review. A previously existing signing keychain and GitHub login
+   are preserved.
+
+Native acceptance still requires checking that `security` accepts the
+interactive stdin forms for creation, unlock, import and partition-list setup,
+that `notarytool` stores the API key in the selected keychain, and that the GUI
+LaunchAgent passes the read-only preflight after login and wake. Keep the agent
+disabled until those checks pass. The first unattended release is a separate
+observed gate.
 
 ### Stage B: manifest signing, on the release machine
 
