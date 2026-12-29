@@ -118,8 +118,8 @@ func TestEnrollDeviceChangedOwnerCannotInheritPriorPin(t *testing.T) {
 	writeOwnerPinFixture(t, h.configDir, ownerPinA, "prior-org", "prior@example.test")
 	h.opts.ForceNew = true
 	h.deps.hasState = func() bool { return true }
-	// An older server does not attest the owner ID; it still names the new
-	// account, which must be enough to refuse the previous owner's pin.
+	// An older server omits the immutable owner ID, so relinking must clear
+	// the previous pin regardless of the display account fields.
 	h.mock.SetSuccessToken(&nexus.TokenResponse{
 		Authkey:        enrollTestAuthkey,
 		DeviceAPIToken: enrollTestAPIToken,
@@ -137,7 +137,28 @@ func TestEnrollDeviceChangedOwnerCannotInheritPriorPin(t *testing.T) {
 	}
 }
 
-func TestSaveDeviceConfigPreservesPinForSameAccountRefresh(t *testing.T) {
+func TestEnrollDeviceSameEmailWithoutOwnerIDClearsPriorPin(t *testing.T) {
+	h := newEnrollHarness(t, 1)
+	writeOwnerPinFixture(t, h.configDir, ownerPinA, "org-test", "user@example.test")
+	h.opts.ForceNew = true
+	h.deps.hasState = func() bool { return true }
+	h.mock.SetSuccessToken(&nexus.TokenResponse{
+		Authkey:        enrollTestAuthkey,
+		DeviceAPIToken: enrollTestAPIToken,
+		APIBaseURL:     "https://api.example.test",
+		OrgID:          "org-test",
+		UserEmail:      "user@example.test",
+	})
+
+	if _, err := h.run(context.Background()); err != nil {
+		t.Fatalf("relink: %v", err)
+	}
+	if got, present := h.config()["owner_user_id"]; present {
+		t.Fatalf("relink without attested owner kept the prior pin: %v", got)
+	}
+}
+
+func TestSaveDeviceConfigDropsPinWithoutAttestedOwnerOnSameEmailRefresh(t *testing.T) {
 	dir := t.TempDir()
 	base := &nexus.TokenResponse{
 		DeviceAPIToken: "bearer",
@@ -155,8 +176,8 @@ func TestSaveDeviceConfigPreservesPinForSameAccountRefresh(t *testing.T) {
 	if err := saveDeviceConfigToDir(dir, &refresh); err != nil {
 		t.Fatal(err)
 	}
-	if got := readOwnerPin(t, dir); got != ownerPinA {
-		t.Fatalf("same-account refresh pin = %q, want %q", got, ownerPinA)
+	if got := readOwnerPin(t, dir); got != "" {
+		t.Fatalf("same-org and same-email refresh retained an unattested owner pin: %q", got)
 	}
 }
 
@@ -227,7 +248,7 @@ func TestSaveDeviceConfigDropsPinWhenResponseOmitsAccount(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got := readOwnerPin(t, dir); got != "" {
-				t.Fatalf("pin kept without a fully matching authenticated account: %q", got)
+				t.Fatalf("pin kept without an attested owner ID: %q", got)
 			}
 		})
 	}

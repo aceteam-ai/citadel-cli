@@ -1361,17 +1361,12 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 	}
 	// Persist the authenticated owner pin beside org_id (citadel-cli#2030).
 	// SESSION_SEARCH requires it to match the server-attested owner. The pin is
-	// only ever taken from this authenticated response: when the response omits
-	// it, keep an existing pin only if the response still names the same
-	// account -- both org and user email present and equal to the stored org_id
-	// and user_email. Anything less deletes the pin, so a changed owner (or a
-	// response that no longer identifies one) cannot inherit it silently.
-	switch {
-	case token.OwnerUserID != "":
+	// only ever taken from this authenticated response. Org ID and display
+	// email cannot attest an immutable owner, so a response without an owner
+	// ID clears any prior pin, even when those fields match the old config.
+	if token.OwnerUserID != "" {
 		config["owner_user_id"] = token.OwnerUserID
-	case ownerPinAccountsForResponse(config, token):
-		// same account confirmed by both org and user email: keep the pin
-	default:
+	} else {
 		delete(config, "owner_user_id")
 	}
 	if token.OrgID != "" {
@@ -1423,25 +1418,6 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 	fixStatePermissionsFn()
 
 	return nil
-}
-
-// ownerPinAccountsForResponse reports whether an owner_user_id already in
-// config may be kept when an authenticated device-auth response does not carry
-// one. It is true only when the response still names the same account: both
-// its org and user email are non-empty and equal the stored org_id and
-// user_email. A missing field, or a different org or user, means the response
-// no longer confirms the pinned account, so the pin must go rather than let a
-// changed owner inherit it silently.
-func ownerPinAccountsForResponse(config map[string]interface{}, token *nexus.TokenResponse) bool {
-	if _, pinned := config["owner_user_id"]; !pinned {
-		return true
-	}
-	if token.OrgID == "" || token.UserEmail == "" {
-		return false
-	}
-	storedOrg, _ := config["org_id"].(string)
-	storedEmail, _ := config["user_email"].(string)
-	return storedOrg == token.OrgID && storedEmail == token.UserEmail
 }
 
 // seedAceteamAPIKeyFromLegacyFile carries aceteam_api_key forward from
