@@ -3178,6 +3178,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !workPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		BrowserEnabled:            nodeBrowserEnabled,
 		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
@@ -3708,6 +3709,9 @@ func sensitiveCapabilityPasscodeWarning(perms *config.Permissions) string {
 	}
 	if perms.Desktop {
 		enabled = append(enabled, "Desktop")
+	}
+	if perms.Browser && perms.SetupPosture == "" {
+		enabled = append(enabled, "Browser")
 	}
 	if perms.Files {
 		enabled = append(enabled, "Files")
@@ -4643,6 +4647,7 @@ func permissionsToHeartbeat(p *config.Permissions) *heartbeat.PermissionState {
 	return &heartbeat.PermissionState{
 		Console:     p.Console,
 		Desktop:     p.Desktop,
+		Browser:     p.Browser,
 		Files:       p.Files,
 		Services:    p.Services,
 		SSH:         p.SSH,
@@ -4685,6 +4690,7 @@ func permissionsToHeartbeatWithApplied(desired, applied *config.Permissions) *he
 		state.Applied = &heartbeat.AppliedPermissionState{
 			Console:  applied.Console,
 			Desktop:  applied.Desktop,
+			Browser:  applied.Browser,
 			Files:    applied.Files,
 			Services: applied.Services,
 			SSH:      applied.SSH,
