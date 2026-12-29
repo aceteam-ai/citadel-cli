@@ -59,10 +59,24 @@ elif name == 'xcrun':
     if args[1] == 'history' and not state.get('notary'): sys.exit(1)
     if args[1] == 'store-credentials': state['notary'] = True; save()
 elif name == 'gh':
-    if args[0:2] == ['auth', 'status'] and not state.get('gh'): sys.exit(1)
+    if args[0:2] == ['auth', 'status']:
+        if os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'): sys.exit(0)
+        if not state.get('gh'): sys.exit(1)
     if args[0:2] == ['auth', 'login']:
-        state['gh'] = bool(sys.stdin.read().strip()); save()
-    if args[0:2] == ['auth', 'logout']: state['gh'] = False; save()
+        token = sys.stdin.read().strip()
+        state['gh_accounts'] = {'stage-a-user': token}
+        state['active'] = 'stage-a-user'
+        state['gh'] = bool(token); save()
+    if args[0:2] == ['api', 'user']: print(state['active'])
+    if args[0:2] == ['auth', 'token']:
+        account = args[args.index('--user') + 1]
+        token = state.get('gh_accounts', {}).get(account)
+        if not token: sys.exit(1)
+        print(token)
+    if args[0:2] == ['auth', 'logout']:
+        account = args[args.index('--user') + 1]
+        state['gh_accounts'].pop(account, None)
+        state['gh'] = bool(state['gh_accounts']); save()
 elif name == 'openssl':
     if args[0] == 'genpkey': pathlib.Path(args[args.index('-out') + 1]).write_text('private')
     elif args[0] == 'pkey': print('public')
@@ -102,6 +116,23 @@ class SetupTests(unittest.TestCase):
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
+        real_agent_environment = setup.agent_environment
+
+        def fake_agent_environment():
+            env = real_agent_environment()
+            env.update({
+                'PATH': str(self.bin) + os.pathsep + env['PATH'],
+                'HOME': str(self.base),
+                'FAKE_RECORD': str(self.record),
+                'FAKE_STATE': str(self.state),
+                'FAKE_LOGIN': str(login),
+            })
+            return env
+
+        patcher = mock.patch.object(setup, 'agent_environment',
+                                    side_effect=fake_agent_environment)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def calls(self):
         return [json.loads(line) for line in self.record.read_text().splitlines()]
@@ -149,11 +180,15 @@ class SetupTests(unittest.TestCase):
         calls = self.calls()[before:]
         expected = [
             ['launchctl', 'bootout'], ['gh', 'auth', 'logout'],
-            ['security', 'list-keychains'], ['security', 'delete-generic-password'],
+            ['security', 'list-keychains'], ['security', 'list-keychains'],
+            ['security', 'delete-generic-password'],
             ['security', 'delete-keychain'],
         ]
-        selected = [c[:len(prefix)] for c in calls for prefix in expected
-                    if c[:len(prefix)] == prefix]
+        selected = []
+        for call in calls:
+            prefix = call[:3] if call[:2] == ['gh', 'auth'] else call[:2]
+            if prefix in expected:
+                selected.append(prefix)
         self.assertEqual(selected, expected)
         self.assertFalse((setup.paths()['state'] / 'enabled').exists())
         self.assertFalse(setup.paths()['plist'].exists())
@@ -165,7 +200,8 @@ class SetupTests(unittest.TestCase):
         p = setup.paths()
         p['keychain'].touch(mode=0o600)
         self.state.write_text(json.dumps({'identity': True, 'notary': True,
-                                          'gh': True}))
+                                          'gh': True,
+                                          'search': [str(p['login']), str(p['keychain'])]}))
         with mock.patch.object(setup.getpass, 'getpass', return_value='EXISTINGPW123'):
             setup.install()
         before = len(self.calls())
@@ -175,6 +211,44 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(any(c[:2] == ['security', 'delete-keychain'] for c in calls))
         self.assertFalse(any(c[:3] == ['gh', 'auth', 'logout'] for c in calls))
         self.assertEqual(json.loads(self.state.read_text())['gh'], True)
+        self.assertEqual(json.loads(self.state.read_text())['search'],
+                         [str(p['login']), str(p['keychain'])])
+
+    def test_install_ignores_shell_only_github_token(self):
+        with mock.patch.dict(os.environ, {'GH_TOKEN': 'SHELL_ONLY_TOKEN',
+                                          'GITHUB_TOKEN': 'SHELL_ONLY_TOKEN'}):
+            self.test_install_keeps_all_secret_values_out_of_child_arguments()
+        self.assertIn('gh_token', setup.load_manifest(setup.paths())['steps'])
+        self.assertTrue(any(c[:3] == ['gh', 'auth', 'login'] for c in self.calls()))
+
+    def test_uninstall_preserves_later_github_account_and_keychain(self):
+        self.test_install_keeps_all_secret_values_out_of_child_arguments()
+        p = setup.paths()
+        other_keychain = str(self.base / 'Library/Keychains/other.keychain-db')
+        state = json.loads(self.state.read_text())
+        state['gh_accounts']['later-user'] = 'LATER_TOKEN'
+        state['active'] = 'later-user'
+        state['search'].append(other_keychain)
+        self.state.write_text(json.dumps(state))
+        before = len(self.calls())
+        setup.uninstall()
+        calls = self.calls()[before:]
+        self.assertIn(['gh', 'auth', 'logout', '--hostname', 'github.com',
+                       '--user', 'stage-a-user'], calls)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state['gh_accounts'], {'later-user': 'LATER_TOKEN'})
+        self.assertEqual(state['search'], [str(p['login']), other_keychain])
+
+    def test_uninstall_refuses_replaced_github_credential(self):
+        self.test_install_keeps_all_secret_values_out_of_child_arguments()
+        state = json.loads(self.state.read_text())
+        state['gh_accounts']['stage-a-user'] = 'REPLACED_TOKEN'
+        self.state.write_text(json.dumps(state))
+        with self.assertRaisesRegex(setup.SetupError, 'credential changed'):
+            setup.uninstall()
+        self.assertEqual(json.loads(self.state.read_text())['gh_accounts'],
+                         {'stage-a-user': 'REPLACED_TOKEN'})
+        self.assertFalse(any(c[:3] == ['gh', 'auth', 'logout'] for c in self.calls()))
 
 
 if __name__ == '__main__':

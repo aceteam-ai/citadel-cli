@@ -8,6 +8,8 @@ for unattended GUI-session runs, not isolation from the same macOS user.
 """
 
 import getpass
+import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -39,9 +41,9 @@ def require(condition, reason):
         raise SetupError(reason)
 
 
-def run(argv, *, input_bytes=None, capture=False):
+def run(argv, *, input_bytes=None, capture=False, env=None):
     result = subprocess.run(argv, input=input_bytes, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, check=False)
+                            stderr=subprocess.DEVNULL, check=False, env=env)
     require(result.returncode == 0, f'{argv[0]} step failed')
     return result.stdout if capture else b''
 
@@ -61,6 +63,15 @@ def home():
 
 def root():
     return pathlib.Path(__file__).resolve().parent.parent
+
+
+def agent_environment():
+    """Use the runner's scrubbed environment when inspecting stored gh auth."""
+    spec = importlib.util.spec_from_file_location(
+        'stage_a_agent_for_setup', pathlib.Path(__file__).with_name('stage_a_agent.py'))
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    return agent.scrubbed_env()
 
 
 def paths():
@@ -101,7 +112,7 @@ def save_manifest(p, data):
 
 def load_manifest(p):
     if not p['manifest'].exists():
-        return {'steps': [], 'original_search_list': []}
+        return {'steps': []}
     info = p['manifest'].lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
             and not info.st_mode & 0o077, 'setup record is not private')
@@ -180,7 +191,6 @@ def install():
             check_keychain(p['keychain'])
             mark(p, data, 'existing_keychain')
         else:
-            data['original_search_list'] = search_list()
             password = secrets.token_urlsafe(32)
             security_input(f'create-keychain -p {password} {quoted(p["keychain"])}')
             require(p['keychain'].is_file(), 'signing keychain was not created')
@@ -214,8 +224,9 @@ def install():
                 'existing signing keychain must hold one identity')
     if 'search_list' not in steps:
         current = search_list()
-        if 'existing_keychain' in steps:
-            data['original_search_list'] = current
+        data['added_signing_keychain'] = (data.get('added_signing_keychain', False)
+                                          or str(p['keychain']) not in current)
+        save_manifest(p, data)
         if str(p['keychain']) not in current:
             run(['security', 'list-keychains', '-d', 'user', '-s', *current,
                  str(p['keychain'])])
@@ -252,13 +263,24 @@ def install():
                  '--keychain', str(p['keychain'])])
             mark(p, data, 'notary')
     if 'gh_token' not in steps and 'existing_gh_auth' not in steps:
-        status = subprocess.run(['gh', 'auth', 'status'], stdout=subprocess.DEVNULL,
+        auth_env = agent_environment()
+        status = subprocess.run(['gh', 'auth', 'status', '--hostname', 'github.com'],
+                                env=auth_env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
         if status.returncode:
             token = getpass.getpass('Fine-grained GitHub token: ')
             require(token, 'GitHub token is required')
             run(['gh', 'auth', 'login', '--hostname', 'github.com', '--with-token'],
-                input_bytes=(token + '\n').encode())
+                input_bytes=(token + '\n').encode(), env=auth_env)
+            account = run(['gh', 'api', 'user', '--jq', '.login'],
+                          capture=True, env=auth_env).decode().strip()
+            require(re.fullmatch(r'[A-Za-z0-9-]{1,39}', account),
+                    'stored GitHub account is invalid')
+            stored = run(['gh', 'auth', 'token', '--hostname', 'github.com',
+                          '--user', account], capture=True, env=auth_env).decode().strip()
+            require(stored == token, 'stored GitHub credential differs from the supplied token')
+            data['github_account'] = account
+            data['github_token_sha256'] = hashlib.sha256(stored.encode()).hexdigest()
             mark(p, data, 'gh_token')
         else:
             mark(p, data, 'existing_gh_auth')
@@ -324,15 +346,31 @@ def uninstall():
             p['public'].unlink(missing_ok=True)
             p['attest'].unlink(missing_ok=True)
         elif step == 'gh_token':
-            run(['gh', 'auth', 'logout', '--hostname', 'github.com'])
+            account = data.get('github_account')
+            fingerprint = data.get('github_token_sha256')
+            require(isinstance(account, str) and
+                    re.fullmatch(r'[A-Za-z0-9-]{1,39}', account) and
+                    isinstance(fingerprint, str) and
+                    re.fullmatch(r'[0-9a-f]{64}', fingerprint),
+                    'stored GitHub account is missing; reconcile it manually')
+            auth_env = agent_environment()
+            stored = run(['gh', 'auth', 'token', '--hostname', 'github.com',
+                          '--user', account], capture=True, env=auth_env).decode().strip()
+            require(hashlib.sha256(stored.encode()).hexdigest() == fingerprint,
+                    'stored GitHub credential changed; remove it manually')
+            run(['gh', 'auth', 'logout', '--hostname', 'github.com', '--user', account],
+                env=auth_env)
         elif step == 'notary':
             # The helper-created profile is inside the helper-created keychain.
             require('keychain' in data['steps'], 'cannot remove profile in existing keychain')
         elif step in ('partition', 'identity'):
             require('keychain' in data['steps'], 'cannot remove identity in existing keychain')
         elif step == 'search_list':
-            run(['security', 'list-keychains', '-d', 'user', '-s',
-                 *data['original_search_list']])
+            if data.get('added_signing_keychain'):
+                current = search_list()
+                remaining = [path for path in current if path != str(p['keychain'])]
+                if remaining != current:
+                    run(['security', 'list-keychains', '-d', 'user', '-s', *remaining])
         elif step == 'password_item':
             run(['security', 'delete-generic-password', '-a', getpass.getuser(),
                  '-s', SERVICE, str(p['login'])])

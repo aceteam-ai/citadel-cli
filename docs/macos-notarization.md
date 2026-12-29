@@ -189,7 +189,9 @@ disabled and does not run a release.
    interactive stdin; `gh auth login` receives the token on stdin.
    `notarytool store-credentials` receives the API private key through the
    `.p8` file. It has no stdin form for the key, key ID and issuer ID, so the
-   helper passes only the file path and public identifiers on argv. Remove
+   helper passes only the file path and public identifiers on argv. The GitHub
+   login check uses the same scrubbed environment as the LaunchAgent, so an
+   install-shell token cannot stand in for stored authentication. Remove
    the `.p12` and `.p8` files after confirming setup. A complete pre-existing
    signing keychain and working notary profile are preserved; partial
    pre-existing setup is refused for manual reconciliation.
@@ -218,9 +220,10 @@ disabled and does not run a release.
    refusal ledger entry automatically.
 6. To remove this setup, run `scripts/stage-a-agent.sh uninstall`. It disables
    the job, boots it out of launchd, removes the plist, pin and helper-created
-   attestation key, logs out only a helper-added GitHub token, restores the
-   original keychain search list and removes a helper-created signing
-   keychain. It removes the stored keychain password item from login; other
+   attestation key, logs out only the helper-added GitHub account when its
+   stored credential is unchanged, removes only its added keychain search-list
+   entry and deletes a helper-created signing keychain. It removes the stored
+   keychain password item from login; other
    login-keychain items are unchanged. It retains the ledger and logs for
    operator review. A previously existing signing keychain and GitHub login
    are preserved.
