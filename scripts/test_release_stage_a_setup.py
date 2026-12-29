@@ -1,0 +1,181 @@
+"""Linux fake-command checks for the Mac-only stage A setup helper."""
+
+import importlib.util
+import json
+import os
+import pathlib
+import plistlib
+import tempfile
+import unittest
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location(
+    'stage_a_setup', pathlib.Path(__file__).with_name('stage_a_setup.py')
+)
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+
+FAKE = '''#!/usr/bin/env python3
+import json, os, pathlib, shlex, sys
+name = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+record = pathlib.Path(os.environ['FAKE_RECORD'])
+with record.open('a') as file:
+    file.write(json.dumps([name, *args]) + '\\n')
+state_path = pathlib.Path(os.environ['FAKE_STATE'])
+state = json.loads(state_path.read_text()) if state_path.exists() else {}
+def save(): state_path.write_text(json.dumps(state))
+if name == 'security':
+    if args == ['-i']:
+        for line in sys.stdin:
+            bits = shlex.split(line)
+            if not bits or bits[0] == 'quit': continue
+            if bits[0] == 'create-keychain':
+                pathlib.Path(bits[-1]).parent.mkdir(parents=True, exist_ok=True)
+                pathlib.Path(bits[-1]).touch()
+                pathlib.Path(bits[-1]).chmod(0o600)
+                state['password'] = bits[bits.index('-p') + 1]
+            elif bits[0] == 'add-generic-password':
+                state['password'] = bits[bits.index('-w') + 1]
+            elif bits[0] == 'import': state['identity'] = True
+            elif bits[0] == 'unlock-keychain':
+                if bits[bits.index('-p') + 1] != state.get('password'):
+                    sys.exit(1)
+        save()
+    elif args[:2] == ['list-keychains', '-d']:
+        if '-s' in args:
+            state['search'] = args[args.index('-s') + 1:]
+            save()
+        else:
+            for path in state.get('search', [os.environ['FAKE_LOGIN']]):
+                print('    "' + path + '"')
+    elif args[0] == 'find-identity':
+        if state.get('identity'):
+            print('  1) ABCDEF "Developer ID Application: Example (TEAM)"')
+    elif args[0] == 'find-generic-password': print(state['password'])
+    elif args[0] == 'delete-generic-password': state.pop('password', None); save()
+    elif args[0] == 'delete-keychain': pathlib.Path(args[-1]).unlink(); save()
+elif name == 'xcrun':
+    if args[1] == 'history' and not state.get('notary'): sys.exit(1)
+    if args[1] == 'store-credentials': state['notary'] = True; save()
+elif name == 'gh':
+    if args[0:2] == ['auth', 'status'] and not state.get('gh'): sys.exit(1)
+    if args[0:2] == ['auth', 'login']:
+        state['gh'] = bool(sys.stdin.read().strip()); save()
+    if args[0:2] == ['auth', 'logout']: state['gh'] = False; save()
+elif name == 'openssl':
+    if args[0] == 'genpkey': pathlib.Path(args[args.index('-out') + 1]).write_text('private')
+    elif args[0] == 'pkey': print('public')
+'''
+
+
+class SetupTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = pathlib.Path(self.temporary.name)
+        self.bin = self.base / 'bin'
+        self.bin.mkdir()
+        for name in ('security', 'xcrun', 'gh', 'openssl', 'launchctl'):
+            path = self.bin / name
+            path.write_text(FAKE)
+            path.chmod(0o755)
+        login = self.base / 'Library/Keychains/login.keychain-db'
+        login.parent.mkdir(parents=True)
+        login.touch()
+        self.record = self.base / 'calls.jsonl'
+        self.state = self.base / 'fake.json'
+        self.p12 = self.base / 'identity.p12'
+        self.p12.write_text('identity secret bytes')
+        self.p8 = self.base / 'notary.p8'
+        self.p8.write_text('notary secret bytes')
+        patchers = [
+            mock.patch.object(setup, 'home', return_value=self.base),
+            mock.patch.object(setup.sys, 'platform', 'darwin'),
+            mock.patch.dict(os.environ, {
+                'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
+                'FAKE_RECORD': str(self.record),
+                'FAKE_STATE': str(self.state),
+                'FAKE_LOGIN': str(login),
+            }),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def calls(self):
+        return [json.loads(line) for line in self.record.read_text().splitlines()]
+
+    def test_plist_has_gui_interval_and_no_secret_fields(self):
+        p = setup.paths()
+        plist = plistlib.loads(setup.render_plist(p))
+        self.assertEqual(plist['StartInterval'], 300)
+        self.assertTrue(plist['RunAtLoad'])
+        self.assertEqual(plist['LimitLoadToSessionType'], 'Aqua')
+        self.assertEqual(plist['ProcessType'], 'Background')
+        self.assertNotIn('EnvironmentVariables', plist)
+        self.assertEqual(plist['ProgramArguments'],
+                         [str(setup.root() / 'scripts/stage-a-agent.sh'), 'run'])
+        self.assertTrue(plist['StandardOutPath'].startswith(str(p['logs'])))
+        self.assertTrue(plist['StandardErrorPath'].startswith(str(p['logs'])))
+
+    def test_install_keeps_all_secret_values_out_of_child_arguments(self):
+        prompts = iter([str(self.p12), str(self.p8), 'ABCD123456',
+                        '12345678-1234-1234-1234-123456789abc'])
+        secrets = iter(['EXPORTPASS123', 'TOKENSECRET123'])
+        with mock.patch('builtins.input', side_effect=lambda _: next(prompts)), \
+             mock.patch.object(setup.getpass, 'getpass', side_effect=lambda _: next(secrets)):
+            setup.install()
+        calls = self.calls()
+        argv = json.dumps(calls)
+        self.assertNotIn('EXPORTPASS123', argv)
+        self.assertNotIn('TOKENSECRET123', argv)
+        self.assertNotIn(json.loads(self.state.read_text())['password'], argv)
+        self.assertTrue(any(c[:2] == ['security', '-i'] for c in calls))
+        self.assertTrue(any(c[:3] == ['xcrun', 'notarytool', 'store-credentials']
+                            for c in calls))
+        self.assertTrue(any(c[:3] == ['gh', 'auth', 'login'] for c in calls))
+        self.assertEqual(setup.load_manifest(setup.paths())['steps'], [
+            'keychain', 'password_item', 'search_list', 'identity', 'partition',
+            'notary', 'gh_token', 'attestation', 'pin', 'plist'])
+
+    def test_uninstall_reverses_install_without_touching_other_login_items(self):
+        self.test_install_keeps_all_secret_values_out_of_child_arguments()
+        with mock.patch.object(setup, 'run', return_value=b''), \
+             mock.patch.object(setup, 'unlock'):
+            setup.enable()
+        before = len(self.calls())
+        setup.uninstall()
+        calls = self.calls()[before:]
+        expected = [
+            ['launchctl', 'bootout'], ['gh', 'auth', 'logout'],
+            ['security', 'list-keychains'], ['security', 'delete-generic-password'],
+            ['security', 'delete-keychain'],
+        ]
+        selected = [c[:len(prefix)] for c in calls for prefix in expected
+                    if c[:len(prefix)] == prefix]
+        self.assertEqual(selected, expected)
+        self.assertFalse((setup.paths()['state'] / 'enabled').exists())
+        self.assertFalse(setup.paths()['plist'].exists())
+        self.assertFalse(setup.paths()['attest'].exists())
+        self.assertFalse(setup.paths()['keychain'].exists())
+        self.assertTrue(setup.paths()['logs'].is_dir())
+
+    def test_uninstall_preserves_preexisting_signing_keychain_and_gh_login(self):
+        p = setup.paths()
+        p['keychain'].touch(mode=0o600)
+        self.state.write_text(json.dumps({'identity': True, 'notary': True,
+                                          'gh': True}))
+        with mock.patch.object(setup.getpass, 'getpass', return_value='EXISTINGPW123'):
+            setup.install()
+        before = len(self.calls())
+        setup.uninstall()
+        calls = self.calls()[before:]
+        self.assertTrue(p['keychain'].exists())
+        self.assertFalse(any(c[:2] == ['security', 'delete-keychain'] for c in calls))
+        self.assertFalse(any(c[:3] == ['gh', 'auth', 'logout'] for c in calls))
+        self.assertEqual(json.loads(self.state.read_text())['gh'], True)
+
+
+if __name__ == '__main__':
+    unittest.main()
