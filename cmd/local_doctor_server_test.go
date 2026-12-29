@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -12,15 +13,7 @@ import (
 
 // citadel-cli#1912: local doctor names the control plane this PC belongs to.
 func TestLocalDoctorShowsServer(t *testing.T) {
-	base := localDoctorDeps{
-		goos:     "linux",
-		runner:   "headless",
-		discover: func() (platform.BrowserInfo, error) { return platform.BrowserInfo{Path: "x", Kind: "chrome"}, nil },
-		bindTest: func() error { return nil },
-		vault:    func() (bool, error) { return false, nil },
-		owner:    func() error { return nil },
-		audit:    func() (localaudit.VerifyResult, error) { return localaudit.VerifyResult{}, nil },
-	}
+	base := serverTestDoctorDeps()
 	cases := []struct {
 		name   string
 		server func() (string, bool, error)
@@ -67,6 +60,18 @@ func TestLocalDoctorShowsServer(t *testing.T) {
 	}
 }
 
+func serverTestDoctorDeps() localDoctorDeps {
+	return localDoctorDeps{
+		goos:     "linux",
+		runner:   "headless",
+		discover: func() (platform.BrowserInfo, error) { return platform.BrowserInfo{Path: "x", Kind: "chrome"}, nil },
+		bindTest: func() error { return nil },
+		vault:    func() (bool, error) { return false, nil },
+		owner:    func() error { return nil },
+		audit:    func() (localaudit.VerifyResult, error) { return localaudit.VerifyResult{}, nil },
+	}
+}
+
 // rootServerSelection follows the same precedence as the other commands: the
 // saved enrollment wins when nothing is named, and a different named server
 // is refused rather than shown as if it applied.
@@ -85,5 +90,59 @@ func TestRootServerSelectionUsesSavedAndRefusesSwitch(t *testing.T) {
 	}
 	if _, err := resolveServerSelection(rootServerSelection("server.example.test")); !errors.Is(err, errServerSwitch) {
 		t.Fatalf("a different named server on an enrolled PC must refuse, got %v", err)
+	}
+}
+
+func TestSetupServerMatchesEnrollment(t *testing.T) {
+	selected := func() (string, bool, error) { return "https://selected.example.test", false, nil }
+	if got, saved, err := setupServerForEnrollment(selected, "https://selected.example.test"); err != nil || saved || got != "https://selected.example.test" {
+		t.Fatalf("matching endpoint: got %q, saved %v, err %v", got, saved, err)
+	}
+	if got, _, err := setupServerForEnrollment(selected, "https://other.example.test"); got != "" || !errors.Is(err, errSetupServerMismatch) {
+		t.Fatalf("mismatched endpoint must not be displayed: got %q, err %v", got, err)
+	}
+	if got, _, err := setupServerForEnrollment(func() (string, bool, error) { return "", false, errServerSwitch }, "https://other.example.test"); got != "" || !errors.Is(err, errServerSwitch) {
+		t.Fatalf("invalid selection must not be displayed: got %q, err %v", got, err)
+	}
+}
+
+func TestSetupServerLineDoesNotAdvertiseUnavailableSelector(t *testing.T) {
+	d := serverTestDoctorDeps()
+	d.setupPage = true
+	d.server = func() (string, bool, error) { return "", false, errSetupServerMismatch }
+	checks, _ := collectLocalDoctor(d)
+	for _, c := range checks {
+		if c.What == "Server" {
+			if c.Display != "" || c.Status != "note" {
+				t.Fatalf("mismatch should be a note with no server display: %+v", c)
+			}
+			return
+		}
+	}
+	t.Fatal("missing setup Server note")
+}
+
+func TestSetupServerLineOmitsCLISelectorAdvice(t *testing.T) {
+	d := serverTestDoctorDeps()
+	d.setupPage = true
+	d.server = func() (string, bool, error) { return "https://server.example.test", false, nil }
+	checks, _ := collectLocalDoctor(d)
+	for _, c := range checks {
+		if c.What == "Server" {
+			if strings.Contains(c.Display, "--server") || c.Display != "https://server.example.test (not enrolled yet)" {
+				t.Fatalf("setup page advertised an unavailable selector: %+v", c)
+			}
+			return
+		}
+	}
+	t.Fatal("missing setup Server line")
+}
+
+func TestSetupEnrollmentRefusesServerMismatchBeforeSideEffects(t *testing.T) {
+	_, err := productionEnrollWithServer(context.Background(), enrollOptions{}, func() (string, bool, error) {
+		return "", false, errSetupServerMismatch
+	})
+	if kind, ok := enrollFailureKind(err); !ok || kind != enrollMisconfigured {
+		t.Fatalf("server mismatch should fail before enrollment starts: %v", err)
 	}
 }

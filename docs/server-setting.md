@@ -40,7 +40,9 @@ setting, use the same resolver, and do not fall back to host enrollment.
 The resolved server feeds enrollment, Control Center links and terminal auth,
 memory login, and private-CA persistence. `whoami` and `status` show the chosen
 server, including their JSON reports. `citadel local doctor` (and the setup
-page's check list) shows it as a `Server` line from local state only
-(`localDoctorServer`); a named server that differs from the saved enrollment is
-a note, not a failure. The setup-page field and installer passthrough are
+page's check list) shows a `Server` line from local state only. The CLI doctor
+uses `localDoctorServer`; a named server that differs from the saved enrollment
+is a note, not a failure. The setup page shows a server only when it matches
+the endpoint used by its enrollment path, and refuses enrollment otherwise.
+The setup-page field and installer passthrough are
 separate work and are not included here.

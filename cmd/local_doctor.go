@@ -52,6 +52,9 @@ type localDoctorDeps struct {
 	// came from a saved enrollment (citadel-cli#1912). Nil means not checked.
 	// It must only read local state.
 	server func() (url string, saved bool, err error)
+	// setupPage omits the CLI's --server advice from the setup page. Its
+	// enrollment path does not yet use that selector.
+	setupPage bool
 	// exe is how fix lines refer to citadel (the full path, quoted if needed).
 	exe string
 }
@@ -296,9 +299,16 @@ func collectLocalDoctor(d localDoctorDeps) (checks []localDoctorCheck, failed bo
 	if d.server != nil {
 		switch url, saved, err := d.server(); {
 		case err != nil:
-			warn("Server", fmt.Sprintf("%v. Fix: run `%s whoami` to see the saved server, and name that one", err, d.exe))
+			if d.setupPage && errors.Is(err, errSetupServerMismatch) {
+				warn("Server", "Setup enrollment cannot use the selected server. Start setup with the compatibility auth-service setting.")
+			} else {
+				warn("Server", fmt.Sprintf("%v. Fix: run `%s whoami` to see the saved server, and name that one", err, d.exe))
+			}
 		default:
-			detail := url + " (not enrolled yet; --server chooses another AceTeam)"
+			detail := url + " (not enrolled yet)"
+			if !d.setupPage {
+				detail = url + " (not enrolled yet; --server chooses another AceTeam)"
+			}
 			if saved {
 				detail = url + " (saved enrollment)"
 			}
