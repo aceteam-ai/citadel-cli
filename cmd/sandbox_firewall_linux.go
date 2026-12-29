@@ -21,6 +21,7 @@ import (
 const sandboxFirewallUnit = "/etc/systemd/system/citadel-sandbox-firewall.service"
 const sandboxFirewallSudoers = "/etc/sudoers.d/citadel-sandbox-firewall"
 const sandboxNftBinary = "/usr/sbin/nft"
+const sandboxSystemctlBinary = "/usr/bin/systemctl"
 
 var sandboxFirewallWorkerUser string
 
@@ -186,7 +187,7 @@ func installSandboxFirewall(ctx context.Context, workerUser string) error {
 		return err
 	}
 	for _, args := range [][]string{{"daemon-reload"}, {"enable", "citadel-sandbox-firewall.service"}, {"restart", "citadel-sandbox-firewall.service"}} {
-		c := exec.CommandContext(ctx, "systemctl", args...)
+		c := exec.CommandContext(ctx, sandboxSystemctlBinary, args...)
 		if out, err := c.CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl %s: %w: %s", args[0], err, bytes.TrimSpace(out))
 		}

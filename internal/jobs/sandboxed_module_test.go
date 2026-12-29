@@ -61,7 +61,7 @@ func TestEnsureSandboxedModuleRefusesHostExposure(t *testing.T) {
 		d.hostExposure = func(context.Context, catalog.ContainerRuntime) ([]string, error) {
 			return nil, errors.New("manifest unreadable")
 		}
-		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) || !strings.Contains(err.Error(), "cannot verify host exposure") {
+		if err := ensureSandboxedModuleAvailable(ctx, okSpec(), d); !errors.Is(err, ErrSandboxedModuleUnavailable) || !strings.Contains(err.Error(), "host-input firewall") {
 			t.Fatalf("err = %v, want refusal", err)
 		}
 	})

@@ -3,11 +3,38 @@
 package cmd
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
+func TestSandboxFirewallStartupGuard(t *testing.T) {
+	root := &cobra.Command{Use: "citadel"}
+	group := &cobra.Command{Use: "sandbox-firewall"}
+	root.AddCommand(group)
+	for _, name := range []string{"install", "apply", "status"} {
+		leaf := &cobra.Command{Use: name}
+		group.AddCommand(leaf)
+		want := name == "install" || name == "apply"
+		if got := isSandboxFirewallCommand(leaf); got != want {
+			t.Errorf("firewall %s startup exemption = %t, want %t", name, got, want)
+		}
+	}
+	other := &cobra.Command{Use: "other"}
+	root.AddCommand(other)
+	otherLeaf := &cobra.Command{Use: "install"}
+	other.AddCommand(otherLeaf)
+	if isSandboxFirewallCommand(otherLeaf) || isSandboxFirewallCommand(group) {
+		t.Fatal("unrelated or parent command bypassed node startup")
+	}
+}
+
 func TestSandboxFirewallFailClosed(t *testing.T) {
+	if !filepath.IsAbs(sandboxSystemctlBinary) {
+		t.Fatal("firewall service management must use an absolute systemctl path")
+	}
 	valid := "table inet citadel_sandbox {\n" +
 		"chain input {\n" +
 		"type filter hook input priority -200; policy accept;\n" +

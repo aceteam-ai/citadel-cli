@@ -54,7 +54,7 @@ type sandboxHostExposedError struct {
 type sandboxHostExposureUnknownError struct{}
 
 func (e *sandboxHostExposureUnknownError) Error() string {
-	return `{"reason":"sandboxed_module_unavailable","message":"This node cannot verify host exposure from its manifest and running containers. Check the node manifest, compose files, and container runtime inspection, then retry."}`
+	return `{"reason":"sandboxed_module_unavailable","message":"This node cannot verify host exposure from its host-input firewall, manifest, and running containers. Check the root-owned sandbox firewall, node manifest, compose files, and container runtime inspection, then retry."}`
 }
 
 func (e *sandboxHostExposureUnknownError) Is(target error) bool {
