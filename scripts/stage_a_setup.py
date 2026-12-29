@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import plistlib
+import pwd
 import re
 import secrets
 import shlex
@@ -50,7 +51,9 @@ def run(argv, *, input_bytes=None, capture=False, env=None):
 
 def security_input(command):
     """Pass an entire security command on stdin; suppress its echoed output."""
-    run(['security', '-i'], input_bytes=(command + '\nquit\n').encode())
+    require(not any(char in command for char in '\n\r\0'),
+            'security command contains a control character')
+    run(['security', '-i'], input_bytes=(command + '\n').encode())
 
 
 def quoted(value):
@@ -58,7 +61,11 @@ def quoted(value):
 
 
 def home():
-    return pathlib.Path.home()
+    return pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def username():
+    return pwd.getpwuid(os.getuid()).pw_name
 
 
 def root():
@@ -110,6 +117,20 @@ def save_manifest(p, data):
             os.unlink(temporary)
 
 
+def write_pin(path, digest):
+    descriptor, temporary = tempfile.mkstemp(prefix='.pin-', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='ascii') as file:
+            os.fchmod(file.fileno(), 0o600)
+            file.write(digest + '\n')
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def load_manifest(p):
     if not p['manifest'].exists():
         return {'steps': []}
@@ -141,11 +162,11 @@ def identity_count(keychain):
 def check_keychain(path):
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-            and not info.st_mode & 0o077, 'signing keychain is not private')
+            and not info.st_mode & 0o022, 'signing keychain is not owner-controlled')
 
 
 def stored_password(p):
-    return run(['security', 'find-generic-password', '-a', getpass.getuser(),
+    return run(['security', 'find-generic-password', '-a', username(),
                 '-s', SERVICE, '-w', str(p['login'])], capture=True).decode().rstrip('\n')
 
 
@@ -193,19 +214,22 @@ def install():
         else:
             password = secrets.token_urlsafe(32)
             security_input(f'create-keychain -p {password} {quoted(p["keychain"])}')
-            require(p['keychain'].is_file(), 'signing keychain was not created')
+            info = p['keychain'].lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
+                    'signing keychain was not created safely')
+            os.chmod(p['keychain'], 0o600)
             check_keychain(p['keychain'])
             run(['security', 'set-keychain-settings', '-l', '-u', '-t', '7200',
                  str(p['keychain'])])
             mark(p, data, 'keychain')
             # The password is generated only once and never saved in a repo file.
-            security_input('add-generic-password -a ' + quoted(getpass.getuser())
+            security_input('add-generic-password -a ' + quoted(username())
                            + ' -s ' + SERVICE + ' -w ' + password + ' '
                            + quoted(p['login']))
             mark(p, data, 'password_item')
     if 'password_item' not in steps and 'existing_password_item' not in steps:
         found = subprocess.run(['security', 'find-generic-password', '-a',
-                                getpass.getuser(), '-s', SERVICE, '-w',
+                                username(), '-s', SERVICE, '-w',
                                 str(p['login'])], stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL)
         if found.returncode == 0:
@@ -214,7 +238,7 @@ def install():
             password = getpass.getpass('Signing keychain password: ')
             require(password and re.fullmatch(r'[A-Za-z0-9_-]+', password),
                     'use an alphanumeric signing keychain password')
-            security_input('add-generic-password -a ' + quoted(getpass.getuser())
+            security_input('add-generic-password -a ' + quoted(username())
                            + ' -s ' + SERVICE + ' -w ' + password + ' '
                            + quoted(p['login']))
             mark(p, data, 'password_item')
@@ -286,8 +310,11 @@ def install():
             mark(p, data, 'existing_gh_auth')
     if 'attestation' not in steps and not p['attest'].exists():
         private_dir(p['attest'].parent)
-        run(['openssl', 'genpkey', '-algorithm', 'Ed25519', '-out', str(p['attest'])])
-        os.chmod(p['attest'], 0o600)
+        old_umask = os.umask(0o077)
+        try:
+            run(['openssl', 'genpkey', '-algorithm', 'Ed25519', '-out', str(p['attest'])])
+        finally:
+            os.umask(old_umask)
         public = run(['openssl', 'pkey', '-in', str(p['attest']), '-pubout'], capture=True)
         with open(p['public'], 'xb') as file:
             file.write(public)
@@ -308,7 +335,7 @@ def install():
                     'existing release-script pin differs; review before install')
             mark(p, data, 'existing_pin')
         else:
-            pin_file.write_text(digest + '\n')
+            write_pin(pin_file, digest)
             mark(p, data, 'pin')
     if 'plist' not in steps:
         p['plist'].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -372,7 +399,7 @@ def uninstall():
                 if remaining != current:
                     run(['security', 'list-keychains', '-d', 'user', '-s', *remaining])
         elif step == 'password_item':
-            run(['security', 'delete-generic-password', '-a', getpass.getuser(),
+            run(['security', 'delete-generic-password', '-a', username(),
                  '-s', SERVICE, str(p['login'])])
         elif step == 'keychain':
             run(['security', 'delete-keychain', str(p['keychain'])])
@@ -393,7 +420,8 @@ def pin():
     digest = run([sys.executable, '-I', '-B', str(root() / 'scripts/stage_a_agent.py'),
                   'pin-digest', str(root())], capture=True).decode().strip()
     require(re.fullmatch(r'[0-9a-f]{64}', digest), 'release-script pin failed')
-    (p['state'] / 'release-scripts.pin').write_text(digest + '\n')
+    private_dir(p['state'])
+    write_pin(p['state'] / 'release-scripts.pin', digest)
     print('Release scripts pinned.')
 
 

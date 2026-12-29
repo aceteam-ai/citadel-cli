@@ -7,6 +7,7 @@ import pathlib
 import plistlib
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
@@ -14,6 +15,7 @@ spec = importlib.util.spec_from_file_location(
 )
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
+REAL_HOME = setup.home
 
 FAKE = '''#!/usr/bin/env python3
 import json, os, pathlib, shlex, sys
@@ -29,11 +31,11 @@ if name == 'security':
     if args == ['-i']:
         for line in sys.stdin:
             bits = shlex.split(line)
-            if not bits or bits[0] == 'quit': continue
+            if not bits: continue
             if bits[0] == 'create-keychain':
                 pathlib.Path(bits[-1]).parent.mkdir(parents=True, exist_ok=True)
                 pathlib.Path(bits[-1]).touch()
-                pathlib.Path(bits[-1]).chmod(0o600)
+                pathlib.Path(bits[-1]).chmod(0o644)
                 state['password'] = bits[bits.index('-p') + 1]
             elif bits[0] == 'add-generic-password':
                 state['password'] = bits[bits.index('-w') + 1]
@@ -41,6 +43,7 @@ if name == 'security':
             elif bits[0] == 'unlock-keychain':
                 if bits[bits.index('-p') + 1] != state.get('password'):
                     sys.exit(1)
+            elif bits[0] != 'set-key-partition-list': sys.exit(1)
         save()
     elif args[:2] == ['list-keychains', '-d']:
         if '-s' in args:
@@ -137,6 +140,31 @@ class SetupTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in self.record.read_text().splitlines()]
 
+    def test_security_input_ends_on_eof_and_rejects_control_characters(self):
+        setup.security_input('create-keychain -p safe '
+                             + setup.quoted(self.base / 'test.keychain-db'))
+        for character in ('\n', '\r', '\0'):
+            with self.subTest(character=repr(character)):
+                with self.assertRaisesRegex(setup.SetupError, 'control character'):
+                    setup.security_input('unlock-keychain ' + character + 'quit')
+        self.assertEqual(self.calls(), [['security', '-i']])
+
+    def test_home_and_username_ignore_environment_overrides(self):
+        record = SimpleNamespace(pw_dir=str(self.base), pw_name='fixture-user')
+        with mock.patch.object(setup, 'home', side_effect=REAL_HOME), \
+             mock.patch.object(setup.pwd, 'getpwuid', return_value=record), \
+             mock.patch.dict(os.environ, {'HOME': '/wrong', 'USER': 'wrong',
+                                          'LOGNAME': 'wrong'}):
+            self.assertEqual(setup.home(), self.base)
+            self.assertEqual(setup.username(), 'fixture-user')
+
+    def test_existing_writable_keychain_is_refused(self):
+        keychain = setup.paths()['keychain']
+        keychain.touch()
+        keychain.chmod(0o666)
+        with self.assertRaisesRegex(setup.SetupError, 'owner-controlled'):
+            setup.check_keychain(keychain)
+
     def test_plist_has_gui_interval_and_no_secret_fields(self):
         p = setup.paths()
         plist = plistlib.loads(setup.render_plist(p))
@@ -169,6 +197,15 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(setup.load_manifest(setup.paths())['steps'], [
             'keychain', 'password_item', 'search_list', 'identity', 'partition',
             'notary', 'gh_token', 'attestation', 'pin', 'plist'])
+        p = setup.paths()
+        self.assertEqual(p['keychain'].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(p['attest'].stat().st_mode & 0o777, 0o600)
+        pin = p['state'] / 'release-scripts.pin'
+        self.assertEqual(pin.stat().st_mode & 0o777, 0o600)
+        old_inode = pin.stat().st_ino
+        setup.pin()
+        self.assertNotEqual(pin.stat().st_ino, old_inode)
+        self.assertEqual(pin.stat().st_mode & 0o777, 0o600)
 
     def test_uninstall_reverses_install_without_touching_other_login_items(self):
         self.test_install_keeps_all_secret_values_out_of_child_arguments()
@@ -198,7 +235,8 @@ class SetupTests(unittest.TestCase):
 
     def test_uninstall_preserves_preexisting_signing_keychain_and_gh_login(self):
         p = setup.paths()
-        p['keychain'].touch(mode=0o600)
+        p['keychain'].touch(mode=0o644)
+        p['keychain'].chmod(0o644)
         self.state.write_text(json.dumps({'identity': True, 'notary': True,
                                           'gh': True,
                                           'search': [str(p['login']), str(p['keychain'])]}))
@@ -208,6 +246,7 @@ class SetupTests(unittest.TestCase):
         setup.uninstall()
         calls = self.calls()[before:]
         self.assertTrue(p['keychain'].exists())
+        self.assertEqual(p['keychain'].stat().st_mode & 0o777, 0o644)
         self.assertFalse(any(c[:2] == ['security', 'delete-keychain'] for c in calls))
         self.assertFalse(any(c[:3] == ['gh', 'auth', 'logout'] for c in calls))
         self.assertEqual(json.loads(self.state.read_text())['gh'], True)

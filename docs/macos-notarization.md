@@ -137,8 +137,8 @@ Consumers must require a successful stage A command exit.
 ### Unattended stage A agent (one poll)
 
 `scripts/stage_a_agent.py run` performs one poll. The per-user LaunchAgent
-installed below invokes it after unlocking the signing keychain. Its state
-directory (default `~/.citadel-stage-a`) must be
+installed below invokes it. The agent unlocks the signing keychain after its
+draft and pin checks. Its state directory (default `~/.citadel-stage-a`) must be
 owned by the user with no group or other access. The gates run in this order,
 and each can only stop work:
 
