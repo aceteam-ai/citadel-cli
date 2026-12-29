@@ -666,12 +666,8 @@ func TestNativeWebUIRecoversCrashBetweenInstallAndSave(t *testing.T) {
 	if err := state.Save(); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(state.path)
+	restarted, err := state.reload()
 	if err != nil {
-		t.Fatal(err)
-	}
-	restarted := &State{Apps: map[string]InstalledApp{}, path: state.path}
-	if err := json.Unmarshal(data, &restarted.Apps); err != nil {
 		t.Fatal(err)
 	}
 	dataDir, _ := AppDataDir(webUIName)

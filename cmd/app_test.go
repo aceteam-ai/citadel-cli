@@ -137,6 +137,42 @@ func TestAppFailedMigrationRecordsStatusError(t *testing.T) {
 	}
 }
 
+func TestAppStatusSaveKeepsMigrationBaselineCurrent(t *testing.T) {
+	useCmdFixtureHome(t, t.TempDir())
+	state, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Set(apps.InstalledApp{Name: "ollama-webui", ContainerID: "old", NetworkError: "old status"})
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// Native reconciliation skips a record without host-network opt-in, but
+	// clearing its old status still saves through a separate state snapshot.
+	if err := reconcileWebUIWithStatus(context.Background(), appTestRunner{run: func(string, ...string) (string, error) {
+		t.Fatal("no container command expected")
+		return "", nil
+	}}, state, true); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ := state.Get("ollama-webui")
+	if updated.NetworkError != "" {
+		t.Fatalf("stale status in caller: %+v", updated)
+	}
+	updated.ContainerID = "replacement"
+	state.Set(updated)
+	if err := state.Save(); err != nil {
+		t.Fatalf("later migration save conflicts with its own status update: %v", err)
+	}
+	saved, err := apps.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := saved.Get("ollama-webui"); got.ContainerID != "replacement" || got.NetworkError != "" {
+		t.Fatalf("migration update was not saved: %+v", got)
+	}
+}
+
 func TestAppStatusShowsPendingNativeOptIn(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("native host networking is Linux-only")

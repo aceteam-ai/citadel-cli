@@ -192,7 +192,15 @@ func reconcileWebUIWithStatus(ctx context.Context, runner apps.CommandRunner, st
 			return fmt.Errorf("could not save web UI status: %w", saveErr)
 		}
 	}
-	state.Set(installed)
+	// The status save used a separate snapshot. Refresh this app and its
+	// save baseline together so a later migration does not see our own status
+	// update as a conflicting writer.
+	if refreshErr := state.RefreshApp("ollama-webui"); refreshErr != nil {
+		if err != nil {
+			return fmt.Errorf("%w; could not refresh web UI status: %v", err, refreshErr)
+		}
+		return fmt.Errorf("could not refresh web UI status: %w", refreshErr)
+	}
 	return err
 }
 

@@ -111,6 +111,29 @@ func (s *State) reload() (*State, error) {
 	return loadStateAt(s.path)
 }
 
+// RefreshApp adopts one app's latest persisted record and save baseline.
+// Other pending changes in this snapshot are retained for Save to merge.
+func (s *State) RefreshApp(name string) error {
+	latest, err := s.reload()
+	if err != nil {
+		return err
+	}
+	app, present := latest.Get(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.base == nil {
+		s.base = make(map[string]InstalledApp)
+	}
+	if present {
+		s.Apps[name] = app
+		s.base[name] = app
+	} else {
+		delete(s.Apps, name)
+		delete(s.base, name)
+	}
+	return nil
+}
+
 func copyApps(apps map[string]InstalledApp) map[string]InstalledApp {
 	copied := make(map[string]InstalledApp, len(apps))
 	for k, v := range apps {
