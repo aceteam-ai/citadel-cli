@@ -253,6 +253,12 @@ the platform supplies a unique staging destination and receives that exact
 relative path in the receipt. See `docs/file-fetch.md` for
 the contract.
 
+`browsersteps.Parse` (`internal/browsersteps`, citadel-cli#1847, first slice) owns the proposed
+`browser-steps` builtin's declarative step list: the closed action set, exact keys per action, the
+bounds, and the parse-time refusal of `type` into a credential-named field. `browsersteps.Allowlist`
+owns which hosts a run may reach; it is fixed per template version and never read from the step list.
+Nothing registers or runs it yet; see `docs/browser-steps.md` for the missing runner, proxy and output.
+
 `jobs.FileWriteChunkHandler` owns chunked uploads (`FILE_WRITE_CHUNK`, citadel-cli#1831).
 The staged file's length is the only upload state: `store` decides append, duplicate,
 conflict or `out_of_order`, and `publish` rehashes the whole staged file before the
