@@ -34,6 +34,7 @@ func TestApplyDeviceConfigSharedQueueDropsPermissionGrants(t *testing.T) {
 	for _, c := range []struct{ key, label string }{
 		{"consoleEnabled", "Console"},
 		{"desktopEnabled", "Desktop"},
+		{"browserEnabled", "Browser"},
 		{"filesEnabled", "Files"},
 		{"shellEnabled", "Shell"},
 	} {
@@ -47,7 +48,7 @@ func TestApplyDeviceConfigSharedQueueDropsPermissionGrants(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if p.Console || p.Desktop || p.Files || p.Shell {
+			if p.Console || p.Desktop || p.Browser || p.Files || p.Shell {
 				t.Fatalf("%s=true from a shared queue was applied: %+v", c.key, p)
 			}
 		})
@@ -83,7 +84,7 @@ func TestApplyDeviceConfigSharedQueueDropsPermissionGrants(t *testing.T) {
 func TestApplyDeviceConfigPerNodeStreamAppliesPermissionGrants(t *testing.T) {
 	h, dir := postureHandler(t, citadelconfig.DefaultPermissions())
 	out := runDeviceConfigFromQueue(t, h, perNodeStreamQueue, map[string]any{
-		"consoleEnabled": true, "desktopEnabled": true, "filesEnabled": true,
+		"consoleEnabled": true, "desktopEnabled": true, "browserEnabled": true, "filesEnabled": true,
 		"shellEnabled": true, "nodePasscode": "2468",
 	})
 	if strings.Contains(out, "Dropped") {
@@ -93,7 +94,7 @@ func TestApplyDeviceConfigPerNodeStreamAppliesPermissionGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.Console || !p.Desktop || !p.Files || !p.Shell || !p.VerifyPasscode("2468") {
+	if !p.Console || !p.Desktop || !p.Browser || !p.Files || !p.Shell || !p.VerifyPasscode("2468") {
 		t.Fatalf("per-node stream grants were not applied: %+v", p)
 	}
 
@@ -110,10 +111,10 @@ func TestApplyDeviceConfigPerNodeStreamAppliesPermissionGrants(t *testing.T) {
 // by the transport, so turning a surface off from a shared queue still applies.
 func TestApplyDeviceConfigSharedQueueAppliesDisable(t *testing.T) {
 	base := citadelconfig.DefaultPermissions()
-	base.Console, base.Desktop, base.Files, base.Shell = true, true, true, true
+	base.Console, base.Desktop, base.Browser, base.Files, base.Shell = true, true, true, true, true
 	h, dir := postureHandler(t, base)
 	out := runDeviceConfigFromQueue(t, h, "jobs:v1:shell:org_test", map[string]any{
-		"consoleEnabled": false, "desktopEnabled": false, "filesEnabled": false, "shellEnabled": false,
+		"consoleEnabled": false, "desktopEnabled": false, "browserEnabled": false, "filesEnabled": false, "shellEnabled": false,
 	})
 	if strings.Contains(out, "Dropped") {
 		t.Fatalf("a disable from a shared queue was dropped: %q", out)
@@ -122,7 +123,7 @@ func TestApplyDeviceConfigSharedQueueAppliesDisable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Console || p.Desktop || p.Files || p.Shell {
+	if p.Console || p.Desktop || p.Browser || p.Files || p.Shell {
 		t.Fatalf("a disable from a shared queue was not applied: %+v", p)
 	}
 }

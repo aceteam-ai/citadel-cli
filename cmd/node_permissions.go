@@ -98,5 +98,9 @@ func toggleNodePermission(dir, name string, enabled bool) error {
 		}
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	log.Printf("[permission] audit %s=%s actor=human via=control_center", strings.ToLower(name), onOff(enabled))
+	return nil
 }

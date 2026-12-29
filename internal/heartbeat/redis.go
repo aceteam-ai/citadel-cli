@@ -124,6 +124,7 @@ type PermissionState struct {
 type AppliedPermissionState struct {
 	Console  bool `json:"console"`
 	Desktop  bool `json:"desktop"`
+	Browser  bool `json:"browser"`
 	Files    bool `json:"files"`
 	Services bool `json:"services"`
 	SSH      bool `json:"ssh"`

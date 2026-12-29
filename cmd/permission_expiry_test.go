@@ -18,6 +18,9 @@ func TestPermissionExpiryCLI(t *testing.T) {
 			deadline := time.Now().Add(2 * time.Minute).UTC().Truncate(time.Second)
 			run := func(args ...string) error {
 				cmd := newTimedPermissionCommand(surface, func() string { return dir })
+				if surface == "browser" {
+					cmd = newPermissionBrowserCommand(func() string { return dir })
+				}
 				cmd.SetArgs(args)
 				return cmd.Execute()
 			}

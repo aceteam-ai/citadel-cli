@@ -572,7 +572,7 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 			// Guardrail: an enabled surface with no passcode fails closed. Surface
 			// that in the job result so an operator who enabled without a passcode
 			// understands why access is still denied.
-			if (perms.Console || perms.Desktop || perms.Files || perms.Shell) && !perms.HasPasscode() {
+			if (perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell) && !perms.HasPasscode() {
 				result += "\nNote: a sensitive surface is enabled but no passcode is set — access stays denied until a passcode is set"
 			}
 		}

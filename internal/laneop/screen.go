@@ -2,6 +2,7 @@ package laneop
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -45,7 +46,7 @@ var (
 	// a send refuse, which is the safe direction.
 	dialogOption = regexp.MustCompile(`^[│┃|]?\s*[❯›>]\s*[0-9]{1,2}\.\s`)
 	// A large paste that the harness collapses into a placeholder.
-	pastedMarker = regexp.MustCompile(`^\[Pasted text #[0-9]{1,4}(?: \+[0-9]{1,6} lines)?\]$`)
+	pastedMarker = regexp.MustCompile(`^\[Pasted text #[0-9]{1,4}(?: \+([0-9]{1,6}) lines)?\]$`)
 )
 
 // ReadScreen recognizes a framed harness input box: a horizontal rule (or box
@@ -156,10 +157,14 @@ func isRule(line string) bool {
 
 // draftHolds reports whether the input box now holds exactly message, or the
 // placeholder a harness shows for a collapsed paste. Whitespace is ignored on
-// both sides because the box re-wraps and indents long text.
+// both sides because the box re-wraps and indents long text. A placeholder
+// hides the text, so it is accepted only for a multi-line message whose
+// "+N lines" count equals the message's line breaks; a placeholder without a
+// count proves nothing and never holds.
 func draftHolds(draft, message string) bool {
-	if pastedMarker.MatchString(draft) {
-		return true
+	if m := pastedMarker.FindStringSubmatch(draft); m != nil {
+		breaks := strings.Count(message, "\n")
+		return m[1] != "" && breaks > 0 && m[1] == strconv.Itoa(breaks)
 	}
 	return squash(draft) != "" && squash(draft) == squash(message)
 }

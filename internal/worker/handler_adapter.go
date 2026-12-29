@@ -89,7 +89,8 @@ func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opt
 	setupSession := func() bool {
 		return jobType == JobTypeCobrowseSession && opts.SetupPostureEnabled != nil && opts.SetupPostureEnabled()
 	}
-	a := newGatedLegacyHandlerAdapter(jobType, handler, func() bool { return setupSession() || browserPermissionEnabled(opts) })
+	browserEnabled := func() bool { return opts.BrowserEnabled != nil && opts.BrowserEnabled() }
+	a := newGatedLegacyHandlerAdapter(jobType, handler, browserEnabled)
 	passcode := jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle}
 	a.passcodeGate = func(presented string) error {
 		if setupSession() {
@@ -104,14 +105,6 @@ func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opt
 		return nil
 	}
 	return a
-}
-
-func browserPermissionEnabled(opts LegacyHandlerOpts) bool {
-	if opts.BrowserEnabled != nil {
-		return opts.BrowserEnabled()
-	}
-	// Compatibility for embedders that have not supplied the Browser source.
-	return opts.DesktopEnabled != nil && opts.DesktopEnabled()
 }
 
 // NewLegacyHandlerAdapter creates an adapter for an existing job handler.
@@ -407,8 +400,7 @@ type LegacyHandlerOpts struct {
 	// desktop handlers stay registered behind a per-dispatch fail-closed gate so
 	// APPLY_DEVICE_CONFIG changes take effect without restarting the worker.
 	DesktopEnabled func() bool
-	// BrowserEnabled reads the isolated-browser grant, including its deadline.
-	// Nil retains the legacy Desktop source for existing embedders.
+	// BrowserEnabled is the live permission for isolated co-browse jobs. Nil denies.
 	BrowserEnabled func() bool
 	// DesktopPasscodeState reads the node's passcode state once per desktop job
 	// (jobs.DesktopGate.Load). It must return an error, never Set=false, when the
@@ -416,7 +408,7 @@ type LegacyHandlerOpts struct {
 	// nil refuses every desktop job.
 	DesktopPasscodeState func() (jobs.PasscodeState, error)
 	// SetupPostureEnabled reports a locally enrolled, public-only browser posture.
-	// It permits COBROWSE_SESSION without Desktop, but never the legacy browser.
+	// It waives the session passcode under public-only egress, never Browser permission.
 	SetupPostureEnabled func() bool
 	// ShellPasscodeState, when set, replaces ShellHasPasscode and
 	// ShellVerifyPasscode for SHELL_COMMAND with one strict read of the node's
@@ -808,7 +800,7 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}),
 		&CobrowseTaskHandler{
 			orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID,
-			desktopEnabled: func() bool { return browserPermissionEnabled(opts) },
+			browserEnabled: opts.BrowserEnabled,
 			passcode:       jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle},
 		}, refusals)
 }

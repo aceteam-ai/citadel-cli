@@ -44,7 +44,7 @@ func TestCobrowseTaskUsesOnlyDiscoveredNodeModel(t *testing.T) {
 		"output_schema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"}},
 	}}
 	h := &CobrowseTaskHandler{browser: &fixtureTaskBrowser{url: "https://example.test/"}, orgID: "example", nodeID: "node-1",
-		desktopEnabled: func() bool { return true }, passcode: jobs.ShellGate{State: passcodeState(true)},
+		browserEnabled: func() bool { return true }, passcode: jobs.ShellGate{State: passcodeState(true)},
 		engines: func(context.Context) []status.LocalEngine {
 			return []status.LocalEngine{{Name: "fixture", Port: port, Models: []string{"fixture"}}}
 		},
@@ -89,21 +89,21 @@ func (m *fixtureTaskModel) Next(context.Context, cobrowsetask.StepRequest) ([]by
 }
 
 func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
-	var desktop bool
+	var browser bool
 	var registered *CobrowseTaskHandler
 	for _, handler := range CreateLegacyHandlersWithOpts(LegacyHandlerOpts{
-		DesktopEnabled: func() bool { return desktop }, DesktopPasscodeState: passcodeState(true),
+		BrowserEnabled: func() bool { return browser }, DesktopPasscodeState: passcodeState(true),
 	}) {
 		if task, ok := handler.(*CobrowseTaskHandler); ok {
 			registered = task
 		}
 	}
 	if registered == nil || registered.CanHandle(JobTypeCobrowseTask) {
-		t.Fatal("COBROWSE_TASK was missing or advertised while Desktop was disabled")
+		t.Fatal("COBROWSE_TASK was missing or advertised while Browser was disabled")
 	}
-	desktop = true
+	browser = true
 	if !registered.CanHandle(JobTypeCobrowseTask) {
-		t.Fatal("COBROWSE_TASK was not advertised after Desktop was enabled")
+		t.Fatal("COBROWSE_TASK was not advertised after Browser was enabled")
 	}
 	model := &fixtureTaskModel{}
 	registered.browser = &fixtureTaskBrowser{url: "https://example.test/"}
@@ -121,14 +121,14 @@ func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
 	if job.Payload["passcode"] != testNodePasscode {
 		t.Fatal("authorization mutated the delivered payload")
 	}
-	desktop = false
+	browser = false
 	if handler.CanHandle(JobTypeCobrowseTask) {
-		t.Fatal("task remained advertised after Desktop was revoked")
+		t.Fatal("task remained advertised after Browser was revoked")
 	}
 	if _, err := handler.Execute(context.Background(), job, nil); err == nil || model.calls != 2 {
 		t.Fatal("revoked task reached the model")
 	}
-	desktop = true
+	browser = true
 	delete(job.Payload, "passcode")
 	if _, err := handler.Execute(context.Background(), job, nil); !isPasscodeRefusal(err) || model.calls != 2 {
 		t.Fatalf("task without passcode reached model: %v", err)
@@ -159,7 +159,7 @@ func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
 	}
 }
 
-func TestCobrowseTaskFailsClosedWithoutLiveDesktopAndPasscode(t *testing.T) {
+func TestCobrowseTaskFailsClosedWithoutLiveBrowserAndPasscode(t *testing.T) {
 	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
 		"goal": "read a page", "session_id": "fixture-session", "passcode": testNodePasscode,
 	}}
@@ -168,10 +168,10 @@ func TestCobrowseTaskFailsClosedWithoutLiveDesktopAndPasscode(t *testing.T) {
 		opts   LegacyHandlerOpts
 		reason string
 	}{
-		{"unwired", LegacyHandlerOpts{}, "desktop_disabled"},
-		{"setup posture", LegacyHandlerOpts{SetupPostureEnabled: func() bool { return true }}, "desktop_disabled"},
-		{"missing state", LegacyHandlerOpts{DesktopEnabled: func() bool { return true }}, jobs.ReasonPasscodeUnavailable},
-		{"unconfigured", LegacyHandlerOpts{DesktopEnabled: func() bool { return true }, DesktopPasscodeState: passcodeState(false)}, jobs.ReasonPasscodeNotSet},
+		{"unwired", LegacyHandlerOpts{}, "browser_disabled"},
+		{"setup posture", LegacyHandlerOpts{SetupPostureEnabled: func() bool { return true }}, "browser_disabled"},
+		{"missing state", LegacyHandlerOpts{BrowserEnabled: func() bool { return true }}, jobs.ReasonPasscodeUnavailable},
+		{"unconfigured", LegacyHandlerOpts{BrowserEnabled: func() bool { return true }, DesktopPasscodeState: passcodeState(false)}, jobs.ReasonPasscodeNotSet},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.opts.CobrowseRecoveryOrgID = "example"
@@ -185,7 +185,7 @@ func TestCobrowseTaskFailsClosedWithoutLiveDesktopAndPasscode(t *testing.T) {
 			if task == nil {
 				t.Fatal("task handler was not registered")
 			}
-			if got := task.CanHandle(JobTypeCobrowseTask); got != (tc.reason != "desktop_disabled") {
+			if got := task.CanHandle(JobTypeCobrowseTask); got != (tc.reason != "browser_disabled") {
 				t.Fatalf("advertised = %v", got)
 			}
 			result, err := task.Execute(context.Background(), job, nil)
@@ -209,7 +209,7 @@ func TestCobrowseTaskWrongStreamDoesNotCheckPasscode(t *testing.T) {
 			stateCalls := 0
 			throttle := &jobs.PasscodeThrottle{MaxFailures: 1, Window: time.Minute, Cooldown: time.Minute}
 			h := &CobrowseTaskHandler{
-				orgID: "example", nodeID: "node-1", desktopEnabled: func() bool { return true },
+				orgID: "example", nodeID: "node-1", browserEnabled: func() bool { return true },
 				passcode: jobs.ShellGate{State: func() (jobs.PasscodeState, error) {
 					stateCalls++
 					return state()

@@ -71,11 +71,23 @@ metadata handoff: exact identity and snapshot fencing, salted account binding,
 duplicate refusal and preservation of local enable/policy. It is not a probe,
 freshness attestation or launch authorization.
 
-`housekeeping.Plan` owns the pure, supplied-metadata dry-run policy receipt.
-`newHousekeepingCommand` exposes only the stdin-driven `housekeeping plan` leaf;
-`isHousekeepingPlanCommand` scopes its startup exemption after profile admission.
-It does not scan, inspect native handles/Git state, delete, install a timer or
-publish remote cleanup authority. See `docs/housekeeping-plan.md` for that boundary.
+`housekeeping.Plan` owns the dry-run candidate decision over an observation, never
+a deletion permit. `newHousekeepingCommand` builds the `plan`, `status`, `receipt`
+and `run` leaves; `isHousekeepingReadOnlyCommand` scopes the startup exemption to
+the first three, after profile admission. `plan` reads stdin metadata or scans:
+`inspectHousekeepingRoot` decides what one root's observation holds (the tree walk
+`housekeeping.InspectAgedTree`, free space `housekeeping.AvailableSpace`, the Linux
+`/proc` check `housekeeping.ObserveOpenHandles`, and for a worktree
+`housekeeping.InspectWorktree`, which runs local Git with repo-local config and is
+negative evidence only), and `inspectHousekeepingPolicy` decides which roots a
+policy file may name (no overlaps). `readHousekeepingPolicyFile` and
+`housekeepingPolicyTrusted` decide which policy file is read at all (no symlink, no
+FIFO, owned by this user and not group or other writable, like the journal).
+`status` reads the node journal from `housekeepingJournalPath` by default (absent
+is reported, never created), and `housekeepingDoctorFromJournal` and
+`housekeepingDoctorFromPolicy` are the path-free doctor projections. None of
+these delete, install a timer or publish remote cleanup authority. See
+`docs/housekeeping-plan.md` for that boundary.
 `housekeeping.BeginCleanup` owns a durable run journal, not native
 cleanup admission. Closing its process lock preserves unsettled receipts;
 only explicit settlement may clear a pending run.
@@ -241,6 +253,12 @@ the platform supplies a unique staging destination and receives that exact
 relative path in the receipt. See `docs/file-fetch.md` for
 the contract.
 
+`browsersteps.Parse` (`internal/browsersteps`, citadel-cli#1847, first slice) owns the proposed
+`browser-steps` builtin's declarative step list: the closed action set, exact keys per action, the
+bounds, and the parse-time refusal of `type` into a credential-named field. `browsersteps.Allowlist`
+owns which hosts a run may reach; it is fixed per template version and never read from the step list.
+Nothing registers or runs it yet; see `docs/browser-steps.md` for the missing runner, proxy and output.
+
 `jobs.FileWriteChunkHandler` owns chunked uploads (`FILE_WRITE_CHUNK`, citadel-cli#1831).
 The staged file's length is the only upload state: `store` decides append, duplicate,
 conflict or `out_of_order`, and `publish` rehashes the whole staged file before the
@@ -256,6 +274,16 @@ Tests: `internal/jobs/file_write_chunk_linux_test.go`,
 
 The renderer sandbox in the browser-runtime container (citadel-cli#1788) has three owners and is opt-in per run. `browserruntime.RunSpec.Args` requires `SeccompProfile` (emits `--security-opt seccomp=<file>`) and passes `-e MEETING_REQUIRE_SANDBOX=1`; without that env the image behaves as it always did (`--no-sandbox`, no check), which keeps the catalog meeting module, which pulls `:latest` under the engine's default seccomp, unaffected. The profile is `browserruntime.SeccompProfileJSON` (Docker's default plus one unconditional allow of clone/unshare/chroot for Chromium's user-namespace sandbox, no capabilities, no `--privileged`), pinned by `SeccompProfileSHA256` and `TestSeccompProfilePinned`, written into the session dir by `WriteSeccompProfile` from `containerRunner.Launch`. Accepted risk: that rule lets every process in the container create user and network namespaces, the nf_tables/netlink CVE class Docker's default withholds; it is still better than `--no-sandbox`, and a `socket()` argument filter refusing netlink-netfilter is an optional follow-up. A host that forbids unprivileged user namespaces cannot run it and the session is refused. `sandbox_check.inspect_tree` (stdlib, `/proc`) is the proof, and it deliberately does not trust `Seccomp: 2` (the engine profile puts every container process in mode 2): every renderer must have a different user namespace and strictly more `Seccomp_filters` than the browser, a missing field fails, no process may carry `--no-sandbox` (cmdline is whitespace-tokenized because Chromium retitles processes), and no renderer is not a pass. `wait_for_sandbox` retries only "not there yet" verdicts and returns at once when the browser exits. `meetingd.start_session` runs it when `REQUIRE_SANDBOX` and tears the session down with `sandbox_unverified`; `defaultStartBrowser` trusts a 201 only when the reply says `sandboxed:true` and `browser=chromium`, with a POST timeout above meetingd's verify window. `meetingd.py --sandbox-selfcheck` implies require. The image label is `ARG SANDBOX_VERIFIED` (default empty, so nodes refuse the image); a build step may pass `1` only after the self-check exits 0 under the pinned profile, and that workflow step is not wired yet, so `PinnedImage` stays empty. `RunSpec.Browser` is a closed set (`browserruntime.browsers`, only `chromium`), stamped as `LabelBrowser` and `MEETING_BROWSER`; meetingd reports `browser` and `sandboxed` in session status. CloakBrowser is deferred: its binary license forbids redistributing it in a published image.
 
+`platform.LaunchMeetingSession` (citadel-cli#1764, first slice of C6) runs one MEETING_JOIN in its own
+browser-runtime container (purpose `meeting`, the workspace `meetings/` dir mounted, a fresh network, the
+sandbox required), and `MeetingSessionContainer.Close` is what confirms teardown. `MeetingJoinHandler.defaultSelectMedia`
+prefers it whenever `platform.MeetingSessionRuntimeReady` holds, before the shared module and the host stack;
+`containerMedia.perSession` marks that media, which trusts meetingd's 201 only when it reports a sandboxed
+chromium and verifies the CDP identity. The audio backup cannot exec into a removed container, so
+`transcodeTargetFor` sends it to a one-shot, networkless container from the same image
+(`browserruntime.TranscodeSpec`). Not yet per-session: HUDDLE_JOIN and its teardown-only job, a sweep of
+orphaned meeting containers, and counting them against the shared slot count.
+
 Container image platform checks (citadel-cli#1889) use the engine's JSON `info`
 platform, including Docker Desktop's VM platform, and local image OS/architecture/
 variant metadata. Informational discovery never pulls: an absent image is unknown.
@@ -265,6 +293,17 @@ child, which is used for both inspection and the run contract. A single manifest
 must pass the local image-config check after pulling. Contract and sandbox labels
 remain mandatory. Tests in `cobrowse_container_platform_test.go` execute a fake
 `ContainerEngine` process, not a real engine or registry.
+
+`platform.BrowserRuntimeSnapshot` owns the heartbeat `browser_runtime` block
+(citadel-cli#1766, first slice of C8): `browserRuntimeState` maps the runner's
+discovery health check (never a pull) to a closed state set, and the slot counts
+are the node-wide session manager's. `status.Collector` derives the `browser`
+capability tag from the same read on every collection (`withTag`, which never
+writes into the cached capabilities), so the tag is never advertised without a
+`ready` block. It names no queue. `meeting` is still the module or host-stack
+signal: deriving it from the runtime waits until meetings run on per-session
+containers (C6). Tests: `internal/platform/browser_runtime_status_test.go`,
+`internal/status/browser_runtime_test.go`.
 
 The explicit `citadel appliance apply` command (citadel-cli#1890) reuses
 `writeSetupPosture`, with the closed `appliance` audit source, and the existing
@@ -490,7 +529,12 @@ bound over the whole harness config dir, and `declaredsession.HarnessConfigFor` 
 on tmpfs. `ResealBundle` captures a rotated token before `Wipe`; the worker re-seals awake sessions
 on a poll (`ResealOnce`) so a reboot does not lose a rotation; a failed re-seal keeps the secrets
 for a retry. `nodevault.KeyCompartment` is deliberately not a `Session`, so it cannot satisfy an
-at-rest passphrase-floor consumer. `containersession.Decide` is the boot wake rule (`cmd.reconcileContainerSessions`, run by
+at-rest passphrase-floor consumer. `SealedFileStore` binds a per-session compartment identity
+(created by the first `Save`, so it exists before the first wake) into the AEAD context, and
+`SealedFileStore.Erase` removes it before the bundle. `Runner.Destroy` (`citadel sessions destroy`,
+refused by `cmd.refuseDestroyDeclared` while the name is still declared) erases the container,
+volume, compartment, intent and view dir, so a name declared again inherits nothing (#1834).
+`containersession.Decide` is the boot wake rule (`cmd.reconcileContainerSessions`, run by
 the single-instance worker): a stopped container exiting non-zero is woken, exit 0 stays down
 (`declaredsession.RunContainerHolder` exits non-zero whenever signalled, so a reboot-killed
 session never looks like a clean exit), and no container with a volume is a deliberate sleep.
@@ -711,6 +755,11 @@ subscriber carry the worker's `PermissionsDir`. Status reports
 turns it off locally. `TestEgress*` in `internal/platform` and the
 `RealBrowserEgressGuard` tests for Linux and Windows pin it. #1858 is the
 separate document-level host policy that sits above this address floor.
+The same setting covers HTTP_PROXY and WEB_FETCH (#1881): `jobs.publicOnlyFor`
+reads the source cmd installs (`jobs.SetNodePublicOnlySource`) once per job,
+and while it is on every dialed address must pass the shared `egresspolicy`
+check, ahead of `allow_private`, the local port allowlist and test seams.
+Tests: `internal/jobs/public_only_test.go`.
 
 `platform.targetSet` owns a session's open pages (S15, aceteam#13503): popups
 and new tabs. A manager opts in with `EnableTargetTracking`;
@@ -1780,6 +1829,12 @@ is written before any paste, and a redelivered offer replays it without calling
 tmux. The message reaches tmux only on stdin, through a bracketed paste. Enter
 is pressed only when `laneop.ReadScreen` shows an empty, framed input box before
 the paste and exactly the message after it. Unrecognized screens refuse.
+A message holding LF refuses (`multiline_unsupported`) before any tmux call,
+because tmux adds the paste markers only when the pane asked for them;
+`draftHolds` accepts a collapsed-paste placeholder only when its line count
+matches, and a key press seen after Enter makes the outcome unknown.
+`Service.capture` scrubs history lines above the screen too
+(`scrubVisible`), so a secret wrapped across the top edge cannot escape.
 A send refusal is a successful result with `status: rejected`, because the
 server reads send status only from an end event. `jobprivacy.Retained` drops
 the message and the bind ticket from every retained rendering. The recognizer

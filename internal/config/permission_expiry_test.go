@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -273,4 +274,30 @@ func TestPermissionExpiryMalformedFileFailsClosed(t *testing.T) {
 	if err != nil || !bytes.Equal(data, after) {
 		t.Fatal("sweep replaced damaged policy")
 	}
+}
+
+func TestPermissionLockKeepsOneInodeAcrossWriters(t *testing.T) {
+	dir := t.TempDir()
+	first, err := lockPermissions(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "permissions.guard.lock")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockPermissions(dir); !errors.Is(err, errPermissionLockBusy) {
+		t.Fatalf("contending writer: got %v, want busy", err)
+	}
+	first.Release()
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("lock inode changed on release: %v", err)
+	}
+	second, err := lockPermissions(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Release()
 }

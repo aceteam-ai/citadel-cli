@@ -5,12 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sort"
 	"time"
-
-	"github.com/aceteam-ai/citadel-cli/internal/worklock"
 )
 
 func (p *Permissions) expiringSurfaces() map[string]*bool {
@@ -48,7 +45,7 @@ func (p *Permissions) SetSurface(surface string, enabled bool, expiresAt *time.T
 		p.BrowserInherited = false
 	} else if surface == "desktop" {
 		if p.BrowserInherited {
-			p.Browser = enabled
+			p.Browser = enabled || p.SetupPosture != ""
 			if linkedDeadline {
 				delete(p.ExpiresAt, "browser")
 			}
@@ -68,36 +65,27 @@ func (p *Permissions) applyExpiries(now time.Time) {
 	}
 }
 
-func lockPermissions(dir string) (*worklock.Lock, error) {
-	// All writers use the same cross-process lock as the expiry sweep. A busy
-	// store returns an error; the worker retries on its next tick.
-	path := filepath.Join(dir, "permissions.lock")
-	lock, err := worklock.AcquireFile(path, "", nil)
-	// A sweep and an interactive enable can arrive together. Briefly wait for
-	// the current atomic writer rather than dropping a valid renewal.
-	for attempts := 0; err != nil && attempts < 25; attempts++ {
-		var busy *worklock.ErrAlreadyRunning
-		if !errors.As(err, &busy) {
-			break
+var errPermissionLockBusy = errors.New("permission lock busy")
+
+func lockPermissions(dir string) (*permissionLock, error) {
+	// A stable lock inode serializes every writer, including an expiry sweep
+	// racing a CLI renewal. The lock is never removed on release.
+	path := filepath.Join(dir, "permissions.guard.lock")
+	owner := filepath.Join(dir, permissionsFile)
+	for attempts := 0; attempts <= 25; attempts++ {
+		lock, err := acquirePermissionLock(path, owner)
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, errPermissionLockBusy) {
+			return nil, err
+		}
+		if attempts == 25 {
+			return nil, fmt.Errorf("permission store busy; retry the change: %w", err)
 		}
 		time.Sleep(10 * time.Millisecond)
-		lock, err = worklock.AcquireFile(path, "", nil)
 	}
-	if err != nil {
-		return nil, err
-	}
-	// A privileged save must leave the lock accessible to the policy owner,
-	// just as the atomic permissions file replacement does.
-	f, err := os.OpenFile(path, os.O_RDWR, 0600)
-	if err == nil {
-		err = keepOwner(f, filepath.Join(dir, permissionsFile))
-		f.Close()
-	}
-	if err != nil {
-		lock.Release()
-		return nil, err
-	}
-	return lock, nil
+	panic("unreachable")
 }
 
 // UpdatePermissions serializes a strict read-modify-write with the worker's

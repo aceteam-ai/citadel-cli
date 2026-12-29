@@ -106,7 +106,7 @@ func TestBrowserPermissionExpiryIsIndependentOfDesktop(t *testing.T) {
 	if err := config.RevertExpiredPermissions(dir, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if browserPermissionEnabled(opts) {
+	if opts.BrowserEnabled() {
 		t.Fatal("swept browser expiry resurrected through Desktop")
 	}
 	for _, kind := range []string{JobTypeCobrowse, JobTypeCobrowseSession, JobTypeCobrowseTask} {

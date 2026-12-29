@@ -36,7 +36,7 @@ func TestApplianceProfileRestrictsAndPreservesSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Files || p.Shell || p.Console || p.Desktop || p.Services || p.SSH || p.Provision || !p.CobrowsePublicOnly || p.SetupPosture != config.SetupPostureCobrowseOnly {
+	if !p.Browser || p.Files || p.Shell || p.Console || p.Desktop || p.Services || p.SSH || p.Provision || !p.CobrowsePublicOnly || p.SetupPosture != config.SetupPostureCobrowseOnly {
 		t.Fatalf("unsafe posture: %+v", p)
 	}
 	if config.LoadMeeting(meeting).MeetingEnabled {

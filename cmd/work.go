@@ -1908,6 +1908,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			CacheReport:         cacheReportFn,
 			JobTypes:            jobTypesFn,
 			CobrowseJobRecovery: cobrowseRecoveryFn,
+			BrowserRuntime:      platform.BrowserRuntimeSnapshot,
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
@@ -1988,6 +1989,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			// The control listener's SSH-key deployment honors the operator's
 			// live SSH permission, read strictly per request.
 			SSHDeployAllowed: nodeSSHDeployAllowed,
+			DesktopAllowed:   nodeDesktopAllowed,
 			// Loopback + mesh by default; a LAN bind is an explicit opt-in.
 			BindLAN: statusBindLAN(workStatusBindLAN),
 			// Read-only /agent/* routes admit only a verified same-owner peer.
@@ -2269,6 +2271,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				CacheReport:           cacheReportFn,
 				JobTypes:              jobTypesFn,
 				CobrowseJobRecovery:   cobrowseRecoveryFn,
+				BrowserRuntime:        platform.BrowserRuntimeSnapshot,
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
@@ -3710,6 +3713,9 @@ func sensitiveCapabilityPasscodeWarning(perms *config.Permissions) string {
 	if perms.Desktop {
 		enabled = append(enabled, "Desktop")
 	}
+	if perms.Browser && perms.SetupPosture == "" {
+		enabled = append(enabled, "Browser")
+	}
 	if perms.Files {
 		enabled = append(enabled, "Files")
 	}
@@ -4689,6 +4695,7 @@ func permissionsToHeartbeatWithApplied(desired, applied *config.Permissions) *he
 		state.Applied = &heartbeat.AppliedPermissionState{
 			Console:  applied.Console,
 			Desktop:  applied.Desktop,
+			Browser:  applied.Browser,
 			Files:    applied.Files,
 			Services: applied.Services,
 			SSH:      applied.SSH,

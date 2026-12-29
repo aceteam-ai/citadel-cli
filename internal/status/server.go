@@ -36,6 +36,8 @@ type Server struct {
 	tokenValidator terminal.TokenValidator
 	orgID          string
 	enableDesktop  bool
+	// desktopAllowed rechecks the live Desktop grant on every direct API request.
+	desktopAllowed func() bool
 	// passcodeVerifier, when non-nil, adds the per-node passcode gate on top of
 	// the token check for the desktop endpoints (/api/screenshot, /api/actions)
 	// (aceteam#6524). These serve the operator's screen/input directly over the
@@ -120,6 +122,7 @@ type ServerConfig struct {
 	TokenValidator terminal.TokenValidator // Optional: enables authenticated desktop endpoints
 	OrgID          string                  // Required when TokenValidator is set
 	EnableDesktop  bool                    // When true AND TokenValidator is set, registers /api/screenshot and /api/actions
+	DesktopAllowed func() bool             // Live Desktop permission check; nil refuses direct desktop requests
 
 	// PasscodeVerifier, when non-nil, adds the per-node passcode gate to the
 	// desktop endpoints on top of the token check (aceteam#6524). See the
@@ -214,6 +217,7 @@ func NewServer(cfg ServerConfig, collector *Collector) *Server {
 		tokenValidator:    cfg.TokenValidator,
 		orgID:             cfg.OrgID,
 		enableDesktop:     cfg.EnableDesktop,
+		desktopAllowed:    cfg.DesktopAllowed,
 		passcodeVerifier:  cfg.PasscodeVerifier,
 		agent:             cfg.Agent,
 		selfMeshIPs:       cfg.SelfMeshIPs,
@@ -715,6 +719,10 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, `{"error":"node passcode required"}`, http.StatusUnauthorized)
 				return
 			}
+		}
+		if s.desktopAllowed == nil || !s.desktopAllowed() {
+			http.Error(w, `{"error":"desktop permission required"}`, http.StatusForbidden)
+			return
 		}
 		next(w, r)
 	}

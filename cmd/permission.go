@@ -89,7 +89,8 @@ func init() {
 	permissionCmd.AddCommand(permissionFilesCmd)
 	addPermissionExpiryFlag(permissionShellCmd)
 	addPermissionExpiryFlag(permissionFilesCmd)
-	for _, surface := range []string{"browser", "desktop", "console", "container_host"} {
+	permissionCmd.AddCommand(newPermissionBrowserCommand(nodePermissionsDir))
+	for _, surface := range []string{"desktop", "console", "container_host"} {
 		permissionCmd.AddCommand(newTimedPermissionCommand(surface, nodePermissionsDir))
 	}
 	permissionCmd.AddCommand(permissionShareComputeCmd)

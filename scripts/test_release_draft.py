@@ -100,7 +100,6 @@ def windows_assets(fake, signed):
     """Synthetic Windows assets: real zips of synthetic PEs, signed or not."""
     result = {}
     for name in release.windows_asset_names(TAG):
-        seed = name + ('-signed' if signed else '')
         if name.endswith('.zip'):
             members = (windows_fixtures.signed_members if signed else windows_fixtures.unsigned_members)(name)
             result[name] = windows_fixtures.windows_zip(members)
@@ -398,7 +397,13 @@ class Fake(release.Runner):
             pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(
                 b'synthetic signature'
             )
+        elif argv[:4] == ['go', 'run', './scripts/releasesign', 'check-attest-key']:
+            assert env['GOTOOLCHAIN'] == 'local'
+            if self.fault == 'attest-key':
+                raise release.Refused('SENTINEL PRIVATE DIAGNOSTIC')
+            return 'stage A attestation key ok: key_id=synthetic\n'
         elif argv[:4] == ['go', 'run', './scripts/releasesign', 'attest']:
+            assert env['GOTOOLCHAIN'] == 'local'
             receipt = pathlib.Path(argv[argv.index('--receipt') + 1]).read_bytes()
             pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(fake_attestation(
                 receipt, tag=argv[argv.index('--tag') + 1],
@@ -828,9 +833,9 @@ class ReleaseDraftTests(unittest.TestCase):
         draft = self.fake.release['body']
         self.staged_and_signed()
         body = self.fake.release['body']
-        receipt_lines = [l for l in draft.splitlines() if release.MARKER in l]
+        receipt_lines = [line for line in draft.splitlines() if release.MARKER in line]
         self.assertEqual(len(receipt_lines), 1)
-        self.assertEqual([l for l in body.splitlines() if release.MARKER in l], receipt_lines)
+        self.assertEqual([line for line in body.splitlines() if release.MARKER in line], receipt_lines)
         self.assertEqual(release.receipt_from(body), self.fake.receipt)
         manifest = hashlib.sha256(self.fake.bytes['checksums.txt']).hexdigest()
         self.assertEqual(release.notarized_manifest_digest(body), manifest)
@@ -1091,6 +1096,19 @@ class ReleaseDraftTests(unittest.TestCase):
             with self.assertRaisesRegex(release.Refused, 'unsigned draft'):
                 release.sign_draft(self.fake, TAG, notarize=True)
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
+
+    def test_stage_a_unusable_attestation_key_refuses_before_notary_submission(self):
+        self.fake.fault = 'attest-key'
+        notarize = mock.Mock(side_effect=AssertionError('notary submission made'))
+        with mock.patch.object(release.sys, 'platform', 'darwin'), \
+             mock.patch.object(release.notary, 'notarize_archives', notarize):
+            with self.assertRaises(release.Refused) as caught:
+                release.sign_draft(self.fake, TAG, notarize=True)
+        self.assertEqual(str(caught.exception),
+                         'stage A attestation private key is unavailable or invalid')
+        notarize.assert_not_called()
+        self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'attest']))
 
     def test_stage_a_changed_draft_refuses_before_replacement(self):
         self.fake.changed = True

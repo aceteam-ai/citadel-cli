@@ -27,6 +27,7 @@ func takeOn(p **bool) bool {
 var deviceConfigGrants = []deviceConfigGrant{
 	{"browserEnabled", "Browser access", func(c *DeviceConfig) bool { return takeOn(&c.BrowserEnabled) }},
 	{"consoleEnabled", "Console (terminal) access", func(c *DeviceConfig) bool { return takeOn(&c.ConsoleEnabled) }},
+	{"browserEnabled", "Browser (isolated co-browse) access", func(c *DeviceConfig) bool { return takeOn(&c.BrowserEnabled) }},
 	{"desktopEnabled", "Desktop (screen/VNC) access", func(c *DeviceConfig) bool { return takeOn(&c.DesktopEnabled) }},
 	{"filesEnabled", "Files (browse/host) access", func(c *DeviceConfig) bool { return takeOn(&c.FilesEnabled) }},
 	{"shellEnabled", "Shell (remote command) access", func(c *DeviceConfig) bool { return takeOn(&c.ShellEnabled) }},

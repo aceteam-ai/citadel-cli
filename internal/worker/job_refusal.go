@@ -36,10 +36,8 @@ func legacyPermissionRefusal(jobType string) *jobs.ShellRefusal {
 		return jobs.WorkflowShellRefusal(jobs.ReasonShellDisabled)
 	case JobTypeFileScreenshot, JobTypeVNCScreenshot, JobTypeVNCType, JobTypeVNCKeys, JobTypeVNCActions:
 		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "desktop permission is disabled on this node; enable Desktop in the AceTeam control center or use citadel_set_desktop_permission with enabled=true and confirm=true, then retry"}
-	case JobTypeCobrowse, JobTypeCobrowseTask:
-		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "browser jobs require the node's Desktop permission"}
-	case JobTypeCobrowseSession:
-		return &jobs.ShellRefusal{Reason: "desktop_disabled", Message: "browser sessions require the node's Desktop permission or a local co-browse-only setup posture"}
+	case JobTypeCobrowse, JobTypeCobrowseTask, JobTypeCobrowseSession:
+		return &jobs.ShellRefusal{Reason: "browser_disabled", Message: "browser permission is disabled on this node; enable the node page Browser toggle or run 'citadel permission browser on', then retry"}
 	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileWriteChunk:
 		return &jobs.ShellRefusal{Reason: "files_disabled", Message: "files permission is disabled on this node; enable Files in the AceTeam control center or use citadel_set_files_permission with enabled=true and confirm=true, then retry"}
 	case JobTypeHuddleJoin, JobTypeMeetingJoin:
@@ -72,10 +70,7 @@ func (g *registrationRefusals) RefusalFor(jobType string) *jobs.ShellRefusal {
 			return legacyPermissionRefusal(jobType)
 		}
 	case JobTypeCobrowse, JobTypeCobrowseSession, JobTypeCobrowseTask:
-		if jobType == JobTypeCobrowseSession && o.SetupPostureEnabled != nil && o.SetupPostureEnabled() {
-			return nil
-		}
-		if !browserPermissionEnabled(o) {
+		if o.BrowserEnabled == nil || !o.BrowserEnabled() {
 			return legacyPermissionRefusal(jobType)
 		}
 	case JobTypeFileRead, JobTypeFileReadBytes, JobTypeFileReadRangeV1, JobTypeFileReadRangeV2, JobTypeFileWrite, JobTypeFileWriteIfUnchanged, JobTypeFileWriteBytes, JobTypeFileEdit, JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch, JobTypeFileFetch, JobTypeObjectPull, JobTypeFileWriteChunk, JobTypeMeetingJoin:
