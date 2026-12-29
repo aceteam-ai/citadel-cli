@@ -1236,6 +1236,7 @@ func clearDeviceFieldsPreservingNodeConfigDirLocked(globalConfigFile string) {
 	delete(config, "redis_url")
 	delete(config, "user_email")
 	delete(config, "user_name")
+	delete(config, "owner_user_id")
 
 	// If only node_config_dir remains (or nothing), write it back
 	if hasNodeConfigDir {
@@ -1357,6 +1358,16 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 	config["device_api_token"] = token.DeviceAPIToken
 	if token.APIBaseURL != "" {
 		config["api_base_url"] = token.APIBaseURL
+	}
+	// Persist the authenticated owner pin beside org_id (citadel-cli#2030).
+	// SESSION_SEARCH requires it to match the server-attested owner. The pin is
+	// only ever taken from this authenticated response. Org ID and display
+	// email cannot attest an immutable owner, so a response without an owner
+	// ID clears any prior pin, even when those fields match the old config.
+	if token.OwnerUserID != "" {
+		config["owner_user_id"] = token.OwnerUserID
+	} else {
+		delete(config, "owner_user_id")
 	}
 	if token.OrgID != "" {
 		config["org_id"] = token.OrgID
@@ -1521,6 +1532,9 @@ func saveRedisURLToDir(globalConfigDir, redisURL string) error {
 	delete(config, "user_email")
 	delete(config, "user_name")
 	delete(config, "fabric_node_id")
+	// The owner pin is API-mode identity: SESSION_SEARCH requires org_id from
+	// this same file, so a direct-Redis transport cannot keep it.
+	delete(config, "owner_user_id")
 
 	// Write back
 	newData, err := yaml.Marshal(config)
