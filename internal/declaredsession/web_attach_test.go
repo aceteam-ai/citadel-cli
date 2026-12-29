@@ -169,21 +169,22 @@ func TestWebFieldOnlyOnAttachFrame(t *testing.T) {
 func TestClientAttachSendsWebIntentAndHolderReasonSurvives(t *testing.T) {
 	incarnation := "0123456789abcdef0123456789abcdef"
 	for _, tc := range []struct {
-		web    bool
-		reason string
-	}{{true, "attach_denied"}, {false, "attach_denied"}} {
+		web       bool
+		clientWeb bool
+		reason    string
+	}{{true, false, "attach_denied"}, {false, false, "attach_denied"}, {false, true, "attach_denied"}} {
 		refusal := &memoryConnection{input: bytes.NewReader(nil)}
 		if err := (&framedConn{conn: refusal}).write(context.Background(), disconnectFrame(tc.reason)); err != nil {
 			t.Fatal(err)
 		}
 		connection := &memoryConnection{input: bytes.NewReader(append([]byte(nil), refusal.output.Bytes()...))}
-		client := &Client{framed: &framedConn{conn: connection}, hello: Hello{Incarnation: incarnation}}
+		client := &Client{framed: &framedConn{conn: connection}, hello: Hello{Incarnation: incarnation}, web: tc.clientWeb}
 		_, err := client.Attach(context.Background(), AttachOptions{ReadOnly: true, Web: tc.web, Cols: 80, Rows: 24})
 		if AttachmentDisconnectReason(err) != tc.reason {
 			t.Fatalf("reason not surfaced: %v", err)
 		}
 		sent, err := (&framedConn{conn: &memoryConnection{input: bytes.NewReader(connection.output.Bytes())}}).read(context.Background(), operationWait)
-		if err != nil || sent.Op != "attach" || sent.Web != tc.web || !sent.ReadOnly || !validClientFrame(sent, false) {
+		if err != nil || sent.Op != "attach" || sent.Web != (tc.web || tc.clientWeb) || !sent.ReadOnly || !validClientFrame(sent, false) {
 			t.Fatalf("attach frame: %+v %v", sent, err)
 		}
 	}
