@@ -41,7 +41,9 @@ const poll = async()=>{await timers.get(5000)(); await settle()};
     connection:{registered:true, node_name:"demo-node", org_name:"Demo Org"},
     worker:{running:false, autostart:"off"},
     checks:[{id:"worker", what:"Worker", status:"ok", tone:"ok", detail:"SYNTHETIC RAW DETAIL"},
-      {id:"autostart", what:"Autostart", status:"ok", tone:"ok", detail:"raw autostart"}]});
+      {id:"autostart", what:"Autostart", status:"ok", tone:"ok", detail:"raw autostart"},
+      {id:"server", what:"Server", status:"ok", tone:"ok", detail:"raw server detail",
+        display:"https://server.example.test (saved enrollment)"}]});
   vm.runInContext(` + strconv.Quote(string(src)) + `,context);
   await settle();
   assert.equal(text("status-title"),"Connected, not available");
@@ -54,7 +56,9 @@ const poll = async()=>{await timers.get(5000)(); await settle()};
   const rows = () => element("checks").children.map(r=>r.textContent);
   assert.match(rows()[0],/^Background worker: Off\./);
   assert.match(rows()[1],/^Startup: Off\./,"the live worker state replaces the last check");
+  assert.equal(rows()[2],"Server: OK. https://server.example.test (saved enrollment)");
   assert.ok(!rows().join().includes("SYNTHETIC RAW DETAIL"));
+  assert.ok(!rows().join().includes("raw server detail"));
 
   state.worker={running:true, autostart:"elsewhere"};
   await poll();

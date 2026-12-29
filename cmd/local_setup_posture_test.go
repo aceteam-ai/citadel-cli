@@ -124,7 +124,7 @@ func TestSetupEnrollWritesTheCoBrowseOnlyPosture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := config.Permissions{CobrowsePublicOnly: true, SetupPosture: config.SetupPostureCobrowseOnly}
+	want := config.Permissions{Browser: true, CobrowsePublicOnly: true, SetupPosture: config.SetupPostureCobrowseOnly}
 	if *p != want {
 		t.Fatalf("posture: got %+v, want every surface off and public-only on", *p)
 	}
@@ -132,7 +132,7 @@ func TestSetupEnrollWritesTheCoBrowseOnlyPosture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range []string{"console: false", "desktop: false", "files: false", "services: false", "ssh: false", "provision: false", "shell: false", "cobrowse_public_only: true", "setup_posture: cobrowse_only"} {
+	for _, line := range []string{"browser: true", "console: false", "desktop: false", "files: false", "services: false", "ssh: false", "provision: false", "shell: false", "cobrowse_public_only: true", "setup_posture: cobrowse_only"} {
 		if !bytes.Contains(raw, []byte(line)) {
 			t.Errorf("the permissions file must say %q explicitly:\n%s", line, raw)
 		}
@@ -504,7 +504,7 @@ func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 	}
 
 	allowed := map[string][]string{
-		"setNodeSurface(":              {"local_setup_posture.go", "permission.go"},
+		"setNodeSurface(":              {"local_setup_posture.go", "permission.go", "permission_browser.go"},
 		"setNodePasscode(":             {"local_setup_posture.go", "passcode.go"},
 		"setShellPermission(":          {"permission.go"},
 		"setHarnessPermission(":        {"permission_harness.go"},
