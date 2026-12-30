@@ -504,17 +504,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 	// Same privilege posture as EXPOSE_SET (per-node stream only, fail closed).
 	// The live ops drive the container runtime seam, the shared expose funnel,
 	// and AEP receipt signing.
-	appOps := liveAppOps{}
-	templateOps := liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runner.NodeID()}
-	// Both receipts sign the serving node id (the same value this worker
-	// publishes through SetNodeMeta/heartbeat/usage records), not the fabric node
-	// id or the key fingerprint (citadel-cli#1645). Empty leaves the aep resolver
-	// fallback for a worker with no resolved serving identity.
-	if opts.ReceiptRoutingNodeID != "" {
-		servingNodeID := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
-		appOps.receiptNodeID = func() string { return servingNodeID }
-		templateOps.receiptNodeID = func() string { return servingNodeID }
-	}
+	appOps, templateOps := newReceiptSigningOps(opts, runner.NodeID())
 	runner.RegisterHandler(worker.NewAppHandler(worker.AppHandlerConfig{
 		Ops: appOps,
 		Log: opts.HandlerLog,
@@ -547,6 +537,23 @@ type fineTuneServiceReservation struct{ service *jobs.ServiceHandler }
 // fineTuneModelCacheDir is the same Hugging Face cache mounted by model
 // services and populated by MODEL_CACHE_PULL. A private config-dir cache would
 // make an offline trainer unable to see models Citadel already reports cached.
+// newReceiptSigningOps builds the APP_* and RUN_JOB_TEMPLATE live ops. Both
+// receipts sign the serving node id (the same value this worker publishes
+// through SetNodeMeta/heartbeat/usage records), not the fabric node id or the
+// key fingerprint (citadel-cli#1645). An empty routing id leaves both seams nil,
+// so aep.ResolveNodeID falls back to the key fingerprint for a worker with no
+// resolved serving identity.
+func newReceiptSigningOps(opts nodeJobHandlerOpts, runnerNodeID string) (liveAppOps, liveTemplateRunOps) {
+	appOps := liveAppOps{}
+	templateOps := liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runnerNodeID}
+	if opts.ReceiptRoutingNodeID != "" {
+		servingNodeID := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
+		appOps.receiptNodeID = func() string { return servingNodeID }
+		templateOps.receiptNodeID = func() string { return servingNodeID }
+	}
+	return appOps, templateOps
+}
+
 func fineTuneModelCacheDir() string {
 	return filepath.Join(cacheindex.DefaultCacheRoot(), services.HFHubCacheDirName)
 }
