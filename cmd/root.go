@@ -179,8 +179,8 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// device auth, or Tailscale performs the process's first TLS root load.
 		// Go caches that pool, so doing this later cannot repair userspace tsnet.
 		// Local commands skip startup network work: no CA trust preparation,
-		// interrupted-update repair, or update check. A model command may make
-		// its own explicitly requested, host-restricted download below.
+		// interrupted-update repair, or root update check. The setup owner runs
+		// its daily signed release check; model commands download on request.
 		// The hpc login-node commands (launch, setup) only write a batch script
 		// or a virtualenv; like local mode they skip CA trust and update checks.
 		if isLocalModeCommand(cmd) || isHPCLoginCommand(cmd.CommandPath()) || isExplorerSetupLaunch(cmd, args) {
