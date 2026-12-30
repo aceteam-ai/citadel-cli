@@ -1,0 +1,7 @@
+CANARYfixture arch x86_64
+CANARYfixture unit system citadel-worker.service active
+CANARYfixture exec system citadel-worker.service { path=/usr/local/bin/citadel ; argv[]=/usr/local/bin/citadel work --gateway ; ignore_errors=no }
+CANARYfixture unit system citadel.service inactive
+CANARYfixture unit user citadel-worker.service active
+CANARYfixture exec user citadel-worker.service { path=/usr/local/bin/citadel ; argv[]=/usr/local/bin/citadel work ; ignore_errors=no }
+CANARYfixture unit user citadel.service inactive

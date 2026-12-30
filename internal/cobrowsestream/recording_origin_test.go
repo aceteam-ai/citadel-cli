@@ -8,16 +8,113 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestRecordingOriginRequiresExactWebOrigin(t *testing.T) {
-	for _, raw := range []string{"", "http://fixture.test/path", "https://fixture.test?x=1", "http://user@fixture.test", "file:///tmp/page", "https://fixture.test#x"} {
+	for _, raw := range []string{"", "http://fixture.test/path", "https://fixture.test?x=1", "http://user@fixture.test", "file:///tmp/page", "https://fixture.test#x", "https://:443", "https://fixture.test:", "https://fixture.test:0", "https://fixture.test:65536", "https://fixture.test:abc"} {
 		if _, err := validateRecordingOrigin(raw); err == nil {
 			t.Fatalf("accepted origin %q", raw)
 		}
 	}
 	if got, err := validateRecordingOrigin("https://fixture.test:8443"); err != nil || got != "https://fixture.test:8443" {
 		t.Fatalf("valid origin = %q, %v", got, err)
+	}
+}
+
+func TestFrameCaptureRefusesInitialOffOrigin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACL support is a later recorder gate")
+	}
+	chrome := newFakeChrome()
+	chrome.frameURL = "https://other.test/"
+	defer chrome.close()
+	start := time.Now()
+	artifacts, err := NewRecordingArtifacts(t.TempDir(), "initial", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder, err := NewFrameRecorder(context.Background(), artifacts, start, time.Minute, maxRecordingBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source, err := StartFrameCapture(context.Background(), chrome.wsURL(), "http://fixture.test", recorder); !errors.Is(err, errRecordingOffOrigin) {
+		if source != nil {
+			_ = source.Close()
+		}
+		t.Fatalf("initial origin = %v, want off-origin refusal", err)
+	}
+	if err := recorder.Stop(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFrameCaptureLatchesFastOriginBounce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACL support is a later recorder gate")
+	}
+	chrome := newFakeChrome()
+	chrome.totalFrames = 1
+	defer chrome.close()
+	start := time.Now()
+	root := t.TempDir()
+	artifacts, err := NewRecordingArtifacts(root, "bounce", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder, err := NewFrameRecorder(context.Background(), artifacts, start, time.Minute, maxRecordingBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), "http://fixture.test", recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chrome.waitConnRegistered(t)
+	chrome.mu.Lock()
+	var conn *websocket.Conn
+	for _, candidate := range chrome.conns {
+		if candidate != nil {
+			conn = candidate
+			break
+		}
+	}
+	chrome.mu.Unlock()
+	if conn == nil {
+		t.Fatal("missing recorder connection")
+	}
+	// The frame-tree reply stays on the allowed origin throughout the bounce.
+	// A polling-only guard therefore cannot see the unsafe commit.
+	for _, raw := range []string{"https://other.test/", "http://fixture.test/"} {
+		chrome.wJSON(conn, map[string]any{"method": "Page.frameNavigated", "params": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "url": raw}}})
+	}
+	select {
+	case <-source.done:
+	case <-time.After(2 * time.Second):
+		_ = source.Close()
+		t.Fatal("fast origin bounce did not stop capture")
+	}
+	if err := source.Close(); !errors.Is(err, errRecordingOffOrigin) {
+		t.Fatalf("bounce error = %v", err)
+	}
+	if source.captureAllowed() {
+		t.Fatal("capture unlatched after returning to allowed origin")
+	}
+	// A frame already in the verification worker must still be refused by its
+	// final callback after the navigation latch has closed.
+	source.cdp.onFrame(screencastFrame{jpeg: fakeJPEG(t)})
+	recorder.hold.mu.Lock()
+	pending, paused := len(recorder.hold.frames), recorder.hold.paused
+	recorder.hold.mu.Unlock()
+	if pending != 0 || !paused {
+		t.Fatalf("held frames after bounce: pending=%d paused=%v", pending, paused)
+	}
+	if err := recorder.Stop(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "captures", "bounce", "seg-001.webm")); !os.IsNotExist(err) {
+		t.Fatalf("off-origin frame reached encoder: %v", err)
 	}
 }
 

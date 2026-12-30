@@ -219,3 +219,43 @@ func TestSend_Validation(t *testing.T) {
 		t.Error("expected error when token missing")
 	}
 }
+
+// TestSend_RejectsUnknownChannelOrSeverity pins that a library caller cannot
+// send a channel or severity outside the contract: the request never leaves
+// the node.
+func TestSend_RejectsUnknownChannelOrSeverity(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{BaseURL: srv.URL, Token: "t"})
+
+	cases := []struct {
+		name string
+		n    Notification
+		want string
+	}{
+		{"unknown channel", Notification{Title: "a", Body: "b", Channel: "email"}, "channel must be push or telegram"},
+		{"case mismatch channel", Notification{Title: "a", Body: "b", Channel: "Telegram"}, "channel must be push or telegram"},
+		{"unknown severity", Notification{Title: "a", Body: "b", Severity: "urgent"}, "severity must be info, warning, or critical"},
+	}
+	for _, tc := range cases {
+		if _, err := c.Send(context.Background(), tc.n); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("backend called %d times for refused requests", calls)
+	}
+
+	// Every listed value is accepted, and empty still means backend default.
+	for _, ch := range []Channel{"", ChannelPush, ChannelTelegram} {
+		for _, sev := range []Severity{"", SeverityInfo, SeverityWarning, SeverityCritical} {
+			if _, err := c.Send(context.Background(), Notification{Title: "a", Body: "b", Channel: ch, Severity: sev}); err != nil {
+				t.Errorf("channel %q severity %q: %v", ch, sev, err)
+			}
+		}
+	}
+}

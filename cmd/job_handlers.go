@@ -134,6 +134,10 @@ func nodeShellEnabled() bool {
 	return loadNodePermissions().Shell
 }
 
+func nodeBrowserEnabled() bool {
+	return loadNodePermissions().Browser
+}
+
 func nodeDesktopEnabled() bool {
 	return loadNodePermissions().Desktop
 }

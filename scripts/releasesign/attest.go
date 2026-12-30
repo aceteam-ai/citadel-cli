@@ -20,6 +20,10 @@ import (
 
 const attestationDomain = "citadel-stage-a-attestation-v1\x00"
 
+// maxAttestationKeyBytes bounds both PEM key files (readKeyFile); an Ed25519
+// key in PEM is far smaller.
+const maxAttestationKeyBytes = 4096
+
 var (
 	attestationTag    = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$`)
 	attestationCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -61,11 +65,7 @@ func attestationPrivateKey() (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("stage A attestation private key unavailable")
-	}
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxAttestationKeyBytes, 0o077)
 	if err != nil {
 		return nil, errors.New("stage A attestation private key unavailable")
 	}
@@ -89,12 +89,7 @@ func attestationPublicKey() (ed25519.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 ||
-		info.Mode().Perm()&0o022 != 0 {
-		return nil, errors.New("pinned stage A attestation public key unavailable")
-	}
-	data, err := os.ReadFile(path)
+	data, err := readKeyFile(path, maxAttestationKeyBytes, 0o022)
 	if err != nil {
 		return nil, errors.New("pinned stage A attestation public key unavailable")
 	}

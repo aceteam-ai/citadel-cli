@@ -86,6 +86,29 @@ func TestBuildNodeJobHandlersChatReceiptSignsRoutingName(t *testing.T) {
 	}
 }
 
+// TestNewReceiptSigningOpsWiresRoutingID pins the production wiring of the
+// serving node id into the APP_* and RUN_JOB_TEMPLATE receipt seams
+// (citadel-cli#2130): registerPrivilegedNodeJobHandlers builds both ops through
+// newReceiptSigningOps, so dropping either assignment there fails here.
+func TestNewReceiptSigningOpsWiresRoutingID(t *testing.T) {
+	const routing = "node-regular"
+	appOps, templateOps := newReceiptSigningOps(nodeJobHandlerOpts{ReceiptRoutingNodeID: routing, WorkspaceDir: "/workspace"}, "runner-node")
+	if appOps.receiptNodeID == nil || appOps.receiptNodeID() != routing {
+		t.Fatalf("app receipt seam = %q, want %q", appOps.receiptNodeIDValue(), routing)
+	}
+	if templateOps.receiptNodeID == nil || templateOps.receiptNodeID() != routing {
+		t.Fatalf("template receipt seam = %q, want %q", templateOps.receiptNodeIDValue(), routing)
+	}
+	if templateOps.workspaceDir != "/workspace" || templateOps.nodeID != "runner-node" {
+		t.Fatalf("template ops = workspace %q node %q", templateOps.workspaceDir, templateOps.nodeID)
+	}
+
+	appOps, templateOps = newReceiptSigningOps(nodeJobHandlerOpts{}, "runner-node")
+	if appOps.receiptNodeID != nil || templateOps.receiptNodeID != nil {
+		t.Fatal("an empty routing id must leave both receipt seams nil (key fingerprint fallback)")
+	}
+}
+
 func TestAppDeployReceiptSignsServingNodeID(t *testing.T) {
 	useCmdFixtureHome(t, t.TempDir())
 	t.Setenv("CITADEL_SIGN_AEP_RECEIPTS", "1")

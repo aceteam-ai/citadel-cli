@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,17 +17,18 @@ const maxRecordingBytes int64 = 48 << 20
 // A later CDP worker supplies verified frames and calls Flush on a timer. This
 // type is internal and grants no node recording action or feature by itself.
 type FrameRecorder struct {
-	mu        sync.Mutex
-	hold      frameHoldback
-	artifacts *RecordingArtifacts
-	ctx       context.Context
-	start     time.Time
-	duration  time.Duration
-	byteCap   int64
-	written   int64
-	encoder   *SegmentEncoder
-	file      *os.File
-	openedAt  time.Time
+	mu           sync.Mutex
+	pausePending atomic.Int32
+	hold         frameHoldback
+	artifacts    *RecordingArtifacts
+	ctx          context.Context
+	start        time.Time
+	duration     time.Duration
+	byteCap      int64
+	written      int64
+	encoder      *SegmentEncoder
+	file         *os.File
+	openedAt     time.Time
 }
 
 func NewFrameRecorder(ctx context.Context, artifacts *RecordingArtifacts, start time.Time, duration time.Duration, byteCap int64) (*FrameRecorder, error) {
@@ -41,17 +43,24 @@ func NewFrameRecorder(ctx context.Context, artifacts *RecordingArtifacts, start 
 func (r *FrameRecorder) Push(at time.Time, jpeg []byte) error {
 	if r == nil || at.Before(r.start) || at.Sub(r.start) > r.duration || len(jpeg) > maxJPEGBytes {
 		if r != nil {
-			_ = r.Pause("invalid_frame", time.Now())
+			_ = r.Pause("invalid_frame", pauseTime(at))
 		}
 		return fmt.Errorf("recording frame is outside its budget")
 	}
 	if err := r.hold.push(at, jpeg); err != nil {
 		if !errors.Is(err, errHoldbackPaused) {
-			_ = r.Pause("invalid_frame", time.Now())
+			_ = r.Pause("invalid_frame", pauseTime(at))
 		}
 		return err
 	}
 	return nil
+}
+
+func pauseTime(at time.Time) time.Time {
+	if at.IsZero() {
+		return time.Now()
+	}
+	return at
 }
 
 // Flush releases only frames that have spent two seconds in memory. The later
@@ -65,22 +74,18 @@ func (r *FrameRecorder) Flush(now time.Time) error {
 		return fmt.Errorf("recording time limit reached")
 	}
 	r.mu.Lock()
-	var rotateErr error
+	defer r.mu.Unlock()
 	if r.encoder != nil && now.Sub(r.openedAt) >= 25*time.Second {
-		rotateErr = r.finish(false)
-	}
-	r.mu.Unlock()
-	if rotateErr != nil {
-		_ = r.Pause("capture_error", now)
-		return rotateErr
+		if err := r.finish(false); err != nil {
+			_ = r.pauseLocked("capture_error", now)
+			return err
+		}
 	}
 	err := r.hold.flush(now, func(jpeg []byte) error {
-		r.mu.Lock()
-		defer r.mu.Unlock()
 		return r.encode(jpeg, now)
 	})
 	if err != nil && !errors.Is(err, errHoldbackPaused) {
-		_ = r.Pause("capture_error", now)
+		_ = r.pauseLocked("capture_error", now)
 	}
 	return err
 }
@@ -142,16 +147,29 @@ func (r *FrameRecorder) finish(discard bool) error {
 	return nil
 }
 
-// Pause signals the hold-back queue before waiting for an in-flight encoder
-// callback, then finalizes the old segment. Resume never reuses queued frames.
+// Pause signals the hold-back queue before waiting for an in-flight drain.
+// Lifecycle transitions and Flush take mu before the hold-back lock.
 func (r *FrameRecorder) Pause(reason string, now time.Time) error {
 	if r == nil {
 		return fmt.Errorf("recorder is nil")
 	}
-	r.hold.pause()
+	r.pausePending.Add(1)
+	defer r.pausePending.Add(-1)
+	r.hold.pauseRequested.Store(true)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.pauseLocked(reason, now)
+}
+
+func (r *FrameRecorder) pauseLocked(reason string, now time.Time) error {
+	r.hold.pause()
 	err := r.finish(false)
+	r.artifacts.mu.Lock()
+	paused := r.artifacts.state == recordingPaused
+	r.artifacts.mu.Unlock()
+	if paused {
+		return err
+	}
 	return errors.Join(err, r.artifacts.Pause(reason, now))
 }
 
@@ -159,8 +177,14 @@ func (r *FrameRecorder) Resume(now time.Time) error {
 	if r == nil {
 		return fmt.Errorf("recorder is nil")
 	}
+	if now.IsZero() || now.Before(r.start) || now.After(r.start.Add(r.duration)) {
+		return fmt.Errorf("recording time limit reached")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.pausePending.Load() != 0 {
+		return fmt.Errorf("recording pause is pending")
+	}
 	if err := r.artifacts.Resume(now); err != nil {
 		return err
 	}
@@ -172,9 +196,12 @@ func (r *FrameRecorder) Stop(now time.Time) error {
 	if r == nil {
 		return fmt.Errorf("recorder is nil")
 	}
-	r.hold.pause()
+	r.pausePending.Add(1)
+	defer r.pausePending.Add(-1)
+	r.hold.pauseRequested.Store(true)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.hold.pause()
 	err := r.finish(false)
 	return errors.Join(err, r.artifacts.Stop(now))
 }

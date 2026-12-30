@@ -124,6 +124,7 @@ func TestSetupUpdatePreferenceWiring(t *testing.T) {
 	deps.capability = func() update.SelfUpdateCapability {
 		return update.SelfUpdateCapability{State: update.SelfUpdateAvailable}
 	}
+	deps.workerCapability = deps.capability
 	f := newSetupFixture(t, deps)
 	f.worker.releaseNetwork = func() error { return nil }
 	f.worker.enableAutostart = func() error { return nil }
@@ -131,13 +132,18 @@ func TestSetupUpdatePreferenceWiring(t *testing.T) {
 	read := func(want bool) {
 		r := f.do("GET", "/api/setup/state", "", f.good(), true)
 		var st struct {
-			AutoUpdate localviewer.SetupUpdateState `json:"auto_update"`
+			AutoUpdate       localviewer.SetupUpdateState `json:"auto_update"`
+			WorkerAutoUpdate localviewer.SetupUpdateState `json:"worker_auto_update"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&st); err != nil || !st.AutoUpdate.Available || st.AutoUpdate.Enabled != want {
 			t.Fatalf("view %+v %v", st, err)
 		}
+		workerState, err := update.LoadState()
+		if err != nil || !st.WorkerAutoUpdate.Available || st.WorkerAutoUpdate.Enabled != workerState.AutoUpdate {
+			t.Fatalf("worker update view %+v, state %+v, %v", st.WorkerAutoUpdate, workerState, err)
+		}
 	}
-	read(false)
+	read(true)
 	if _, err := os.Stat(update.GetStateFilePath()); !os.IsNotExist(err) {
 		t.Fatalf("view wrote state: %v", err)
 	}
@@ -155,8 +161,28 @@ func TestSetupUpdatePreferenceWiring(t *testing.T) {
 		t.Fatalf("start: %d %s", code, body)
 	}
 	read(true)
+	if workerState, err := update.LoadState(); err != nil || !workerState.AutoUpdate {
+		t.Fatalf("worker update preference = %+v, %v", workerState, err)
+	}
 	if code, body := f.enrollCall("POST", "/api/setup/update/disable", nil); code != http.StatusOK {
 		t.Fatalf("off: %d %s", code, body)
+	}
+	read(false)
+	if workerState, err := update.LoadState(); err != nil || !workerState.AutoUpdate {
+		t.Fatalf("local off changed worker preference: %+v, %v", workerState, err)
+	}
+	if code, body := f.enrollCall("POST", "/api/setup/update/worker/disable", nil); code != http.StatusOK {
+		t.Fatalf("worker off: %d %s", code, body)
+	}
+	if workerState, err := update.LoadState(); err != nil || workerState.AutoUpdate {
+		t.Fatalf("worker off preference was not saved: %+v, %v", workerState, err)
+	}
+	read(false)
+	if code, body := f.enrollCall("POST", "/api/setup/update/worker/enable", nil); code != http.StatusOK {
+		t.Fatalf("worker on: %d %s", code, body)
+	}
+	if workerState, err := update.LoadState(); err != nil || !workerState.AutoUpdate {
+		t.Fatalf("worker on preference was not saved: %+v, %v", workerState, err)
 	}
 	read(false)
 	if code, body := f.enrollCall("POST", "/api/setup/worker/start", nil); code != http.StatusOK {

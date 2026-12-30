@@ -45,6 +45,7 @@ type fakeChrome struct {
 	started             bool
 	methods             []string
 	evaluateValue       func(string) any
+	evaluateParams      []map[string]any
 	startEventMethod    string
 	startEventParams    map[string]any
 	closeOnMethod       string
@@ -276,6 +277,9 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			f.mu.Unlock()
 		case "Runtime.evaluate":
 			value := any(12.5)
+			f.mu.Lock()
+			f.evaluateParams = append(f.evaluateParams, msg.Params)
+			f.mu.Unlock()
 			if f.evaluateValue != nil {
 				value = f.evaluateValue(msg.Params["expression"].(string))
 			}

@@ -220,6 +220,9 @@ func hfNextPage(header string, base *url.URL, treePath string) (string, error) {
 // DownloadGGUF resolves a commit, selects a quantization, and publishes only
 // fully verified GGUF files. It is called solely by an explicit CLI action.
 func DownloadGGUF(ctx context.Context, root string, ref HFModelRef, quant string, cachePaths ...string) (HFDownloadResult, error) {
+	if err := requireExplicitNetworkRequest(ctx); err != nil {
+		return HFDownloadResult{}, err
+	}
 	client := productionHFClient()
 	client.cachePaths = cachePaths
 	return client.download(ctx, root, ref, quant)
