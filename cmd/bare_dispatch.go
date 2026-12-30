@@ -125,6 +125,9 @@ func runExistingGuidedEnroll() {
 	// future implementation returns without joining.)
 	tier := enrollmentTierFor(bareHasMeshStateFn(), bareHasDeviceCredentialsFn())
 	if tier != enrollmentUnenrolled {
+		// This invocation just enrolled the node: offer boot persistence
+		// once, before the session starts (#1119). Never silent.
+		bareOfferPersistenceFn(tier)
 		bareRunSessionDispatchStubFn(tier, bareResolveControlURLFn())
 	}
 }

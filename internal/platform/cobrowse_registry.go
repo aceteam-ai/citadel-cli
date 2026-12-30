@@ -735,12 +735,29 @@ func (m *CobrowseSessionManager) recoverSessions() {
 			expired = append(expired, rec)
 			continue
 		}
+		proc := adoptedProc(rec)
+		if err := adoptDownloadRouting(proc, dir); err != nil {
+			// The old worker's policy connection died with it, so Chrome is back on
+			// its default download folder. Never keep a browser we cannot confine.
+			log.Printf("[cobrowse] not adopting session %s: %v", rec.ID, err)
+			if serr := proc.stop(); serr != nil {
+				log.Printf("[cobrowse] session %s: stop after refused adoption: %v", rec.ID, serr)
+			}
+			stopRecordScopes(rec)
+			rec.State = RecordExpired
+			rec.EndedReason, rec.EndedDetail = endedReasonLost, "download routing could not be restored"
+			rec.PendingEnd = nil
+			rec.EndedAt = now.UTC().Format(time.RFC3339)
+			_ = saveRecord(regDir, rec)
+			expired = append(expired, rec)
+			continue
+		}
 		s := &cobrowseSession{
 			id:              rec.ID,
 			profile:         dir,
 			regDir:          regDir,
 			state:           SessionRunning,
-			proc:            adoptedProc(rec),
+			proc:            proc,
 			explicitHandoff: rec.Handoff,
 			generation:      rec.Generation + 1,
 			tracking:        rec.Tracking,
@@ -768,7 +785,13 @@ func (m *CobrowseSessionManager) recoverSessions() {
 		s.persistRecord()
 		// Tracking sessions get the watcher too: it follows the active page
 		// (citadel-cli#1738 S3).
+		// The console buffer did not survive the restart, and the browser would
+		// replay what a human's turn printed.
+		s.console.dropUntilNow()
 		s.startChooserWatch(s.proc.debugPort)
+		if proc.downloadFailed != nil {
+			go m.watchDownloadGuard(s.id, proc.downloadFailed, proc.downloadStopped)
+		}
 		log.Printf("[cobrowse] re-adopted session %s (generation %d)", rec.ID, s.generation)
 		// Adopted sessions never have a guard; sweep them if public-only
 		// turns on.
@@ -781,6 +804,12 @@ func (m *CobrowseSessionManager) recoverSessions() {
 		}
 	}
 }
+
+// adoptDownloadRouting re-arms Chrome's download policy on a re-adopted browser.
+// Chrome drops Browser.setDownloadBehavior when the connection that set it
+// closes, so the previous worker's routing ended with that worker. Download-deny
+// sessions are never adopted (verifyAdoptable), so the policy is allowAndName.
+var adoptDownloadRouting = configureSessionDownloads
 
 // sweepProtected holds the dirs of sessions this process just re-adopted, so
 // the orphan sweep (which treats a dir owned by our own PID as stale) skips them.

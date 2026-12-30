@@ -6,11 +6,26 @@ On Windows, `citadel-desktop.exe` runs beside `citadel.exe`. It starts the
 same-folder CLI with `local setup --app-hosted`, receives its one-time loopback
 URL through stdout, and displays the local setup page in the app window. This
 path requires no AceTeam sign-in. A second app launch focuses the existing
-window. Closing the app closes the setup child's stdin so the local setup
-server and its enrollment helper stop. If the child exits unexpectedly, the
-app starts it again and uses a fresh URL. If WebView2 cannot open, a native
+window. Closing the window hides it to the tray. **Quit** in the tray menu ends
+the app and closes the setup child's stdin so the local setup server and its
+enrollment helper stop. It never stops the background worker. If the child exits
+unexpectedly, the app starts it again and uses a fresh URL; meanwhile the page,
+which reads `host: app` from its state, says Citadel stopped responding and is
+restarting. The window cannot be made smaller than 720x560, the size the setup
+page is laid out for. If WebView2 cannot open, a native
 message includes the WebView2 download link and the app exits. The "Citadel
 browser setup" Start menu entry opens browser-based setup separately.
+
+The tray icon shows the worker's state and offers Open Citadel, Pause node,
+Resume node, Start Citadel when I sign in, Open log folder and Quit. It works
+with no AceTeam account. The app polls `citadel.exe worker state`, and Pause and
+Resume run `citadel.exe worker stop` and `citadel.exe work --background`;
+neither changes the worker's own sign-in autostart. Resume first closes the
+setup child, which may still hold this PC's AceTeam connection, then starts the
+worker and a fresh setup child. The sign-in item is offered once the PC is
+connected. It writes the per-user `CitadelDesktop` Run value, which starts the
+app with `--hidden`: in the tray, with no window. `src/tray_state.rs` decides
+what the tray shows and has no Tauri dependency.
 
 `citadel-desktop.exe --quit` asks a running app to exit through the
 single-instance channel, then returns. It opens no window when no app is
@@ -135,6 +150,21 @@ npm ci
 From the repository root, `./build-dmg.sh` is a compatibility dispatcher to that exact Tauri builder. With no arguments it selects the host architecture; `--arch` accepts `arm64`/`aarch64` or `amd64`/`x86_64` aliases and the two canonical target triples. The retired `--binary` and `--version` options fail closed because Tauri owns the bundled helper and application version.
 
 The two artifacts remain separate. Universal binaries and mixed-architecture bundles are rejected. Both entrypoints intentionally pass `--no-sign`; their output is not distributable until the Developer ID signing, Apple notarization, stapling, native installer acceptance, and publishing gates are implemented and accepted. There is no legacy Terminal-launcher packaging path.
+
+## Install from a published macOS release
+
+Download `citadel_vX.Y.Z_darwin_arm64.dmg` for Apple Silicon or
+`citadel_vX.Y.Z_darwin_amd64.dmg` for an Intel Mac from the published release.
+Use the same release's `checksums.txt` and `checksums.txt.sig` to verify the
+download before opening it. The published disk image contains a signed,
+notarized, stapled `Citadel.app` and its matching CLI helper. Open the DMG,
+drag `Citadel.app` to Applications, eject the DMG, then launch the app from
+Applications. macOS may ask for confirmation on first launch.
+
+The local builder above still produces unsigned development images. The
+release Apple stage signs, notarizes and staples both the app and its DMG;
+its `macos-stage-a.json` receipt binds each disk image to the signed release
+manifest. Native install and upgrade acceptance remains a release gate.
 
 The builder rechecks derived paths after helper staging and again after Tauri,
 before inspecting or reporting the generated artifacts. The required app

@@ -617,6 +617,16 @@ func setupAlreadyInfo(configDir string) (nodeName, orgName string) {
 // the save and before the network connect, which resolves the state dir
 // itself, so a redirect planted while the user was approving is refused.
 func productionEnroll(ctx context.Context, opts enrollOptions) (*enrollResult, error) {
+	return productionEnrollWithServer(ctx, opts, localSetupServer)
+}
+
+func productionEnrollWithServer(ctx context.Context, opts enrollOptions, server func() (string, bool, error)) (*enrollResult, error) {
+	// Local setup skips the root pre-run that binds --server to authServiceURL.
+	// Refuse before any network call if the page's resolved server differs from
+	// the endpoint the enrollment implementation actually uses.
+	if _, _, err := server(); err != nil {
+		return nil, &enrollError{Stage: enrollStageCheck, Kind: enrollMisconfigured, Err: err}
+	}
 	deps, err := defaultEnrollDeps(opts)
 	if err != nil {
 		return nil, err
@@ -629,6 +639,25 @@ func productionEnroll(ctx context.Context, opts enrollOptions) (*enrollResult, e
 	}
 	guardEnrollDeps(&deps, recheck)
 	return enrollDevice(ctx, opts, deps)
+}
+
+var errSetupServerMismatch = errors.New("setup enrollment server differs from the selected server")
+
+// localSetupServer reports a server only when the setup enrollment path uses
+// that exact endpoint. The CLI doctor can still report the --server selection.
+func localSetupServer() (string, bool, error) {
+	return setupServerForEnrollment(localDoctorServer, authServiceURL)
+}
+
+func setupServerForEnrollment(server func() (string, bool, error), enrollmentURL string) (string, bool, error) {
+	url, saved, err := server()
+	if err != nil {
+		return "", false, err
+	}
+	if url != enrollmentURL {
+		return "", false, errSetupServerMismatch
+	}
+	return url, saved, nil
 }
 
 // guardEnrollDeps runs check before the save and the connect side effects.

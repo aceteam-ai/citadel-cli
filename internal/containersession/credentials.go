@@ -2,9 +2,12 @@ package containersession
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +26,8 @@ const (
 	envDirName         = "envdir"
 	credEnvFileName    = "credentials.env"
 	sealedSuffix       = ".sealed"
+	identitySuffix     = ".id"
+	identityBytes      = 16
 )
 
 // Bundle maps a declared credential name to its secret value.
@@ -32,6 +37,9 @@ type Bundle map[string][]byte
 type CredentialStore interface {
 	Load(session string) (Bundle, error)
 	Save(session string, b Bundle) error
+	// Erase destroys the session's compartment: its identity and its bundle.
+	// Erasing a compartment that does not exist is not an error.
+	Erase(session string) error
 }
 
 // Sealer is the sealing half of a nodevault Session. nodevault.Session
@@ -44,12 +52,28 @@ type Sealer interface {
 // SealedFileStore keeps one sealed bundle per session in Dir, which must lie
 // outside every session mount: it holds ciphertext only, bound to the session
 // by the sealing context, so a bundle copied to another session fails to open.
+//
+// The context also binds a random compartment identity (<name>.id beside the
+// bundle), created by the first Save, which runs before any wake can need it.
+// Erase removes the identity before the bundle, so a session destroyed and
+// declared again under the same name gets a new identity and cannot open a
+// bundle the old one left behind, even if removing that bundle failed.
 type SealedFileStore struct {
 	Dir    string
 	Sealer Sealer
+	// Rand is the identity source; nil uses crypto/rand.
+	Rand io.Reader
 }
 
-func sealContext(session string) string { return "sessions/" + session }
+// sealContext is the AEAD context. An empty id is the form of a bundle sealed
+// before compartment identities existed: it is read only while the session has
+// no identity file, and the next Save reseals it under a new identity.
+func sealContext(session, id string) string {
+	if id == "" {
+		return "sessions/" + session
+	}
+	return "sessions/" + session + "/" + id
+}
 
 func (s *SealedFileStore) path(session string) (string, error) {
 	if declaredsession.ValidateName(session) != nil || !filepath.IsAbs(s.Dir) {
@@ -58,9 +82,67 @@ func (s *SealedFileStore) path(session string) (string, error) {
 	return filepath.Join(s.Dir, session+sealedSuffix), nil
 }
 
+func (s *SealedFileStore) idPath(session string) string {
+	return filepath.Join(s.Dir, session+identitySuffix)
+}
+
+// identity reads the session's compartment identity. os.ErrNotExist means the
+// session has none yet; anything unreadable or malformed is ErrCredential.
+func (s *SealedFileStore) identity(session string) (string, error) {
+	raw, err := os.ReadFile(s.idPath(session))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", os.ErrNotExist
+	}
+	if err != nil || len(raw) != 2*identityBytes {
+		return "", ErrCredential
+	}
+	if _, err := hex.DecodeString(string(raw)); err != nil {
+		return "", ErrCredential
+	}
+	return string(raw), nil
+}
+
+// newIdentity creates the identity file and never replaces one: it is written
+// whole under a temporary name and then linked into place, so neither a
+// concurrent creator nor a crash leaves a partial or second identity.
+func (s *SealedFileStore) newIdentity(session string) (string, error) {
+	src := s.Rand
+	if src == nil {
+		src = rand.Reader
+	}
+	b := make([]byte, identityBytes)
+	if _, err := io.ReadFull(src, b); err != nil {
+		return "", ErrCredential
+	}
+	id := hex.EncodeToString(b)
+	tmp, err := os.CreateTemp(s.Dir, ".tmp-id-*")
+	if err != nil {
+		return "", ErrCredential
+	}
+	defer os.Remove(tmp.Name())
+	_, werr := tmp.WriteString(id)
+	serr := tmp.Sync()
+	if cerr := tmp.Close(); werr != nil || serr != nil || cerr != nil {
+		return "", ErrCredential
+	}
+	if err := os.Link(tmp.Name(), s.idPath(session)); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return s.identity(session)
+		}
+		return "", ErrCredential
+	}
+	return id, nil
+}
+
 func (s *SealedFileStore) Load(session string) (Bundle, error) {
 	p, err := s.path(session)
 	if err != nil {
+		return nil, err
+	}
+	id, err := s.identity(session)
+	if errors.Is(err, os.ErrNotExist) {
+		id = ""
+	} else if err != nil {
 		return nil, err
 	}
 	raw, err := os.ReadFile(p)
@@ -70,7 +152,7 @@ func (s *SealedFileStore) Load(session string) (Bundle, error) {
 	if err != nil || len(raw) > maxBundleBytes {
 		return nil, ErrCredential
 	}
-	plain, err := s.Sealer.Unseal(sealContext(session), raw)
+	plain, err := s.Sealer.Unseal(sealContext(session, id), raw)
 	if err != nil {
 		return nil, ErrCredential
 	}
@@ -92,11 +174,18 @@ func (s *SealedFileStore) Save(session string, b Bundle) error {
 		return ErrCredential
 	}
 	defer wipe(plain)
-	sealed, err := s.Sealer.Seal(sealContext(session), plain)
-	if err != nil {
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return ErrCredential
 	}
-	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+	id, err := s.identity(session)
+	if errors.Is(err, os.ErrNotExist) {
+		id, err = s.newIdentity(session)
+	}
+	if err != nil {
+		return err
+	}
+	sealed, err := s.Sealer.Seal(sealContext(session, id), plain)
+	if err != nil {
 		return ErrCredential
 	}
 	tmp, err := os.CreateTemp(s.Dir, ".tmp-*")
@@ -116,6 +205,23 @@ func (s *SealedFileStore) Save(session string, b Bundle) error {
 		return ErrCredential
 	}
 	return os.Rename(tmp.Name(), p)
+}
+
+// Erase removes the identity first, then the bundle. Once the identity is gone
+// no later identity can open the bundle, so a failure to remove the bundle
+// leaves only ciphertext nothing will read.
+func (s *SealedFileStore) Erase(session string) error {
+	p, err := s.path(session)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(s.idPath(session)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ErrCredential
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ErrCredential
+	}
+	return nil
 }
 
 func wipe(b []byte) {

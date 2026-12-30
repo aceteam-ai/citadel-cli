@@ -11,10 +11,10 @@ import (
 func TestBrowserJobsFollowLiveNodeGate(t *testing.T) {
 	for _, jobType := range []string{JobTypeCobrowse, JobTypeCobrowseSession} {
 		t.Run(jobType, func(t *testing.T) {
-			var desktop, setup bool
+			var browser, setup bool
 			handler := &recordingDesktopHandler{}
 			opts := LegacyHandlerOpts{
-				DesktopEnabled:       func() bool { return desktop },
+				BrowserEnabled:       func() bool { return browser },
 				DesktopPasscodeState: passcodeState(true),
 				SetupPostureEnabled:  func() bool { return setup },
 			}
@@ -30,7 +30,7 @@ func TestBrowserJobsFollowLiveNodeGate(t *testing.T) {
 				t.Fatal("disabled browser job reached its handler")
 			}
 
-			desktop = true
+			browser = true
 			if !a.CanHandle(jobType) {
 				t.Fatal("enabled browser job was not advertised")
 			}
@@ -45,7 +45,7 @@ func TestBrowserJobsFollowLiveNodeGate(t *testing.T) {
 				t.Fatal("browser handler received the node passcode")
 			}
 			delete(job.Payload, "passcode")
-			desktop = false
+			browser = false
 			if a.CanHandle(jobType) {
 				t.Fatal("browser job remained advertised after permission revoke")
 			}
@@ -60,8 +60,12 @@ func TestBrowserJobsFollowLiveNodeGate(t *testing.T) {
 				}
 				return
 			}
+			if a.CanHandle(jobType) {
+				t.Fatal("setup posture overrode Browser revocation")
+			}
+			browser = true
 			if !a.CanHandle(jobType) {
-				t.Fatal("setup posture did not admit browser sessions")
+				t.Fatal("setup posture did not admit enabled browser sessions")
 			}
 			if _, err := a.Execute(context.Background(), job, nil); err != nil {
 				t.Fatalf("setup-posture session: %v", err)
@@ -102,7 +106,7 @@ func TestBrowserJobsRequireConfiguredPasscode(t *testing.T) {
 	for _, jobType := range []string{JobTypeCobrowse, JobTypeCobrowseSession} {
 		handler := &recordingDesktopHandler{}
 		a := newBrowserLegacyHandlerAdapter(jobType, handler, LegacyHandlerOpts{
-			DesktopEnabled:       func() bool { return true },
+			BrowserEnabled:       func() bool { return true },
 			DesktopPasscodeState: passcodeState(false),
 		})
 		_, err := a.Execute(context.Background(), &Job{ID: "no-pin", Type: jobType}, nil)

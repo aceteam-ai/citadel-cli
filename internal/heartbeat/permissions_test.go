@@ -8,9 +8,11 @@ import (
 
 func TestPermissionStateAppliedWireContract(t *testing.T) {
 	state := &PermissionState{
-		Shell: true,
+		Shell:   true,
+		Browser: true,
 		Applied: &AppliedPermissionState{
 			Console:  false,
+			Browser:  true,
 			Desktop:  false,
 			Files:    false,
 			Services: true,
@@ -30,7 +32,7 @@ func TestPermissionStateAppliedWireContract(t *testing.T) {
 	if !ok {
 		t.Fatalf("applied block missing from %s", b)
 	}
-	if applied["shell"] != true || applied["console"] != false {
+	if got["browser"] != true || applied["browser"] != true || applied["shell"] != true || applied["console"] != false {
 		t.Fatalf("applied = %#v, want shell=true and console=false", applied)
 	}
 }

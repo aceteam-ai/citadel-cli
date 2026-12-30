@@ -1,12 +1,85 @@
 package apps
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/services"
 )
+
+func TestStateSaveMergesDisjointWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	initial := &State{Apps: map[string]InstalledApp{}, path: path}
+	initial.Set(InstalledApp{Name: "ollama-webui", ContainerID: "pending"})
+	if err := initial.Save(); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := initial.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err := initial.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery.Set(InstalledApp{Name: "ollama-webui", ContainerID: "adopted"})
+	command.Set(InstalledApp{Name: "jupyter", ContainerID: "installed"})
+
+	// Both snapshots were read before either write. Save must serialize the
+	// read, merge and rename, regardless of which writer reaches the lock first.
+	results := make(chan error, 2)
+	go func() { results <- recovery.Save() }()
+	go func() { results <- command.Save() }()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved, err := initial.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app, ok := saved.Get("ollama-webui"); !ok || app.ContainerID != "adopted" {
+		t.Fatalf("recovery update was lost: %+v", app)
+	}
+	if app, ok := saved.Get("jupyter"); !ok || app.ContainerID != "installed" {
+		t.Fatalf("command update was lost: %+v", app)
+	}
+}
+
+func TestStateSaveRefusesConflictingWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	initial := &State{Apps: map[string]InstalledApp{}, path: path}
+	initial.Set(InstalledApp{Name: "ollama-webui", ContainerID: "pending"})
+	if err := initial.Save(); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := initial.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err := initial.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.Set(InstalledApp{Name: "ollama-webui", ContainerID: "removed"})
+	if err := command.Save(); err != nil {
+		t.Fatal(err)
+	}
+	recovery.Set(InstalledApp{Name: "ollama-webui", ContainerID: "adopted"})
+	if err := recovery.Save(); !errors.Is(err, ErrStateConflict) {
+		t.Fatalf("Save after concurrent change = %v, want conflict", err)
+	}
+	saved, err := initial.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app, _ := saved.Get("ollama-webui"); app.ContainerID != "removed" {
+		t.Fatalf("conflicting write was overwritten: %+v", app)
+	}
+}
 
 // nextFreeFrom returns the first port >= from within the apps range that is not
 // used by an already-allocated app and not citadel-reserved. It mirrors

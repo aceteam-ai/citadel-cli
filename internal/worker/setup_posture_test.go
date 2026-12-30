@@ -20,12 +20,16 @@ var wantSetupPostureAllowed = []string{
 	JobTypeFileList, JobTypeFileSearch, JobTypeFileIndex, JobTypeFileSemanticSearch,
 }
 
+// wantSetupPostureCompute pins the types a setup-page PC runs only while the
+// human granted compute sharing (citadel-cli#1932). Also a security decision.
+var wantSetupPostureCompute = []string{JobTypeEmbedding, JobTypeLLMInference}
+
 // wantSetupPostureRefused is every other job type this build knows, refused on
 // a setup-page PC. A job type added later is refused by default, and this
 // test fails until it is listed here or, with a reason, in the allowlist.
 var wantSetupPostureRefused = []string{
 	JobTypeTmuxSession, JobTypeDownloadModel, JobTypeOllamaPull,
-	JobTypeLlamaCppInference, JobTypeVLLMInference, JobTypeOllamaInference, JobTypeLLMInference, JobTypeEmbedding,
+	JobTypeLlamaCppInference, JobTypeVLLMInference, JobTypeOllamaInference,
 	JobTypeExtraction, JobTypeHTTPProxy, JobTypeWebFetch,
 	JobTypeServiceStart, JobTypeServiceStop, JobTypeServiceStatus,
 	JobTypeSandboxSuspend, JobTypeSandboxResume, JobTypeModelCachePull, JobTypeModelCacheEvict,
@@ -71,9 +75,25 @@ func TestSetupPostureClassifiesEveryJobType(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("allowlist %v, want %v", got, want)
 	}
+	var gotCompute []string
+	for k := range setupPostureComputeJobTypes {
+		gotCompute = append(gotCompute, k)
+	}
+	sort.Strings(gotCompute)
+	wantCompute := append([]string(nil), wantSetupPostureCompute...)
+	sort.Strings(wantCompute)
+	if strings.Join(gotCompute, ",") != strings.Join(wantCompute, ",") {
+		t.Fatalf("compute set %v, want %v", gotCompute, wantCompute)
+	}
 	classified := map[string]string{}
 	for _, jt := range wantSetupPostureAllowed {
 		classified[jt] = "allowed"
+	}
+	for _, jt := range wantSetupPostureCompute {
+		if classified[jt] != "" {
+			t.Errorf("%s is both allowed and compute-gated", jt)
+		}
+		classified[jt] = "compute"
 	}
 	for _, jt := range wantSetupPostureRefused {
 		if classified[jt] != "" {
@@ -159,5 +179,74 @@ func TestSetupPostureRefusesEverythingOutsideTheAllowlist(t *testing.T) {
 		if h, _, _, ok := run(jt); !ok || h.runs != 1 {
 			t.Errorf("a node without the posture must run %s: ok=%v runs=%d", jt, ok, h.runs)
 		}
+	}
+}
+
+// TestSetupPostureComputeNeedsTheLiveGrant (citadel-cli#1932): on a posture
+// PC a compute job is refused by default with its own terminal reason, runs
+// only while the grant is on, and is refused again at the next job once the
+// grant is revoked. Without the posture the grant is not consulted.
+func TestSetupPostureComputeNeedsTheLiveGrant(t *testing.T) {
+	posture, grant := true, false
+	SetSetupPostureSource(func() bool { return posture })
+	t.Cleanup(func() { SetSetupPostureSource(nil) })
+	SetShareComputeSource(func() bool { return grant })
+	t.Cleanup(func() { SetShareComputeSource(nil) })
+
+	run := func(jobType string) (*recordingHandler, *MockJobSource, *MockStreamWriter, bool) {
+		h := &recordingHandler{}
+		source := NewMockJobSource("test", nil)
+		runner := NewRunner(source, []JobHandler{h}, RunnerConfig{WorkerID: "test-worker"})
+		stream := &MockStreamWriter{}
+		ok := runner.executeJob(context.Background(), &Job{ID: "j-" + jobType, Type: jobType, Metadata: JobMetadata{Attempts: 1, MaxAttempts: 3}}, stream, time.Now(), false, 0)
+		return h, source, stream, ok
+	}
+	wantRefused := func(phase, jt string) {
+		t.Helper()
+		h, source, stream, ok := run(jt)
+		if ok || h.runs != 0 {
+			t.Fatalf("%s: %s ran: ok=%v runs=%d", phase, jt, ok, h.runs)
+		}
+		if stream.errorCount != 1 || len(source.FailedJobs()) != 1 || len(source.NackedJobs()) != 0 {
+			t.Fatalf("%s: %s: want one terminal error and a Fail: errors=%d failed=%d nacked=%d", phase, jt, stream.errorCount, len(source.FailedJobs()), len(source.NackedJobs()))
+		}
+		var refusal struct {
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal([]byte(stream.erroredErr.Error()), &refusal); err != nil || refusal.Reason != ReasonShareComputeOff {
+			t.Fatalf("%s: %s: refusal reason %q (%v)", phase, jt, refusal.Reason, err)
+		}
+	}
+	wantRan := func(phase, jt string) {
+		t.Helper()
+		if h, _, _, ok := run(jt); !ok || h.runs != 1 {
+			t.Fatalf("%s: %s must run: ok=%v runs=%d", phase, jt, ok, h.runs)
+		}
+	}
+
+	for _, jt := range wantSetupPostureCompute {
+		wantRefused("default", jt)
+	}
+	grant = true
+	for _, jt := range wantSetupPostureCompute {
+		wantRan("granted", jt)
+	}
+	// The grant opens only the compute set, never another engine type.
+	for _, jt := range []string{JobTypeLlamaCppInference, JobTypeOllamaInference, JobTypeServiceStart, JobTypeModelCachePull} {
+		if err := setupPostureRefusal(jt); err == nil {
+			t.Errorf("the grant must not admit %s", jt)
+		}
+	}
+	grant = false
+	for _, jt := range wantSetupPostureCompute {
+		wantRefused("revoked", jt)
+	}
+	// No grant source installed reads as not granted.
+	SetShareComputeSource(nil)
+	wantRefused("no source", JobTypeEmbedding)
+	// A node without the posture runs compute jobs as before.
+	posture = false
+	for _, jt := range wantSetupPostureCompute {
+		wantRan("no posture", jt)
 	}
 }

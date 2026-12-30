@@ -112,9 +112,13 @@ stage_sidecar() {
 run_tauri_build() {
   local repo_root="$1"
   local target="$2"
+  local -a release_config=()
+  if [[ -n "${CITADEL_RELEASE_VERSION:-}" ]]; then
+    release_config=(--config "{\"version\":\"$CITADEL_RELEASE_VERSION\"}")
+  fi
   (
     cd "$repo_root/desktop"
-    npm run tauri -- build --target "$target" --bundles dmg --no-sign --ci
+    npm run tauri -- build --target "$target" --bundles app,dmg --no-sign --ci "${release_config[@]}"
   )
 }
 

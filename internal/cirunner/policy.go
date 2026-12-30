@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const ModuleName = "ci-runner"
@@ -35,9 +36,17 @@ type Policy struct {
 	Guards  string
 	Quirks  string
 	// Thermal is the enforced thermal guard (nil when the policy has none).
-	// The other guards in Guards are carried but not yet enforced.
 	Thermal *ThermalGuard
+	// OwnerIdle is guards.owner_active.idle_minutes: how long the desktop's
+	// user must have been away before a slot may arm. Zero means the policy
+	// sets no idle guard, which a shared desktop refuses. It is enforced only
+	// on a shared desktop (ControllerConfig.SharedDesktop). The other guards
+	// in Guards are carried but not yet enforced.
+	OwnerIdle time.Duration
 }
+
+// MaxOwnerIdleMinutes bounds guards.owner_active.idle_minutes (one day).
+const MaxOwnerIdleMinutes = 24 * 60
 
 var (
 	poolRe  = regexp.MustCompile(`^arc-runner-[a-z0-9][a-z0-9-]{0,40}$`)
@@ -149,6 +158,13 @@ func ParsePolicy(config map[string]string) (Policy, error) {
 		if err := p.Thermal.validate(); err != nil {
 			return Policy{}, err
 		}
+	}
+	if w.Guards != nil && w.Guards.OwnerActive != nil {
+		m := w.Guards.OwnerActive.IdleMinutes
+		if m < 0 || m > MaxOwnerIdleMinutes {
+			return Policy{}, fmt.Errorf("ci-runner policy: invalid owner_active idle_minutes")
+		}
+		p.OwnerIdle = time.Duration(m) * time.Minute
 	}
 	var raw map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(config["policy"]), &raw)

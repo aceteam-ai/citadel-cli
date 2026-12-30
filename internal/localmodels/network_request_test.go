@@ -29,6 +29,10 @@ func TestLocalModelNetworkNeedsExplicitRequest(t *testing.T) {
 			_, err := InstallWindowsEngine(ctx, t.TempDir(), "cpu")
 			return err
 		}},
+		{"basalt install", func(ctx context.Context) error {
+			_, err := InstallWindowsBasalt(ctx, t.TempDir(), &bytes.Buffer{})
+			return err
+		}},
 	}
 	for _, check := range checks {
 		t.Run(check.name, func(t *testing.T) {

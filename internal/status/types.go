@@ -149,6 +149,20 @@ type NodeStatus struct {
 	// Projected from cirunner.Snapshot by cmd's ciStatusFrom (internal/status
 	// does not import internal/cirunner); TestCIShapeParity pins the shapes.
 	CI *CIStatus `json:"ci,omitempty"`
+	// BrowserRuntime carries the node's browser runtime (citadel-cli#1766, C8):
+	// its state, the pinned image digest and the shared session slots. Counts
+	// and states only. Additive/omitempty: nil when no provider is wired.
+	BrowserRuntime *BrowserRuntime `json:"browser_runtime,omitempty"`
+}
+
+// BrowserRuntime is the heartbeat browser_runtime block. State is one of
+// platform's BrowserRuntime* constants; the node advertises the `browser`
+// capability tag exactly while it is "ready".
+type BrowserRuntime struct {
+	State       string `json:"state"`
+	ImageDigest string `json:"image_digest,omitempty"`
+	SlotsTotal  int    `json:"slots_total"`
+	SlotsFree   int    `json:"slots_free"`
 }
 
 // CIStatus is the heartbeat ci block.

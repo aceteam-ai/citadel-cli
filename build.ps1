@@ -34,10 +34,12 @@ if (-not $VERSION) {
 # Release tags sit on release/vX.Y.Z branches that main never reaches, so a
 # describe from main reports an old tag plus a growing commit count. When the
 # nearest reachable tag is not the newest v* tag, label the build with the
-# newest tag by version sort and the commit instead. Release builds are
-# unaffected: CI stamps them from the tag, not from this script.
+# newest tag by version sort and the commit instead. A checkout sitting exactly
+# on a tag (rebuilding an older release locally) keeps that tag. Release builds
+# are unaffected: CI stamps them from the tag, not from this script.
 $LATEST_TAG = (git tag --list 'v[0-9]*' --sort=-version:refname 2>$null | Select-Object -First 1)
-if ($LATEST_TAG -and $VERSION -ne $LATEST_TAG -and -not $VERSION.StartsWith("$LATEST_TAG-")) {
+$EXACT_TAG = (git describe --tags --exact-match HEAD 2>$null)
+if ($LATEST_TAG -and -not $EXACT_TAG -and $VERSION -ne $LATEST_TAG -and -not $VERSION.StartsWith("$LATEST_TAG-")) {
     $VERSION = "${LATEST_TAG}-g$(git rev-parse --short HEAD)"
     git diff --quiet HEAD 2>$null
     if ($LASTEXITCODE -ne 0) { $VERSION = "${VERSION}-dirty" }

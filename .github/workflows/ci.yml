@@ -108,6 +108,15 @@ jobs:
       - name: go test -race (internal/jobs)
         run: go test -race ./internal/jobs/...
 
+      # The runner's own cgroup is not delegated to its user, so the shell
+      # containment tests skip in the unit shards. Root can create the job
+      # cgroup; the variable turns a skip here into a failure.
+      - name: Shell job containment (as root)
+        run: |
+          go test -c -o "$RUNNER_TEMP/jobs.test" ./internal/jobs
+          cd internal/jobs
+          sudo env CITADEL_REQUIRE_SHELL_CONTAINMENT=1 "$RUNNER_TEMP/jobs.test" -test.v -test.run '^(TestShellContainment|TestShellCommand|TestOpenShellCgroup)'
+
   # Unit tests (`go test ./...` before sharding). The live-TEI test is
   # '//go:build integration'-gated and so excluded. internal/provision injects
   # a mock Docker backend and never contacts a real daemon. The package-to-shard

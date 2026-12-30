@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"fmt"
+	"log"
+	"strings"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
@@ -55,6 +57,9 @@ func savePermissionsChecked(dir string, p *config.Permissions) error {
 	next.ComputerUse = cur.ComputerUse
 	// And for WorkspaceUncappedDisk: only its own local command changes it.
 	next.WorkspaceUncappedDisk = cur.WorkspaceUncappedDisk
+	// And for ShareCompute: only the setup page, the viewer and
+	// `citadel permission share-compute` change it (setNodeSurface).
+	next.ShareCompute = cur.ShareCompute
 	return config.SavePermissions(dir, &next)
 }
 
@@ -69,6 +74,8 @@ func toggleNodePermission(dir, name string, enabled bool) error {
 	switch name {
 	case "Console":
 		p.Console = enabled
+	case "Browser":
+		p.Browser = enabled
 	case "Desktop":
 		p.Desktop = enabled
 	case "Files":
@@ -84,5 +91,9 @@ func toggleNodePermission(dir, name string, enabled bool) error {
 	default:
 		return fmt.Errorf("unknown permission %q", name)
 	}
-	return config.SavePermissions(dir, p)
+	if err := config.SavePermissions(dir, p); err != nil {
+		return err
+	}
+	log.Printf("[permission] audit %s=%s actor=human via=control_center", strings.ToLower(name), onOff(enabled))
+	return nil
 }

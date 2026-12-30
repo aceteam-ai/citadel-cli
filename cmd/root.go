@@ -156,6 +156,15 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isWorkspaceProxyShimCommand(cmd) {
 			return
 		}
+		// The desktop tray polls this read-only state, also in local mode.
+		if isWorkerStateCommand(cmd) {
+			return
+		}
+		// The extraction plan only reads the tree it is given: no node startup,
+		// no update check, nothing written. Profile admission stays above it.
+		if isExtractPlanCommand(cmd) {
+			return
+		}
 		// MCP command uses stdout as JSON-RPC transport -- any non-protocol
 		// output there corrupts the stream. Redirect debug to stderr FIRST,
 		// before any Log()/Debug() call in this function -- including

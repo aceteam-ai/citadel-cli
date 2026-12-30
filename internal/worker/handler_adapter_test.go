@@ -339,11 +339,20 @@ func TestCreateLegacyHandlers_ShellEnabledIsLive(t *testing.T) {
 		t.Fatal("live-enabled shell must be advertised")
 	}
 	result, err := shell.Execute(context.Background(), job, &NoOpStreamWriter{})
-	if err != nil {
-		t.Fatalf("live enable should apply without rebuilding handlers: %v", err)
+	requireShellGatePassed(t, result, err)
+}
+
+// requireShellGatePassed accepts the one other outcome of a job the gate let
+// through: this machine cannot contain a shell job (macOS, an undelegated CI
+// cgroup), which is decided only after the gate.
+func requireShellGatePassed(t *testing.T, result *JobResult, err error) {
+	t.Helper()
+	var refusal *jobs.ShellRefusal
+	if errors.As(err, &refusal) && refusal.Reason == jobs.ReasonContainmentUnavailable {
+		return
 	}
-	if result == nil || result.Status != JobStatusSuccess {
-		t.Fatalf("result = %+v, want success", result)
+	if err != nil || result == nil || result.Status != JobStatusSuccess {
+		t.Fatalf("shell job = %+v, %v; want success", result, err)
 	}
 }
 
@@ -448,12 +457,7 @@ func TestCreateLegacyHandlers_ShellEnabledWithPasscode(t *testing.T) {
 		Payload: map[string]any{"command": "echo ok", "passcode": "2468"},
 	}
 	result, err := shell.Execute(context.Background(), job, &NoOpStreamWriter{})
-	if err != nil {
-		t.Fatalf("enabled shell handler with correct passcode should run: %v", err)
-	}
-	if result.Status != JobStatusSuccess {
-		t.Errorf("result.Status = %v, want success", result.Status)
-	}
+	requireShellGatePassed(t, result, err)
 }
 
 // TestCreateLegacyHandlers_ShellEnabledNoPasscodeFailsClosed proves the

@@ -41,7 +41,9 @@ const poll = async()=>{await timers.get(5000)(); await settle()};
     connection:{registered:true, node_name:"demo-node", org_name:"Demo Org"},
     worker:{running:false, autostart:"off"},
     checks:[{id:"worker", what:"Worker", status:"ok", tone:"ok", detail:"SYNTHETIC RAW DETAIL"},
-      {id:"autostart", what:"Autostart", status:"ok", tone:"ok", detail:"raw autostart"}]});
+      {id:"autostart", what:"Autostart", status:"ok", tone:"ok", detail:"raw autostart"},
+      {id:"server", what:"Server", status:"ok", tone:"ok", detail:"raw server detail",
+        display:"https://server.example.test (saved enrollment)"}]});
   vm.runInContext(` + strconv.Quote(string(src)) + `,context);
   await settle();
   assert.equal(text("status-title"),"Connected, not available");
@@ -54,7 +56,9 @@ const poll = async()=>{await timers.get(5000)(); await settle()};
   const rows = () => element("checks").children.map(r=>r.textContent);
   assert.match(rows()[0],/^Background worker: Off\./);
   assert.match(rows()[1],/^Startup: Off\./,"the live worker state replaces the last check");
+  assert.equal(rows()[2],"Server: OK. https://server.example.test (saved enrollment)");
   assert.ok(!rows().join().includes("SYNTHETIC RAW DETAIL"));
+  assert.ok(!rows().join().includes("raw server detail"));
 
   state.worker={running:true, autostart:"elsewhere"};
   await poll();
@@ -92,5 +96,39 @@ const poll = async()=>{await timers.get(5000)(); await settle()};
 })().catch(e=>{console.error(e);process.exitCode=1});`
 	if out, err := runNodeFixture(t, node, script); err != nil {
 		t.Fatalf("structured state: %v\n%s", err, out)
+	}
+}
+
+// When the server stops answering, the desktop app restarts its setup child,
+// so the page says so; a browser tab has to be opened again.
+func TestSetupLostServerFollowsHost(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node unavailable")
+	}
+	src, err := assets.ReadFile("assets/setup.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ host, title, summary string }{
+		{"app", "Citadel stopped responding", "Restarting it..."},
+		{"browser", "This page is no longer connected", "Close this tab and open Citadel again."},
+	} {
+		script := setupFixture + `
+const text = id => element(id).textContent;
+const poll = async()=>{await timers.get(5000)(); await settle()};
+(async()=>{
+  state.host = ` + strconv.Quote(tc.host) + `;
+  vm.runInContext(` + strconv.Quote(string(src)) + `,context);
+  await settle();
+  assert.equal(text("status-title"),"Ready");
+  context.fetch = async()=>{throw Error("connection refused")};
+  await poll();
+  assert.equal(text("status-title"),` + strconv.Quote(tc.title) + `);
+  assert.equal(text("status-summary"),` + strconv.Quote(tc.summary) + `);
+})().catch(e=>{console.error(e);process.exitCode=1});`
+		if out, err := runNodeFixture(t, node, script); err != nil {
+			t.Fatalf("host %s: %v\n%s", tc.host, err, out)
+		}
 	}
 }

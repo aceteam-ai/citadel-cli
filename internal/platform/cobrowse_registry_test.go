@@ -22,7 +22,9 @@ type adoptEnv struct {
 	mu     sync.Mutex
 	procs  map[int]fakeProc
 	cdpErr error
-	killed []int
+	// routingErr is what re-arming download routing on adoption returns.
+	routingErr error
+	killed     []int
 }
 
 func newAdoptEnv(t *testing.T) *adoptEnv {
@@ -54,7 +56,10 @@ func newAdoptEnv(t *testing.T) *adoptEnv {
 		return nil
 	}
 	adoptionSupported = true
+	prevRouting := adoptDownloadRouting
+	adoptDownloadRouting = func(*cobrowseProc, string) error { return e.routingErr }
 	t.Cleanup(func() {
+		adoptDownloadRouting = prevRouting
 		procIdentity, procCmdlineReader, adoptCDPCheck, pidKiller, adoptionSupported = pi, pc, pcdp, pk, pa
 		sweepProtected.Range(func(k, _ any) bool { sweepProtected.Delete(k); return true })
 	})
