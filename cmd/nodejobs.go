@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -294,7 +295,7 @@ func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
 			// Native search is scoped to the worker's Unix user. A root worker
 			// cannot establish that root's home belongs to the account owner.
 			if os.Geteuid() == 0 {
-				return sessionsearch.Report{}, sessionsearch.ErrUnavailable
+				return sessionsearch.Report{}, worker.ErrSessionSearchRootWorker
 			}
 			contentCtx, stop := context.WithTimeout(ctx, 8*time.Second)
 			defer stop()
@@ -309,33 +310,69 @@ func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
 			placementCtx, stopPlacement := context.WithTimeout(contentCtx, 4*time.Second)
 			placement, placementErr := collectNativeSessionPlacement(placementCtx, opts.PermissionsDir)
 			stopPlacement()
-			if placementErr == nil {
-				sessionsearch.Locate(&report, placement.Panes)
-				locationIncomplete := placement.Truncated
-				for _, source := range placement.Unavailable {
-					switch source {
-					case "processes", "pane_process", "argv", "thread_fds", "terminal_scope":
-						locationIncomplete = true
-					}
-				}
-				if locationIncomplete {
-					report.Unavailable = append(report.Unavailable, "location")
-				}
-			} else {
-				report.Unavailable = append(report.Unavailable, "location")
-			}
+			applySessionSearchPlacement(&report, placement, placementErr)
 			return report, nil
 		},
+		Audit: opts.HandlerLog,
 	})
 }
 
+// applySessionSearchPlacement locates hits in the observed panes and marks the
+// location coverage incomplete when the placement read failed, was truncated or
+// could not read a source that ties a pane to its session.
+func applySessionSearchPlacement(report *sessionsearch.Report, placement laneinventory.Report, placementErr error) {
+	if placementErr != nil {
+		report.Unavailable = append(report.Unavailable, "location")
+		return
+	}
+	sessionsearch.Locate(report, placement.Panes)
+	locationIncomplete := placement.Truncated
+	for _, source := range placement.Unavailable {
+		switch source {
+		case "processes", "pane_process", "argv", "thread_fds", "terminal_scope":
+			locationIncomplete = true
+		}
+	}
+	if locationIncomplete {
+		report.Unavailable = append(report.Unavailable, "location")
+	}
+}
+
+// sessionSearchPinMaxBytes bounds the config.yaml read for the owner pin.
+const sessionSearchPinMaxBytes = 1 << 20
+
+// loadSessionSearchOwnerPin reads the owner pin from the node's config.yaml.
+// The file is trusted only when it is a regular file (not a symlink) that
+// sessionSearchPinFileTrusted accepts: on POSIX, owned by this user or root
+// and not writable by group or others. Anything else is an error, which the
+// handler reports as owner_pin_missing.
 func loadSessionSearchOwnerPin(nodeDir, orgID string) (string, error) {
-	raw, err := os.ReadFile(filepath.Join(nodeDir, "config.yaml"))
+	path := filepath.Join(nodeDir, "config.yaml")
+	linfo, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
+	}
+	if !linfo.Mode().IsRegular() || !sessionSearchPinFileTrusted(linfo) {
+		return "", errors.New("untrusted device configuration for session search")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(linfo, info) || !sessionSearchPinFileTrusted(info) {
+		return "", errors.New("untrusted device configuration for session search")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, sessionSearchPinMaxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > sessionSearchPinMaxBytes {
+		return "", errors.New("device configuration too large for session search")
 	}
 	var dc DeviceConfig
 	if err := yaml.Unmarshal(raw, &dc); err != nil || dc.OrgID != orgID {
