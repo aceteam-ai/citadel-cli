@@ -121,7 +121,17 @@ function Test-Ed25519Signature([byte[]]$Message, [byte[]]$Signature, [byte[]]$Pu
             (Ed-Mod ($left[1] * $right[2] - $right[1] * $left[2])) -eq 0)
 }
 
-# This public key must stay in sync with internal/releasesig.
+# BEGIN RELEASE KEYS: key id to raw Ed25519 public key. This set must equal
+# trustedKeys in internal/releasesig. A rotation lists both keys until the old
+# one retires.
+function Get-ReleasePublicKey([string]$KeyId) {
+    switch -CaseSensitive ($KeyId) {
+        'acc280898c1b8791' { return 'rTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=' }
+    }
+    return $null
+}
+# END RELEASE KEYS
+
 function Get-SignedArchiveHash([string]$ReleaseBase, [string]$ReleaseTag, [string]$ArchiveName, [string]$WorkDir) {
     $checksumsPath = Join-Path $WorkDir "checksums.txt"
     $signaturePath = Join-Path $WorkDir "checksums.txt.sig"
@@ -134,13 +144,17 @@ function Get-SignedArchiveHash([string]$ReleaseBase, [string]$ReleaseTag, [strin
         throw "Release signature or checksum manifest has an invalid size."
     }
     $envelope = [Text.Encoding]::UTF8.GetString($envelopeBytes)
-    if (-not ($envelope -cmatch '^\{"v":1,"key_id":"acc280898c1b8791","sig":"([A-Za-z0-9+/=]+)"\}\r?\n?$')) {
-        throw "Release signature has an invalid format or key."
+    if (-not ($envelope -cmatch '^\{"v":1,"key_id":"([0-9a-f]{16})","sig":"([A-Za-z0-9+/=]+)"\}\r?\n?$')) {
+        throw "Release signature has an invalid format."
     }
-    try { $sig = [Convert]::FromBase64String($Matches[1]) }
+    $keyId = $Matches[1]
+    $sigText = $Matches[2]
+    $publicKeyText = Get-ReleasePublicKey $keyId
+    if (-not $publicKeyText) { throw "Release signature key is not trusted." }
+    try { $sig = [Convert]::FromBase64String($sigText) }
     catch { throw "Release signature is not valid base64." }
     if ($sig.Length -ne 64) { throw "Release signature has an invalid length." }
-    $publicKey = [Convert]::FromBase64String("rTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=")
+    $publicKey = [Convert]::FromBase64String($publicKeyText)
     if (-not (Test-Ed25519Signature $checksums $sig $publicKey)) {
         throw "Release signature verification failed."
     }

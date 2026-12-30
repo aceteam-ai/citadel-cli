@@ -485,11 +485,17 @@ the overlap long enough for the fleet's update cadence. If a key is
 compromised, remove it in a release signed by the other key as soon as one is
 trusted fleet-wide.
 
-The bootstrap installers pin the same public key separately. Update
-`scripts/install.sh`, root `install.sh`, `packer/scripts/04-citadel.sh`,
-`install.ps1`, and `scripts/citadel.ps1` before a new
-signer is used; their key-set synchronization test fails if `trustedKeys`
-changes without an installer update. The macOS bootstrap additionally pins
+The bootstrap installers (`scripts/install.sh`, root `install.sh`,
+`packer/scripts/04-citadel.sh`, `install.ps1` and `scripts/citadel.ps1`)
+carry their own copy of the trusted set, between the `# BEGIN RELEASE KEYS`
+and `# END RELEASE KEYS` markers. Each selects the key named by the envelope's
+`key_id` from that table and refuses any other id, so during an overlap they
+accept a release signed by either key. Change every table in the same change
+as `trustedKeys`, in steps 1 and 4 alike:
+`TestBootstrapInstallerKeysMatchCompiledSet` and
+`scripts/test_release_install_signature.py` fail until they match, and the
+latter runs each installer against both overlapping keys, an unknown id,
+malformed envelopes and the retired key. The macOS bootstrap additionally pins
 the public Developer ID team and requires an accepted notarization check.
 It requires OpenSSL with Ed25519 support to authenticate the manifest;
 `openssl@3` supplies this on macOS. The tap update helper checks the same
