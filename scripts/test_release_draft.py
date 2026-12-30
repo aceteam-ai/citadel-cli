@@ -179,7 +179,7 @@ def full_rules():
         {'type': 'creation'},
         {'type': 'deletion'},
         {'type': 'non_fast_forward'},
-        {'type': 'pull_request', 'parameters': {}},
+        {'type': 'pull_request', 'parameters': {'required_approving_review_count': 1}},
         {
             'type': 'required_status_checks',
             'parameters': {'required_status_checks': [{'context': 'Build + Test'}]},
@@ -1748,6 +1748,10 @@ class ReleaseDraftTests(unittest.TestCase):
     def test_step_labels_are_a_closed_set(self):
         cases = {
             ('git', '-c', 'safe.directory=/p', 'rev-parse', 'HEAD'): 'git rev-parse',
+            ('git', '-C', '/w', 'commit', '-q'): 'git commit',
+            ('git', '-c', 'safe.directory=/p', '-C', '/w', 'add', 'VERSION'): 'git add',
+            ('git', '-C', '/w', 'secret-subcommand'): 'release command',
+            ('git', '-C'): 'release command',
             ('gh', 'api', 'repos/x'): 'gh api',
             ('gh', 'release', 'create'): 'gh release',
             ('go', 'build', '-o', 'x'): 'go build',
@@ -2097,6 +2101,25 @@ class ReleaseProtectionTests(unittest.TestCase):
             rules.append({'type': 'required_status_checks', 'parameters': parameters})
             with self.assertRaisesRegex(release.Refused, 'Build \\+ Test'):
                 release.check_release_rules(rules)
+
+    def test_pull_request_rule_without_an_approving_review_is_refused(self):
+        for parameters in (
+            {},
+            None,
+            {'required_approving_review_count': 0},
+            {'required_approving_review_count': True},
+            {'required_approving_review_count': '1'},
+            {'required_approving_review_count': -1},
+        ):
+            rules = [r for r in full_rules() if r['type'] != 'pull_request']
+            rules.append({'type': 'pull_request', 'parameters': parameters})
+            with self.assertRaisesRegex(release.Refused, 'no approving review'):
+                release.check_release_rules(rules)
+        # Several rulesets may apply; one rule that requires a review suffices.
+        release.check_release_rules(full_rules() + [{'type': 'pull_request', 'parameters': {}}])
+        rules = [r for r in full_rules() if r['type'] != 'pull_request']
+        rules.append({'type': 'pull_request', 'parameters': {'required_approving_review_count': 2}})
+        release.check_release_rules(rules)
 
     def test_rules_are_read_for_the_exact_release_branch(self):
         fake = Fake(pathlib.Path(self.tmp.name))
