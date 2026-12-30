@@ -23,6 +23,9 @@ const (
 	testNode = "1297"
 )
 
+// fixtureSourceID is the id of the fixture definition's file source.
+const fixtureSourceID = "auth"
+
 var testIdentity = Identity{OrganizationID: testOrg, NodeID: testNode}
 
 // testRules: one escalating alert per failed login (so every lossless line
@@ -116,7 +119,7 @@ func newFixture(t testing.TB, evidence map[string]any) *fixture {
 	f.logPath = filepath.Join(f.logDir, "auth.log")
 	f.settings = &config.StreamSettings{AllowedPaths: []string{f.logDir + "/"}}
 	f.pack = writePack(t, f.dir, testRules)
-	writeDefinition(t, f.dir, "synthetic-auth", f.pack, []map[string]any{fileSource("auth", f.logPath)}, evidence)
+	writeDefinition(t, f.dir, "synthetic-auth", f.pack, []map[string]any{fileSource(fixtureSourceID, f.logPath)}, evidence)
 	return f
 }
 
