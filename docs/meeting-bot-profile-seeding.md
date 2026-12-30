@@ -1,57 +1,86 @@
-# Meeting Bot: Seeding the Persistent Chrome Profile
+# Meeting bot profiles: the sealed bot store and the legacy shared profile
 
-**Issue:** [#5122](https://github.com/aceteam-ai/citadel-cli/issues/5122) (epic [#5097](https://github.com/aceteam-ai/citadel-cli/issues/5097))
+Part of the browser runtime epic (citadel-cli#1757), slice C9.
 
-## Overview
+## Summary
 
-The `MEETING_JOIN` handler (`internal/jobs/meeting_join.go`, [#5098](https://github.com/aceteam-ai/citadel-cli/issues/5098)) drives a headed Chromium (`internal/platform/meeting_browser.go`) into a Google Meet call. Early testing showed Google policy-rejects **anonymous** participants in many orgs — the bot needs a real, signed-in Google identity to be let in at all.
+A meeting bot joins calls as a real, signed-in account, because many
+organizations reject anonymous participants. Where that account's browser
+profile lives is changing:
 
-So the meeting browser's `--user-data-dir` is no longer a throwaway `os.MkdirTemp` profile: it is a **persistent** directory that a human signs into **once, by hand**, and every subsequent `MEETING_JOIN` job reuses the same cookies/session. This document covers the one-time (and periodic re-seed) manual steps. Everything else — resolving the profile path, creating it with locked-down permissions, reusing it across runs, and detecting when it has gone stale — is handled by the code; see `internal/platform/meeting_browser.go`.
+| | Legacy shared profile | Bot store |
+| - | - | - |
+| Where | `meeting-profile` under the invoking user's config dir, or `CITADEL_MEETING_PROFILE_DIR` | `bot-profiles/` under the node config dir (`botprofile.Dir`) |
+| At rest | plaintext, dir mode 0700 | sealed: one blob per identity row, AES-256-GCM |
+| Key | none | `botprofile.deriveKey`: HKDF over a node share (a 0600 key file that never leaves the node) and an AceTeam share released per job to that node |
+| Accounts | one per node, shared by every meeting | one per identity row (org, bot account, node) |
+| Signed in by | a person at the node's desktop, by hand | a person through a co-browse handoff session (`bot_sign_in`) |
+| Used by | the host meeting bot (`platform.MeetingBrowser`) | the browser runtime, through `botprofile.OpenFor` |
 
-The meeting browser launches Chromium with **`--password-store=basic`**, which pins how the profile's cookies are encrypted. **Any seed of this profile — the manual `google-chrome` step below, or any automated tool — MUST also launch Chrome with `--password-store=basic`**, or the seeded cookies will be encrypted with a key the bot can't read, and every join will fail as "signed out". See the "os_crypt / `--password-store=basic`" section for why.
+The legacy profile is retired one way: it is sealed into the bot store, probed,
+and the plaintext dir is deleted only once the sealed copy is shown to be signed
+in. The host meeting stack itself is removed one release later (slice C10).
 
-**Why this can't be automated:** Google actively detects and blocks scripted/automated sign-in (CAPTCHA challenges, "this browser may not be secure" blocks, account lockouts). Do not attempt to script the login form. The seed step below is a real human, with a real mouse and keyboard, typing into a real browser window.
+## Importing the legacy profile
 
-## What's code vs. what's manual
+`internal/botprofile/legacy.go` owns the node side of the import. In order:
 
-| Step | Owner |
-|---|---|
-| Create the `notetaker@aceteam.ai` Google account | Human (one-time, org admin) |
-| Resolve/create the profile directory, lock permissions, reuse across runs | Code (`preparePersistentProfileDir` in `meeting_browser.go`) |
-| Manual sign-in into that profile directory | Human (one-time, and periodically on cookie expiry) |
-| Detect a signed-out profile and fail loudly instead of joining anonymously | Code (`IsGoogleSignInURL` + the check in `runJoinFlow`) |
-| Live join verification against a real Meet call | Human |
+1. **Report.** `botprofile.InspectLegacy` says whether the legacy dir is
+   `absent`, `empty` (the host bot creates the dir on every start, seeded or
+   not) or `present` (a browser has written a profile there). Only that word is
+   reported: no path, account name or cookie leaves the node. A symlinked dir,
+   a non-directory, or a dir another user can reach is an error and is never
+   imported.
+2. **Bind.** The platform binds the reported profile to one identity row. When
+   exactly one Google identity is registered for the node it can bind it
+   automatically; otherwise an admin confirms which bot account it is. The
+   legacy profile was always a Google account: the host Teams flow refused a
+   signed-in Microsoft profile.
+3. **Seal.** The caller opens that identity through `botprofile.OpenFor` (the
+   gate decides whether it may) and calls `botprofile.ImportLegacy`. It refuses
+   a profile that a browser currently holds open (Chromium's `Singleton*`
+   files, including a stale one left by a crash), and refuses when the identity
+   already has a sealed profile, so an account signed in through the bot store
+   is never replaced by the old one. The plaintext dir is left in place.
+4. **Probe.** A `bot_probe` session runs the sealed copy and returns a
+   `botprobe.Verdict` (`signed_in`, `signed_out` or `unknown`).
+5. **Delete.** `LegacyImport.Retire` removes the plaintext dir only for a Google
+   `signed_in` verdict checked at or after the import, while the sealed blob is
+   still in the store and the dir is still the same directory that was sealed
+   and not open in a browser. Every other outcome keeps the dir and can be
+   retried with a later verdict.
 
-## Where the profile lives
+A `signed_out` result is expected when the legacy profile was seeded by a newer
+host Chrome than the runtime's Chromium, or when its session simply expired. The
+admin then signs the identity in once through the bot sign-in flow; the legacy
+dir stays until a later probe of the sealed copy passes.
 
-By default the profile directory is `<citadel ConfigDir>/meeting-profile` — the same node-local persistent-state root that already holds `tls/`, `logs/`, and `gateway/` (see `platform.ConfigDir()`; typically `~/.citadel-cli/meeting-profile`, or `/etc/citadel/meeting-profile` when citadel runs as root/system service).
+### What is not wired yet
 
-Override it with the `CITADEL_MEETING_PROFILE_DIR` environment variable if the node's persistent state should live elsewhere (e.g. a dedicated data volume). The handler also exposes a `MeetingJoinHandler.ProfileDir` field for the worker's startup config to pin the same thing programmatically.
+The steps above are library code. These pieces are separate slices, and until
+they land nothing runs the import:
 
-The directory is created (if missing) and `chmod 0700`'d on every `MeetingBrowser.Start()` — it holds real Google session cookies for the bot account, so it must never be group- or world-readable.
+- the AceTeam share delivery for an identity (the platform half of the key);
+- the platform's report and binding of the legacy profile;
+- a `bot_probe` purpose in the opener gate bound to evidence for the identity,
+  and the browser runtime session that runs the probe;
+- the caller that sequences report, seal, probe and delete on the node.
 
-## One-time seeding procedure
+Until then the host meeting bot keeps using the legacy dir exactly as before.
 
-1. **Create the bot account** (human, once): a dedicated Google account for the notetaker, e.g. `notetaker@aceteam.ai`. Use a strong, unique password and enroll it in 2FA per your org's policy — but see the note on 2FA below.
+## Re-seeding the legacy profile in the meantime
 
-2. **Stop any running citadel worker on the target node** so nothing else launches Chrome against the same `--user-data-dir` while you're seeding it (Chrome locks a profile dir to one process; a concurrent launch will either fail to start or open a second, un-seeded window).
+Only do this on a node that still runs the host meeting bot and has no
+signed-in identity in the bot store. New accounts should be signed in through
+the bot store once it is wired, not seeded here.
 
-3. **Resolve the profile path** for the node you're seeding:
-
-   ```bash
-   # Matches platform.ConfigDir(); check CITADEL_MEETING_PROFILE_DIR first if the
-   # node overrides it.
-   echo "${CITADEL_MEETING_PROFILE_DIR:-$HOME/.citadel-cli/meeting-profile}"
-   ```
-
-   Create it if it doesn't exist yet, locked to owner-only:
-
-   ```bash
-   mkdir -p ~/.citadel-cli/meeting-profile
-   chmod 700 ~/.citadel-cli/meeting-profile
-   ```
-
-4. **Launch a real, headed Chrome with that exact `--user-data-dir`** on the node (over VNC/physical display/remote desktop — this must be a real interactive session, not a job dispatch). **You MUST pass `--password-store=basic`** so the cookies are encrypted with the same key the meeting bot uses (see "os_crypt / `--password-store=basic`" below — without it the seed silently won't be readable by the bot):
+1. Stop the citadel worker on the node, so no browser holds the profile.
+2. Resolve the dir: `CITADEL_MEETING_PROFILE_DIR` if set, else
+   `meeting-profile` under the config dir of the user the worker runs as
+   (`platform.ConfigDir`; for a non-root worker that is `~/.citadel-cli`).
+   Create it with mode 0700 if it is missing.
+3. On the node's own desktop (not a job), launch Chrome against it, with
+   `--password-store=basic`:
 
    ```bash
    google-chrome \
@@ -61,47 +90,34 @@ The directory is created (if missing) and `chmod 0700`'d on every `MeetingBrowse
      https://accounts.google.com/
    ```
 
-5. **Sign in by hand** as `notetaker@aceteam.ai`. Complete any 2FA challenge manually.
-   - If your org requires 2FA on this account, prefer a method that doesn't require a re-prompt on every session (e.g. "trust this device" / a long-lived device cookie) — Chrome persists that trust in the same profile directory, so a re-seed carries it forward. An OTP-app-only account with no trusted-device option will force a human back into this procedure far more often than intended.
-   - Dismiss "Chrome sync" / "make Chrome your default browser" prompts; they don't matter for this profile.
+4. Sign in to the bot account by hand, including any second factor. Do not
+   script the sign-in: providers block automated sign-in. Agents never sign in
+   and never drive a signed-in bot account.
+5. Check that `https://meet.google.com/` shows the account as signed in, close
+   Chrome normally so its cookie store is flushed, and start the worker again.
 
-6. **Verify the session sticks**: navigate to `https://meet.google.com/`. You should land signed in as the notetaker account (avatar/initial visible top-right), not on a sign-in page.
+### Why `--password-store=basic`
 
-7. **Close Chrome normally** (not `kill -9`) so its session/cookie DB flushes cleanly to disk.
-
-8. **Restart the citadel worker.** The next `MEETING_JOIN` job will launch Chromium against this same, now-seeded, profile directory and reuse the signed-in session.
-
-## os_crypt / `--password-store=basic`
-
-Chrome encrypts its cookie store (and saved passwords) with an "os_crypt" key. On Linux, the default backend derives that key from a **"Safe Storage" secret held in the OS keyring** (gnome-keyring / kwallet), reachable only when a desktop session + keyring + dbus are present (`DBUS_SESSION_BUS_ADDRESS` set). That keyring secret is tied to the specific Chrome/Chromium **binary and keyring label**. Consequences for a persistent, out-of-band-seeded profile:
-
-- A profile seeded by **a different browser build** (or on a box where the keyring was reachable) produces cookies that **another binary cannot decrypt**. Chrome then sees *no* valid auth cookies, and Google redirects to the account chooser — which the join flow correctly reports as **"signed out"**, even though the Google session was never actually revoked.
-- Headless / server nodes often have **no keyring or dbus at all**, so keyring-backed encryption is unreliable to reproduce during automated seeding.
-
-`--password-store=basic` sidesteps all of this: Chromium's "basic" backend encrypts with a **hardcoded, build-independent key** (internally the passphrase is literally `"peanuts"`) — no keyring, no dbus, no desktop session. Every Chrome/Chromium build, on any box, derives the *same* os_crypt key, so a profile seeded with `--password-store=basic` is readable by the meeting bot (which also launches with `--password-store=basic`) regardless of which binary seeded it or whether a keyring was present.
-
-The trade-off — weaker at-rest cookie encryption (a fixed key vs. an OS-guarded secret) — is acceptable here: the profile dir is already `chmod 0700` and holds a single dedicated bot identity on a server, not a human's personal browser. This is why the change is scoped to the **meeting browser only**; co-browse keeps the keyring-backed default for its human-facing persistent logins.
-
-**The one rule to remember:** the encryption key must match between seed and use. The bot always uses `--password-store=basic`, so **the seed must too**. If you seed WITHOUT it (keyring key) and then let the bot read it (basic key), or vice-versa, the cookies won't decrypt and the bot will look signed out. Switching an already-seeded profile onto `--password-store=basic` therefore requires a **re-seed** (steps 2–8) under the flag.
-
-## Cookie expiry and periodic re-seeding
-
-Google session cookies are not permanent. Expect to redo steps 2–8 periodically (frequency depends on your org's session-length policy and whether 2FA trust was established) — or immediately if:
-
-- The join flow starts failing with a **signed-out** error (see below) rather than a generic join-flow error.
-- The account's password was rotated, or 2FA/device-trust was reset.
-- The profile directory was deleted or moved (it is intentionally **never** auto-deleted by citadel — see "Why the profile survives" below).
+Chromium encrypts its cookie store with an os_crypt key. On Linux the default
+backend keeps that key in the desktop keyring, which a server worker cannot
+reach, and a profile seeded under one key cannot be read under another: the
+bot then looks signed out although the session was never revoked. The basic
+backend uses a fixed key every build derives the same way, so a profile seeded
+with it is readable by the meeting browser and by the browser runtime, which
+both launch with `--password-store=basic`. That makes cookie encryption inside
+the profile a known constant; the protection at rest is the directory mode for
+the legacy profile and the sealed blob for the bot store.
 
 ## Signed-out detection
 
-`internal/platform/meeting_browser.go` exports `IsGoogleSignInURL(url string) bool`, a deterministic check for whether the browser's current page is a Google sign-in redirect (`accounts.google.com`). `MeetingJoinHandler.runJoinFlow` (`internal/jobs/meeting_join.go`) calls this immediately after navigating to the meeting URL: if the persistent profile's session has expired, Meet redirects to sign-in, and the job fails **loudly** with a clear "profile is signed out, re-seed docs/meeting-bot-profile-seeding.md" error rather than silently limping on and joining anonymously (which is likely to be policy-rejected anyway, defeating the entire point of this profile).
+The host join flow checks for a Google sign-in redirect after opening the
+meeting (`platform.IsGoogleSignInURL`) and fails the job as signed out rather
+than joining anonymously. The browser runtime replaces this with the probe in
+`internal/botprobe`, run on demand and before each join.
 
-A secondary, best-effort DOM signal (`meetAccountChipPresentJS` in `meeting_join.go`) checks for the signed-in account chip on the pre-join page; it is logged as a warning only (its selector is unverified against a live Meet call — see the file's `LIVE-TUNING REQUIRED` block) and does not fail the job on its own.
+## Concurrency
 
-## Why the profile survives `Close()`
-
-Prior to #5122, `MeetingBrowser` used `os.MkdirTemp` for its `--user-data-dir` and deleted it in `closeLocked()` after every meeting — appropriate for a throwaway automation profile, but it would have destroyed the seeded session after the very first meeting. `closeLocked()` now leaves the profile directory on disk untouched (only the in-memory handle is cleared); only the browser process and its dedicated Xvfb display are torn down per run.
-
-## Concurrency note
-
-Because the profile is shared and persistent, the bot account can be in **at most one meeting at a time per node** — Chrome refuses to open a second process against a locked `--user-data-dir`. This is an intentional constraint, not a bug: it mirrors the account itself (one Google session, one active call).
+Chromium locks a profile dir to one process, so the legacy shared profile is
+in at most one meeting per node. In the bot store each identity has its own
+profile and its own single-session lock, so one node can hold several
+identities, each in one meeting at a time.
