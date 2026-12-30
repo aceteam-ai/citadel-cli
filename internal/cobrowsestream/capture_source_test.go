@@ -2,6 +2,7 @@ package cobrowsestream
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,5 +84,31 @@ func TestFrameCaptureUsesDedicatedCDPAndHoldback(t *testing.T) {
 func TestFrameCaptureRefusesInvalidTarget(t *testing.T) {
 	if _, err := StartFrameCapture(context.Background(), "", "", nil); err == nil {
 		t.Fatal("accepted missing target and recorder")
+	}
+}
+
+func TestFrameCaptureRefusesRevokedDriverBeforeDial(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACL support is a later recorder gate")
+	}
+	start := time.Now()
+	artifacts, err := NewRecordingArtifacts(t.TempDir(), "revoked", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder, err := NewFrameRecorder(context.Background(), artifacts, start, time.Minute, maxRecordingBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, revoke := context.WithCancel(context.Background())
+	revoke()
+	// There is no browser at this target. A dial would return a connection error
+	// instead of the revoked lease error.
+	source, err := StartFrameCapture(ctx, "ws://127.0.0.1:1/devtools/page/1", "http://fixture.test", recorder)
+	if source != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("revoked capture = %v, %v", source, err)
+	}
+	if err := recorder.Stop(time.Now()); err != nil {
+		t.Fatal(err)
 	}
 }

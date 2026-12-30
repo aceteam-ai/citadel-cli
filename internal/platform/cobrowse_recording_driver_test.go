@@ -108,3 +108,67 @@ func TestRecordingDriverLeaseHandoffRace(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordingDriverLeaseRecoveryStopPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(*testing.T, *CobrowseSessionManager, string)
+	}{
+		{"stop", func(t *testing.T, m *CobrowseSessionManager, id string) {
+			if err := m.Stop(id); err == nil {
+				t.Fatal("unconfirmed browser stop was reported as complete")
+			}
+		}},
+		{"stop_all", func(t *testing.T, m *CobrowseSessionManager, _ string) {
+			if err := m.StopAll(); err == nil {
+				t.Fatal("unconfirmed browser stop was reported as complete")
+			}
+		}},
+		{"lock_profiles", func(t *testing.T, m *CobrowseSessionManager, id string) {
+			result := m.LockProfiles()
+			if len(result.Failed) != 1 || result.Failed[0].ID != id {
+				t.Fatalf("unconfirmed profile lock = %+v", result)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+			id := "cb-0123456789abcdef0123456789abcdef"
+			s := &cobrowseSession{id: id, state: SessionRunning}
+			if tc.name == "lock_profiles" {
+				s.encProfile = &sealClockProfile{}
+				s.persistent = true
+			}
+			m.sessions[id] = s
+			var pauses atomic.Int32
+			var lease *RecordingDriverLease
+			stops := 0
+			s.proc = &cobrowseProc{exited: make(chan struct{}), stop: func() error {
+				stops++
+				select {
+				case <-lease.Context().Done():
+				default:
+					t.Error("browser stop ran before the recording lease was revoked")
+				}
+				if pauses.Load() != 1 {
+					t.Errorf("browser stop saw %d pause signals, want 1", pauses.Load())
+				}
+				return errors.New("synthetic stop failure")
+			}}
+			var err error
+			lease, err = m.BindRecordingDriver(id, DriverAI, func() { pauses.Add(1) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.stop(t, m, id)
+			if stops != 1 || pauses.Load() != 1 || s.recordingDriver != nil {
+				t.Fatalf("recovery stop left recorder active: stops=%d pauses=%d lease=%v", stops, pauses.Load(), s.recordingDriver)
+			}
+			select {
+			case <-lease.Context().Done():
+			default:
+				t.Fatal("recovery stop left the recording context live")
+			}
+		})
+	}
+}
