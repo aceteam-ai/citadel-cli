@@ -319,7 +319,7 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkerStateCommand", 6):
 						workerStateGuardSeen = true
 					// The exact read-only extraction plan leaf needs no node startup.
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isExtractPlanCommand", 6):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isExtractPlanCommand", 7):
 						extractGuardSeen = true
 					default:
 						t.Fatal("an unaudited top-level startup bypass was introduced")

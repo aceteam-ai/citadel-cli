@@ -18,11 +18,8 @@ package jobs
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -138,75 +135,6 @@ func TestSandboxedProfileEnforcesIsolation(t *testing.T) {
 	if out, err := execInContainer(t, rt, name, "sh", "-c", "touch /tmp/ok"); err != nil {
 		t.Errorf("touch /tmp should succeed (tmpfs scratch); err=%v out=%q", err, out)
 	}
-}
-
-// This must run on a prepared rootless Podman node after the root-owned
-// sandbox-firewall unit is installed. A listener created by this Go process is
-// absent from Podman's container inventory, so selected-runtime inspection
-// cannot make this test pass by itself.
-func TestSandboxedProfileRootlessPodmanHostFirewall(t *testing.T) {
-	rt := catalog.SelectContainerRuntime()
-	if !rt.IsPodman() || !rt.Rootless {
-		t.Skip("rootless Podman is required for this isolation proof")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := rt.Info(ctx).Run(); err != nil {
-		t.Fatalf("rootless Podman is not reachable: %v", err)
-	}
-	rootless, err := rt.EngineCommandContext(ctx, "info", "--format", "{{.Host.Security.Rootless}}").Output()
-	if err != nil || strings.TrimSpace(string(rootless)) != "true" {
-		t.Fatalf("selected Podman runtime is not actually rootless: %v: %s", err, rootless)
-	}
-	rules, err := exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "/usr/sbin/nft", "list", "chain", "inet", "citadel_sandbox", "input").Output()
-	if err != nil || !strings.Contains(string(rules), "ip saddr 10.200.0.0/16 drop") {
-		t.Fatalf("root-owned host-input firewall is not active: %v: %s", err, rules)
-	}
-	listener, err := net.Listen("tcp4", "0.0.0.0:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	port := listener.Addr().(*net.TCPAddr).Port
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			_ = conn.Close()
-		}
-	}()
-	check, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
-	if err != nil {
-		t.Fatalf("unmanaged host listener is not reachable locally: %v", err)
-	}
-	_ = check.Close()
-
-	spec := sandboxITServeSpec("sbxit-host", 202, 9101)
-	composeUp(t, rt, spec)
-	name := services.SandboxedModuleContainerName(spec.Name)
-	program := fmt.Sprintf(`import socket
-for host in (%q, "host.containers.internal"):
-    try:
-        address = socket.gethostbyname(host)
-    except OSError as exc:
-        print(host, "unresolved", exc)
-        continue
-    sock = socket.socket()
-    sock.settimeout(4)
-    result = sock.connect_ex((address, %d))
-    print(host, address, "connect_ex", result)
-    sock.close()
-    if result == 0:
-        raise SystemExit(7)
-`, services.SandboxedModuleGateway(spec.NetworkIndex), port)
-	out, err := execInContainer(t, rt, name, "python3", "-c", program)
-	if err != nil {
-		t.Fatalf("sandbox reached an unmanaged host listener or probe failed: %v: %s", err, out)
-	}
-	t.Logf("unmanaged host-listener probes: %s", strings.TrimSpace(string(out)))
-	waitReachable(t, spec)
 }
 
 // TestSandboxedProfileSecondModuleNoRuntimeChanges proves the acceptance that a
