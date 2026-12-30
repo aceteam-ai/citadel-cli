@@ -174,6 +174,11 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isWorkerStateCommand(cmd) {
 			return
 		}
+		// The extraction plan only reads the tree it is given: no node startup,
+		// no update check, nothing written. Profile admission stays above it.
+		if isExtractPlanCommand(cmd) {
+			return
+		}
 		// MCP command uses stdout as JSON-RPC transport -- any non-protocol
 		// output there corrupts the stream. Redirect debug to stderr FIRST,
 		// before any Log()/Debug() call in this function -- including
@@ -187,9 +192,9 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// Private control-plane trust must be installed before the updater,
 		// device auth, or Tailscale performs the process's first TLS root load.
 		// Go caches that pool, so doing this later cannot repair userspace tsnet.
-		// `citadel local ...` makes no outbound calls by default (aceteam#13503
-		// decision 4): no CA trust preparation, no interrupted-update repair,
-		// no update check. Debug output still goes to stderr above.
+		// Local commands skip startup network work: no CA trust preparation,
+		// interrupted-update repair, or root update check. The setup owner runs
+		// its daily signed release check; model commands download on request.
 		// The hpc login-node commands (launch, setup) only write a batch script
 		// or a virtualenv; like local mode they skip CA trust and update checks.
 		if isLocalModeCommand(cmd) || isHPCLoginCommand(cmd.CommandPath()) || isExplorerSetupLaunch(cmd, args) {

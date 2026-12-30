@@ -269,10 +269,20 @@ func NewNative(nodeDir string) Collector {
 		},
 		Processes: func(ctx context.Context) ([]Process, error) {
 			return nativeProcesses(ctx, uid, func(ctx context.Context) ([]processRef, error) {
+				// The terminal map is built after the panes were listed, so a
+				// pane's pseudo terminal already exists when it is read.
+				terminal, err := nativeTerminalLookup("/proc", "/dev")
+				if err != nil {
+					return nil, err
+				}
 				list, err := process.ProcessesWithContext(ctx)
 				out := make([]processRef, 0, len(list))
 				for _, p := range list {
-					out = append(out, processRef{pid: p.Pid, reader: p})
+					var reader processReader = p
+					if terminal != nil {
+						reader = ttyReader{processReader: p, terminal: terminal(p.Pid)}
+					}
+					out = append(out, processRef{pid: p.Pid, reader: reader})
 				}
 				return out, err
 			})

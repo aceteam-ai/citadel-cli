@@ -45,6 +45,11 @@ func TestBasaltArchivesArePinnedAndMapped(t *testing.T) {
 			t.Errorf("accepted %s", refused)
 		}
 	}
+	for _, refused := range []*url.URL{nil, {Scheme: "https", Host: "developer.download.nvidia.com", Fragment: "fragment"}} {
+		if basaltAssetHost(refused) {
+			t.Errorf("accepted invalid asset URL: %v", refused)
+		}
+	}
 }
 
 func fixtureBasaltArchive(t *testing.T, files map[string]string, symlink string) (basaltArchive, []byte) {

@@ -464,6 +464,8 @@ type cobrowseSession struct {
 	policy       TargetPolicy
 	expectTarget string
 	formWorld    formSnapshotWorld
+	// signalsWorld is the page-signals read's cached isolated world.
+	signalsWorld formSnapshotWorld
 
 	// stageMu serializes writes into the staging dir (count check and create).
 	stageMu     sync.Mutex

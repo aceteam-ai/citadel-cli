@@ -298,6 +298,7 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		firewallGuardSeen := false
 		workspaceShimGuardSeen := false
 		workerStateGuardSeen := false
+		extractGuardSeen := false
 		for index, statement := range function.Body.List[2:] {
 			if guard, ok := statement.(*ast.IfStmt); ok && len(guard.Body.List) == 1 {
 				if _, returns := guard.Body.List[0].(*ast.ReturnStmt); returns {
@@ -317,6 +318,9 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 					// The desktop tray polls this one read-only leaf (citadel-cli#2136).
 					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkerStateCommand", 6):
 						workerStateGuardSeen = true
+					// The exact read-only extraction plan leaf needs no node startup.
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isExtractPlanCommand", 6):
+						extractGuardSeen = true
 					default:
 						t.Fatal("an unaudited top-level startup bypass was introduced")
 					}
@@ -337,6 +341,9 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		}
 		if !workerStateGuardSeen {
 			t.Fatal("worker state guard was not audited")
+		}
+		if !extractGuardSeen {
+			t.Fatal("extraction plan guard was not audited")
 		}
 		if !housekeepingGuardSeen {
 			t.Fatal("housekeeping guard was not audited")
