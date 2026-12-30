@@ -23,6 +23,25 @@ func TestCobrowseSession_MissingAction(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_AdvertisesEgressGuard(t *testing.T) {
+	out, err := runSession(t, map[string]string{"action": "capabilities"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Features []string `json:"features"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, feature := range got.Features {
+		if feature == "egress_guard" {
+			return
+		}
+	}
+	t.Fatalf("egress_guard missing from capabilities: %v", got.Features)
+}
+
 func TestCobrowseSession_UnknownAction(t *testing.T) {
 	_, err := runSession(t, map[string]string{"action": "frobnicate"})
 	if err == nil {
@@ -89,6 +108,22 @@ func TestCobrowseSession_ThumbnailRequiresSession(t *testing.T) {
 		"action": CobrowseSessionActionStatus, "thumbnail": "perhaps",
 	}); err == nil || !strings.Contains(err.Error(), "thumbnail") {
 		t.Fatalf("invalid thumbnail option: %v", err)
+	}
+}
+
+func TestCobrowseSession_StatusTargetRequiresThumbnail(t *testing.T) {
+	_, err := runSession(t, map[string]string{
+		"action": CobrowseSessionActionStatus, "session_id": "missing", "target_id": "page-a",
+	})
+	if err == nil || !strings.Contains(err.Error(), "target_id is not supported") {
+		t.Fatalf("status accepted target without thumbnail: %v", err)
+	}
+	_, err = runSession(t, map[string]string{
+		"action": CobrowseSessionActionStatus, "session_id": "missing",
+		"target_id": "page-a", "thumbnail": "true",
+	})
+	if err == nil || !strings.Contains(err.Error(), "no such browser session") {
+		t.Fatalf("thumbnail target did not reach status lookup: %v", err)
 	}
 }
 

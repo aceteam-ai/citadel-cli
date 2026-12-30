@@ -166,7 +166,6 @@ jobs:
             SANDBOX_VERIFIED=${{ steps.sandbox.outputs.verified }}
           tags: |
             ${{ env.IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
-            ${{ env.LEGACY_IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
           cache-from: type=gha,scope=browser-runtime-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=browser-runtime-${{ matrix.arch }}
 
@@ -190,12 +189,14 @@ jobs:
       - name: Publish and inspect index
         run: |
           set -euo pipefail
-          tags=(--tag "$IMAGE:${{ github.sha }}" --tag "$LEGACY_IMAGE:${{ github.sha }}")
-          if [ "${{ github.ref }}" = refs/heads/main ]; then
+          tags=(--tag "$IMAGE:$GITHUB_SHA" --tag "$LEGACY_IMAGE:$GITHUB_SHA")
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
             tags+=(--tag "$IMAGE:latest" --tag "$LEGACY_IMAGE:latest")
           fi
           docker buildx imagetools create "${tags[@]}" \
-            "$IMAGE:${{ github.sha }}-amd64" "$IMAGE:${{ github.sha }}-arm64"
-          docker buildx imagetools inspect "$IMAGE:${{ github.sha }}" --raw |
-            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] |
-              (index("amd64") != null and index("arm64") != null)'
+            "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+          for image in "$IMAGE" "$LEGACY_IMAGE"; do
+            docker buildx imagetools inspect "$image:$GITHUB_SHA" --raw |
+              jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] |
+                (index("amd64") != null and index("arm64") != null)'
+          done

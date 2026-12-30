@@ -142,7 +142,7 @@ func newFakeDevTools(t *testing.T) *fakeDevTools {
 			}
 			result := map[string]any{
 				"data":   "aW1hZ2U=",
-				"result": map[string]any{"value": map[string]any{"x": 10, "y": 10, "url": "http://app.test/", "ready": "complete", "title": "t", "text": id, "value": "v", "label": "V"}},
+				"result": map[string]any{"value": map[string]any{"x": 10, "y": 10, "top": 0, "left": 0, "scrollable": true, "url": "http://app.test/", "ready": "complete", "title": "t", "text": id, "value": "v", "label": "V"}},
 			}
 			if msg.Method == "Page.getFrameTree" {
 				result["frameTree"] = map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader"}}

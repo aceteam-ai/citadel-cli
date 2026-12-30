@@ -102,7 +102,6 @@ func workspaceCompose(catalogCompose []byte, config map[string]string, rt catalo
 		"cpus":         cpus,
 		"network_mode": "none",
 		"volumes":      []string{volume + ":/workspace"},
-		"ports":        []string{"127.0.0.1::8888", "127.0.0.1::22"},
 	}
 	if rt.IsPodman() {
 		service["devices"] = []string{"nvidia.com/gpu=0"}

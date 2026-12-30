@@ -28,6 +28,20 @@ draft; publication remains a third, explicit human decision.
    flags. Keep the credentials out of this repository, CI, shell history and
    release assets. The same lookup is used for the preflight history query and
    for submissions; the script neither creates the profile nor reads its secret.
+
+   `scripts/setup-macos-signing-keychain.sh --p12 FILE` does steps 1 and 2
+   for the dedicated keychain in one run. FILE is the Developer ID Application
+   identity exported from Keychain Access as a .p12; delete it afterwards. The
+   helper creates the keychain (locked on sleep and after two idle hours),
+   appends it to the user search list, imports the identity, lets `codesign`
+   use the key without a per-file prompt (`set-key-partition-list`), stores the
+   notary profile in it, and test-signs a scratch binary. Every password goes
+   into a macOS prompt, never a command line. Afterwards stage A asks at most
+   once per run, to unlock the keychain, instead of once per signed file from
+   the login keychain. `--check` reports the state without changing it, and a
+   rerun skips completed steps. To undo, run
+   `security delete-keychain ~/Library/Keychains/citadel-signing.keychain-db`;
+   stage A then falls back to the login keychain.
 3. Only on the separate release machine, keep the offline Ed25519 release key
    configured as described in [release-signing.md](release-signing.md). No
    Ed25519 key or manifest-signing configuration is needed on the Mac.

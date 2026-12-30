@@ -141,8 +141,8 @@ docker build -t ghcr.io/aceteam-ai/meeting-service:latest services/meeting-servi
 ```
 
 CI publishes it on pushes to `main` that touch this dir
-(`.github/workflows/build-meeting-service.yml`). v1 is **amd64-only**; the
-`service.yaml` declares `arch: [amd64]` to match. arm64 is a follow-up.
+(`.github/workflows/build-meeting-service.yml`). CI publishes amd64 and arm64
+images; `service.yaml` declares `arch: [amd64, arm64]` to match.
 
 ## Install as a module
 
