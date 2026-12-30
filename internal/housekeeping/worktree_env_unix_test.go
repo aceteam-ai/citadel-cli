@@ -35,3 +35,39 @@ fi
 		t.Fatalf("git child inherited unrelated environment: output=%q err=%v", got, err)
 	}
 }
+
+func TestInspectWorktreeAcceptsSymlinkedParent(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	worktree := filepath.Join(real, "worktree")
+	if err := os.MkdirAll(worktree, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, worktree, "init", "--initial-branch=main")
+	gitFixture(t, worktree, "config", "user.name", "Fixture")
+	gitFixture(t, worktree, "config", "user.email", "fixture@example.invalid")
+	gitFixture(t, worktree, "config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(worktree, "tracked"), []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, worktree, "add", "tracked")
+	gitFixture(t, worktree, "commit", "-m", "fixture")
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	got, err := InspectWorktree(context.Background(), filepath.Join(link, "worktree"))
+	if err != nil {
+		t.Fatalf("worktree under a symlinked parent refused: %v", err)
+	}
+	if got.Clean != Yes || got.FullyPushed != No {
+		t.Fatalf("got %+v", got)
+	}
+	// A child directory reached through the same link is still not top level.
+	if err := os.Mkdir(filepath.Join(worktree, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectWorktree(context.Background(), filepath.Join(link, "worktree", "child")); err == nil {
+		t.Fatal("child directory accepted as worktree top level")
+	}
+}

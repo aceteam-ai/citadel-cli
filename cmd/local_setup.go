@@ -267,7 +267,10 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 			return productionSetupWorkerDeps(runtime.GOOS, exe, offered)
 		},
 		doctor: func(full bool) []localviewer.SetupCheck {
-			checks, _ := collectLocalDoctor(realLocalDoctorDeps(!full))
+			d := realLocalDoctorDeps(!full)
+			d.server = localSetupServer
+			d.setupPage = true
+			checks, _ := collectLocalDoctor(d)
 			out := make([]localviewer.SetupCheck, len(checks))
 			for i, c := range checks {
 				out[i] = setupCheck(c)

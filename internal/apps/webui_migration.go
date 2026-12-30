@@ -2,7 +2,10 @@ package apps
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -12,23 +15,46 @@ const webUIName = "ollama-webui"
 const webUIMigrationLabel = "ai.aceteam.citadel.webui-migration"
 const webUIPendingLabel = "ai.aceteam.citadel.webui-pending"
 
-// PendingWebUIManifest marks a fresh host-network install so an interrupted
-// docker run can only be adopted after its settings are checked.
-func PendingWebUIManifest() AppManifest {
+// legacyPendingAttempt is the label value written before pending records
+// carried an attempt id.
+const legacyPendingAttempt = "1"
+
+// NewPendingAttempt returns a fresh id for one host-network install attempt.
+func NewPendingAttempt() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("could not create install attempt id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// PendingWebUIManifest marks a fresh host-network install with its attempt id,
+// so an interrupted docker run can only be adopted by the same attempt and only
+// after its settings are checked.
+func PendingWebUIManifest(attempt string) AppManifest {
 	manifest := OllamaWebUIManifest(true)
-	manifest.Labels = map[string]string{webUIPendingLabel: "1"}
+	manifest.Labels = map[string]string{webUIPendingLabel: attempt}
 	return manifest
 }
 
+func pendingAttemptLabel(installed InstalledApp) string {
+	if installed.PendingAttempt == "" {
+		return legacyPendingAttempt
+	}
+	return installed.PendingAttempt
+}
+
 func pendingWebUIRecoveryError() error {
-	return fmt.Errorf("web UI installation needs manual recovery; run citadel app uninstall ollama-webui")
+	name := ContainerName(webUIName)
+	return fmt.Errorf("web UI installation needs manual recovery: a container named %s does not match the pending install; "+
+		"inspect it first with: docker inspect %s; to discard the install and keep app data, run: citadel app uninstall %s --keep-data",
+		name, name, webUIName)
 }
 
 func inspectPendingWebUI(ctx context.Context, runner CommandRunner) (webUIContainer, bool, error) {
 	output, err := runner.Run(ctx, "docker", "inspect", "--format", "{{json .}}", ContainerName(webUIName))
 	if err != nil {
-		lower := strings.ToLower(output + " " + err.Error())
-		if strings.Contains(lower, "no such object") || strings.Contains(lower, "no such container") || strings.Contains(lower, "not found") {
+		if ContainerAbsent(output, err) {
 			return webUIContainer{}, false, nil
 		}
 		return webUIContainer{}, false, fmt.Errorf("could not inspect pending web UI container")
@@ -40,49 +66,135 @@ func inspectPendingWebUI(ctx context.Context, runner CommandRunner) (webUIContai
 	return current, true, nil
 }
 
+// imagePresent reports whether an image is already stored locally, so startup
+// recovery never waits on a registry pull.
+func imagePresent(ctx context.Context, runner CommandRunner, image string) (bool, error) {
+	output, err := runner.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", image)
+	if err == nil {
+		return true, nil
+	}
+	lower := strings.ToLower(output + " " + err.Error())
+	if strings.Contains(lower, "no such image") || strings.Contains(lower, "image not known") {
+		return false, nil
+	}
+	return false, fmt.Errorf("could not check the web UI image")
+}
+
+// PendingRecoveryOptions are the caller's facts for RecoverPendingWebUI.
+type PendingRecoveryOptions struct {
+	// Native is the current Ollama service mode, read by the caller just
+	// before recovery. A pending host-network install resumes only while
+	// Ollama is still native.
+	Native bool
+	// AllowPull lets a resumed docker run pull a missing image. Startup
+	// recovery leaves it false so it never blocks on a registry.
+	AllowPull bool
+}
+
+// AdoptedStoppedNotice is returned when recovery adopts a container that the
+// interrupted install created but never started.
+const AdoptedStoppedNotice = "web UI recovery adopted a container that was created but never started; start it with: citadel app start ollama-webui"
+
 // RecoverPendingWebUI completes a recorded fresh install after interruption.
-// An existing container is adopted only when its label and full host shape
-// match the pending record. Other containers are never changed here.
-func RecoverPendingWebUI(ctx context.Context, runner CommandRunner, state *State) error {
+// An existing container is adopted only when its attempt label and full host
+// shape match the pending record. Other containers are never changed here. The
+// returned notice is non-empty when the adopted container is not running.
+func RecoverPendingWebUI(ctx context.Context, runner CommandRunner, state *State, opts PendingRecoveryOptions) (string, error) {
 	installed, ok := state.Get(webUIName)
 	if !ok || installed.ContainerID != "" {
-		return nil
+		return "", nil
 	}
 	if !installed.HostNetwork || runtime.GOOS != "linux" {
-		return pendingWebUIRecoveryError()
+		return "", pendingWebUIRecoveryError()
+	}
+	if !opts.Native {
+		return "", fmt.Errorf("pending web UI install was recorded for native Ollama, which is no longer the Ollama mode on this node; "+
+			"recovery will not start a host-network container. To discard it and keep app data, run: citadel app uninstall %s --keep-data, then install again", webUIName)
 	}
 	dataDir, err := AppDataDir(webUIName)
 	if err != nil {
-		return err
+		return "", err
 	}
 	current, exists, err := inspectPendingWebUI(ctx, runner)
 	if err != nil {
-		return err
+		return "", err
 	}
+	notice := ""
 	if exists {
-		if current.Config.Labels[webUIPendingLabel] != "1" ||
+		if current.Config.Labels[webUIPendingLabel] != pendingAttemptLabel(installed) ||
 			current.Config.Image != installed.Image ||
 			len(current.ID) < 12 || !hostWebUIShape(current, installed, dataDir) {
-			return pendingWebUIRecoveryError()
+			return "", pendingWebUIRecoveryError()
 		}
-		installed.ContainerID = current.ID[:12]
-	} else {
-		manifest := PendingWebUIManifest()
-		if installed.Image != manifest.Image || installed.HostPort <= 0 {
-			return pendingWebUIRecoveryError()
+		if !current.State.Running {
+			notice = AdoptedStoppedNotice
 		}
-		id, err := Install(ctx, runner, manifest, installed.HostPort, dataDir)
-		if err != nil {
-			return fmt.Errorf("could not resume web UI installation: %w", err)
+		updated := installed
+		updated.ContainerID = current.ID[:12]
+		if err := commitPendingWebUI(state, installed, updated); err != nil {
+			return "", err
 		}
-		installed.ContainerID = id
+		return notice, nil
 	}
-	state.Set(installed)
-	if err := state.Save(); err != nil {
-		installed.ContainerID = ""
-		state.Set(installed)
+	if installed.Image != OllamaWebUIManifest(true).Image || installed.HostPort <= 0 {
+		return "", pendingWebUIRecoveryError()
+	}
+	if !opts.AllowPull {
+		present, err := imagePresent(ctx, runner, installed.Image)
+		if err != nil {
+			return "", err
+		}
+		if !present {
+			return "", fmt.Errorf("pending web UI install needs image %s, which is not stored locally; startup recovery does not pull. Finish it with: citadel app start %s", installed.Image, webUIName)
+		}
+	}
+	// Record a fresh attempt before docker run, so a container this run
+	// creates is the only one a later retry can adopt.
+	attempt, err := NewPendingAttempt()
+	if err != nil {
+		return "", err
+	}
+	withAttempt := installed
+	withAttempt.PendingAttempt = attempt
+	if err := commitPendingWebUI(state, installed, withAttempt); err != nil {
+		return "", err
+	}
+	id, err := Install(ctx, runner, PendingWebUIManifest(attempt), installed.HostPort, dataDir)
+	if err != nil {
+		if ContainerNameConflict(err) {
+			return "", fmt.Errorf("could not resume web UI installation: %s", ConflictGuidance(webUIName))
+		}
+		return "", fmt.Errorf("could not resume web UI installation: %w", err)
+	}
+	updated := withAttempt
+	updated.ContainerID = id
+	if err := commitPendingWebUI(state, withAttempt, updated); err != nil {
+		return "", fmt.Errorf("%w; the started container %s carries this attempt's label, so the next start or install adopts it",
+			err, ContainerName(webUIName))
+	}
+	return "", nil
+}
+
+// commitPendingWebUI applies one change to the latest saved state, refusing
+// when the pending record changed since it was read. The caller's snapshot is
+// refreshed from what was saved.
+func commitPendingWebUI(state *State, expected, updated InstalledApp) error {
+	latest, err := state.reload()
+	if err != nil {
+		return fmt.Errorf("could not reload app state for web UI recovery: %w", err)
+	}
+	current, ok := latest.Get(webUIName)
+	if !ok || current != expected {
+		return fmt.Errorf("web UI app state changed during recovery; run the command again")
+	}
+	latest.Set(updated)
+	if err := latest.Save(); err != nil {
+		if errors.Is(err, ErrStateConflict) {
+			return fmt.Errorf("web UI app state changed during recovery; run the command again")
+		}
 		return fmt.Errorf("could not save recovered web UI: %w", err)
 	}
+	state.replaceApps(latest)
 	return nil
 }
 

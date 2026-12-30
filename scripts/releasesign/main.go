@@ -6,6 +6,7 @@
 //	go run ./scripts/releasesign sign   --key KEY.pem --tag vX.Y.Z --in checksums.txt --out checksums.txt.sig
 //	go run ./scripts/releasesign verify --tag vX.Y.Z --in checksums.txt --sig checksums.txt.sig
 //	go run ./scripts/releasesign verify-assets --tag vX.Y.Z --in checksums.txt --dir ARCHIVES
+//	go run ./scripts/releasesign check-attest-key
 //
 // KEY.pem is a PKCS#8 PEM Ed25519 private key. This command never prints key
 // material; it reports only the derived key id.
@@ -33,7 +34,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: releasesign check|sign|verify|verify-assets|attest|verify-attest [flags]")
+		return errors.New("usage: releasesign check|sign|verify|verify-assets|attest|verify-attest|check-attest-key [flags]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	keyPath := fs.String("key", "", "PKCS#8 PEM Ed25519 private key")
@@ -54,6 +55,16 @@ func run(args []string) error {
 			return errors.New("attest requires --receipt and --out; key path flags are refused")
 		}
 		return attestReceipt(*tag, *releaseID, *commit, *receipt, *out)
+	case "check-attest-key":
+		if *keyPath != "" {
+			return errors.New("check-attest-key reads only the fixed key path; key path flags are refused")
+		}
+		priv, err := attestationPrivateKey()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("stage A attestation key ok: key_id=%s\n", releasesig.KeyID(priv.Public().(ed25519.PublicKey)))
+		return nil
 	case "verify-attest":
 		if *keyPath != "" || *receipt == "" || *sigPath == "" {
 			return errors.New("verify-attest requires --receipt and --sig; key path flags are refused")

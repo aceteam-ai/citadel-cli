@@ -248,7 +248,7 @@ func runLocalPassphraseStatus(dir string, out io.Writer) error {
 	case !st.Configured:
 		fmt.Fprintln(out, "Saved-logins passphrase: not set. It is created the first time an agent starts a session with a profile, or with `citadel local passphrase set`.")
 	case !st.Strong:
-		fmt.Fprintln(out, "Saved-logins passphrase: set, but too short to protect data on disk, so saved logins will not open. Run `citadel local passphrase change`.")
+		fmt.Fprintln(out, "Saved-logins passphrase: set, but too short or too predictable to protect data on disk, so saved logins will not open. Run `citadel local passphrase change`.")
 	default:
 		fmt.Fprintln(out, "Saved-logins passphrase: set.")
 	}

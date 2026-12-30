@@ -217,6 +217,7 @@ type DeviceConfig struct {
 	// `true` here (together with a NodePasscode) to actually enable a surface.
 	ConsoleEnabled *bool `json:"consoleEnabled,omitempty"`
 	DesktopEnabled *bool `json:"desktopEnabled,omitempty"`
+	BrowserEnabled *bool `json:"browserEnabled,omitempty"`
 	FilesEnabled   *bool `json:"filesEnabled,omitempty"`
 
 	// ShellEnabled is the programmatic opt-IN for remote shell command execution
@@ -502,7 +503,7 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	// platform.ConfigDir(): that path is invoker-scoped and can diverge between a
 	// system service and an interactive command. Only fields the platform set are
 	// touched; nil pointers leave the persisted value intact.
-	if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.NodePasscode != nil {
+	if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.BrowserEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.NodePasscode != nil {
 		permissionsDir := h.PermissionsDir
 		if permissionsDir == "" {
 			permissionsDir = platform.ConfigDir()
@@ -516,6 +517,9 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 		} else {
 			if config.ConsoleEnabled != nil {
 				perms.Console = *config.ConsoleEnabled
+			}
+			if config.BrowserEnabled != nil {
+				perms.Browser = *config.BrowserEnabled
 			}
 			if config.DesktopEnabled != nil {
 				perms.Desktop = *config.DesktopEnabled
@@ -546,6 +550,9 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 				if config.ConsoleEnabled != nil {
 					result += fmt.Sprintf("\nConsole (terminal) access %s", enabledLabel(*config.ConsoleEnabled))
 				}
+				if config.BrowserEnabled != nil {
+					result += fmt.Sprintf("\nBrowser (isolated co-browse) access %s", enabledLabel(*config.BrowserEnabled))
+				}
 				if config.DesktopEnabled != nil {
 					result += fmt.Sprintf("\nDesktop (screen/VNC) access %s", enabledLabel(*config.DesktopEnabled))
 				}
@@ -565,7 +572,7 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 				// Guardrail: an enabled surface with no passcode fails closed. Surface
 				// that in the job result so an operator who enabled without a passcode
 				// understands why access is still denied.
-				if (perms.Console || perms.Desktop || perms.Files || perms.Shell) && !perms.HasPasscode() {
+				if (perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell) && !perms.HasPasscode() {
 					result += "\nNote: a sensitive surface is enabled but no passcode is set — access stays denied until a passcode is set"
 				}
 			}
