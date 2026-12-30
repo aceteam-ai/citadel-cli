@@ -42,13 +42,15 @@ function Wait-Until($message, [scriptblock]$check) {
   throw $message
 }
 
-function Start-App {
+function Start-App([string[]]$Arguments = @()) {
   # Hosted jobs run as an administrator; model a per-user install owner.
   foreach ($file in $cliPath, $appPath) {
     & icacls.exe $file /setowner (whoami).Trim() | Out-Null
     Assert ($LASTEXITCODE -eq 0) 'could not set CI installer owner'
   }
-  $process = Start-Process -FilePath $appPath -PassThru
+  $start = @{ FilePath = $appPath; PassThru = $true }
+  if ($Arguments.Count) { $start.ArgumentList = $Arguments }
+  $process = Start-Process @start
   Wait-Until 'the app did not start its setup child' {
     Assert (!$process.HasExited) "the app exited with $($process.ExitCode)"
     @(Get-Installed $cliPath | Where-Object {
@@ -57,6 +59,20 @@ function Start-App {
   Wait-Until 'the app opened no WebView2 window' { Test-Path $webData }
   return $process
 }
+
+# The app window by its title. MainWindowHandle is no use here: the
+# single-instance plugin keeps a visible helper window of its own.
+Add-Type -Namespace CitadelTest -Name User32 -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr cls, string title);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+'@
+function Get-AppWindow {
+  $window = [CitadelTest.User32]::FindWindowW([IntPtr]::Zero, 'Citadel')
+  Assert ($window -ne [IntPtr]::Zero) 'the app has no window'
+  return $window
+}
+function Test-Window { [CitadelTest.User32]::IsWindowVisible((Get-AppWindow)) }
 
 & $MakeNsis '-V2' "-DOUTPUT_FILE=$setup" "-DSOURCE_EXE=$(Resolve-Path $Cli)" "-DDESKTOP_EXE=$(Resolve-Path $App)" '-DVERSION=0.0.0' 'windows/installer.nsi'
 Assert ($LASTEXITCODE -eq 0) 'setup build failed'
@@ -76,8 +92,28 @@ $quit = Start-Process -FilePath $appPath -ArgumentList '--quit' -PassThru
 Assert ($quit.WaitForExit(30000) -and $quit.ExitCode -eq 0) 'quit request without a running app failed'
 Assert (!(Test-Path $webData)) 'quit request opened a window'
 
+# The state the tray polls, on a PC with no AceTeam account.
+$state = & $cliPath worker state | ConvertFrom-Json
+Assert ($LASTEXITCODE -eq 0) 'worker state failed'
+Assert (!$state.enrolled -and !$state.worker.running -and !$state.can_resume -and !$state.machine_service) "unexpected worker state: $($state | ConvertTo-Json -Compress)"
+
+# A sign-in start stays in the tray until a second launch opens the window.
+$running = Start-App -Arguments '--hidden'
+Assert (!(Test-Window)) 'a sign-in start opened a window'
+Start-Process -FilePath $appPath -ArgumentList '--hidden' -Wait
+Assert (!(Test-Window)) 'a second sign-in start opened the window'
+Start-Process -FilePath $appPath -Wait
+Wait-Until 'a second launch did not open the window' { Test-Window }
+
+# Closing the window keeps the app and its setup child running in the tray.
+$wmClose = 0x10
+Assert ([CitadelTest.User32]::PostMessageW((Get-AppWindow), $wmClose, [IntPtr]::Zero, [IntPtr]::Zero)) 'the window did not take a close request'
+Wait-Until 'closing did not hide the window' { !(Test-Window) }
+Start-Sleep -Seconds 3
+Assert (!$running.HasExited) 'closing the window ended the app'
+Assert (@(Get-Installed $cliPath | Where-Object { $_.CommandLine -match '--app-hosted' }).Count -eq 1) 'closing the window stopped local setup'
+
 # Installing over a running app closes it and its setup child.
-$running = Start-App
 Assert ((Invoke-Setup $setup) -eq 0) 'setup over the running app failed'
 Assert ($running.HasExited -and $running.ExitCode -eq 0) 'setup did not close the app cleanly'
 Assert ((Get-Installed $cliPath).Count -eq 0) 'setup left the setup child running'
@@ -106,4 +142,39 @@ Invoke-Setup (Join-Path $dir 'Uninstall.exe') | Out-Null
 Wait-Until 'second uninstall did not finish' { !(Test-Path $uninstallKey) }
 Assert ((Get-ItemPropertyValue $runKey 'CitadelDesktop') -eq $other) 'uninstall removed another app Run value'
 Remove-ItemProperty $runKey 'CitadelDesktop'
+
+# Uninstall removes a worker Run value that starts this installation's
+# citadel.exe, whatever its arguments, and keeps one for any other path.
+function Test-WorkerRunValue([string]$Value, [bool]$Owned) {
+  Assert ((Invoke-Setup $setup) -eq 0) "install for worker Run value failed: $Value"
+  New-ItemProperty $runKey -Name 'CitadelWorker' -Value $Value -PropertyType String -Force | Out-Null
+  Invoke-Setup (Join-Path $dir 'Uninstall.exe') | Out-Null
+  Wait-Until "uninstall did not finish for worker Run value: $Value" { !(Test-Path $uninstallKey) }
+  $left = Get-ItemProperty $runKey 'CitadelWorker' -ErrorAction SilentlyContinue
+  if ($Owned) {
+    Assert (!$left) "uninstall left this installation's worker Run value: $Value"
+  } else {
+    Assert ($left -and (Get-ItemPropertyValue $runKey 'CitadelWorker') -eq $Value) "uninstall removed another installation's worker Run value: $Value"
+    Remove-ItemProperty $runKey 'CitadelWorker'
+  }
+}
+$tab = "`t"
+foreach ($value in @(
+    "`"$cliPath`" work --background",
+    "`"$cliPath`" work",
+    "`"$cliPath`"",
+    "  `"$($cliPath.ToUpperInvariant())`"$($tab)work --background",
+    "`"$($cliPath.Replace('\', '/'))`" work --background",
+    "$cliPath work --background")) {
+  Test-WorkerRunValue $value $true
+}
+foreach ($value in @(
+    '"C:\OtherCitadel\citadel.exe" work --background',
+    "`"$($dir)-Other\citadel.exe`" work --background",
+    "`"$($cliPath).old`" work --background",
+    "`"$($cliPath)`"x work --background",
+    "$($cliPath)x work --background",
+    "`"$cliPath work --background")) {
+  Test-WorkerRunValue $value $false
+}
 Write-Host 'Desktop app setup: installed, launched, closed on request and removed.'

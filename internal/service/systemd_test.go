@@ -93,6 +93,7 @@ func TestGenerateUnitFile_SystemMode(t *testing.T) {
 		"WantedBy=multi-user.target",
 		"Restart=on-failure",
 		"NoNewPrivileges=true",
+		"Delegate=yes",
 	}
 	for _, s := range mustContain {
 		if !strings.Contains(content, s) {

@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localchat"
+	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/ui"
 	"github.com/fatih/color"
@@ -32,7 +33,7 @@ var chatCmd = &cobra.Command{
 	Long: `Chat with an AI model served locally on THIS node.
 
 Discovers the inference engine(s) running on this machine (vLLM, Ollama,
-llama.cpp, or Bonsai), lets you pick a model if more than one is available,
+llama.cpp, or Bonsai) and a model started with 'citadel local models start', lets you pick a model if more than one is available,
 and opens an interactive streaming chat against its local API.
 
 Thinking models (e.g. Bonsai) stream their reasoning separately from the
@@ -47,7 +48,7 @@ type /exit (or Ctrl-D) to quit.`,
 }
 
 func init() {
-	chatCmd.Flags().StringVar(&chatEngine, "engine", "", "Pre-select an engine by name (vllm, ollama, llamacpp, bonsai)")
+	chatCmd.Flags().StringVar(&chatEngine, "engine", "", "Pre-select an engine by name (vllm, ollama, llamacpp, bonsai, local-model)")
 	chatCmd.Flags().StringVar(&chatModel, "model", "", "Pre-select a model by id")
 	chatCmd.Flags().IntVar(&chatMaxTokens, "max-tokens", localchat.DefaultMaxTokens, "Max tokens to generate per reply")
 	chatCmd.Flags().BoolVar(&chatNoReason, "no-reasoning", false, "Hide the model's chain-of-thought (thinking models only)")
@@ -63,9 +64,16 @@ func runChat(cmd *cobra.Command, args []string) error {
 	// Discover engines running on this node and flatten to (engine, model) choices.
 	engines := status.DiscoverLocalEngines(ctx)
 	choices := localchat.BuildChoices(engines)
+	host, err := findModelHost()
+	if err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: the local model host was skipped: %v\n", err)
+	} else if host != nil {
+		choices = append(choices, localchat.EngineChoice{Engine: localmodels.HostEngineName, Model: host.Model, Port: host.Port})
+	}
 	if len(choices) == 0 {
 		return errors.New("no inference engine is running on this node.\n" +
-			"Start one first, e.g.: citadel run --service bonsai  (or vllm / ollama / llamacpp)")
+			"Start one first, e.g.: citadel run --service bonsai  (or vllm / ollama / llamacpp)\n" +
+			"On Windows, for a downloaded model: citadel local models start <gguf file>")
 	}
 
 	// Apply optional --engine / --model filters.
@@ -79,7 +87,7 @@ func runChat(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	client, err := localchat.NewClient(choice.Engine, choice.Port, choice.Model)
+	client, err := newChatClient(choice)
 	if err != nil {
 		return fmt.Errorf("resolve engine %q endpoint: %w", choice.Engine, err)
 	}

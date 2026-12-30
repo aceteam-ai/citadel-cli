@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -89,6 +88,11 @@ func init() {
 		"Opt in to host networking for a native Linux Ollama web UI; it shares the host network namespace and can reach other loopback-only services (use citadel-managed Ollama to avoid this)")
 }
 
+// webUIStartupRecoveryTimeout bounds node-startup recovery of an interrupted
+// web UI install. Recovery never pulls at startup; this also covers a docker
+// command that hangs.
+const webUIStartupRecoveryTimeout = 2 * time.Minute
+
 // reconcileInstalledWebUI is best effort during node startup. An app migration
 // failure must not prevent the node from serving its other jobs.
 func reconcileInstalledWebUI(ctx context.Context) {
@@ -101,11 +105,17 @@ func reconcileInstalledWebUI(ctx context.Context) {
 	if _, installed := state.Get("ollama-webui"); !installed {
 		return
 	}
-	if err := apps.RecoverPendingWebUI(ctx, runner, state); err != nil {
+	native := appNativeOllama()
+	recoverCtx, cancel := context.WithTimeout(ctx, webUIStartupRecoveryTimeout)
+	notice, err := apps.RecoverPendingWebUI(recoverCtx, runner, state, apps.PendingRecoveryOptions{Native: native})
+	cancel()
+	if err != nil {
 		Log("web UI recovery: %v", err)
 		return
 	}
-	native := appNativeOllama()
+	if notice != "" {
+		Log("%s", notice)
+	}
 	if notice, err := apps.NativeWebUIStatusNotice(ctx, runner, state, native); err == nil && notice != "" {
 		Log("%s", notice)
 		if installed, _ := state.Get("ollama-webui"); !installed.HostNetwork {
@@ -182,7 +192,15 @@ func reconcileWebUIWithStatus(ctx context.Context, runner apps.CommandRunner, st
 			return fmt.Errorf("could not save web UI status: %w", saveErr)
 		}
 	}
-	state.Set(installed)
+	// The status save used a separate snapshot. Refresh this app and its
+	// save baseline together so a later migration does not see our own status
+	// update as a conflicting writer.
+	if refreshErr := state.RefreshApp("ollama-webui"); refreshErr != nil {
+		if err != nil {
+			return fmt.Errorf("%w; could not refresh web UI status: %v", err, refreshErr)
+		}
+		return fmt.Errorf("could not refresh web UI status: %w", refreshErr)
+	}
 	return err
 }
 
@@ -191,10 +209,17 @@ func reconcileWebUIWithStatus(ctx context.Context, runner apps.CommandRunner, st
 // pending record rather than an unrecorded host-network container.
 func installAppWithRecord(ctx context.Context, runner apps.CommandRunner, state *apps.State, manifest apps.AppManifest, hostPort int, dataDir string, hostNetwork bool) error {
 	name := manifest.Name
-	if name == "ollama-webui" && hostNetwork {
-		manifest = apps.PendingWebUIManifest()
-	}
+	container := apps.ContainerName(name)
 	pending := apps.InstalledApp{Name: name, Image: manifest.Image, HostPort: hostPort, HostNetwork: hostNetwork}
+	if name == "ollama-webui" && hostNetwork {
+		attempt, err := apps.NewPendingAttempt()
+		if err != nil {
+			return err
+		}
+		manifest = apps.PendingWebUIManifest(attempt)
+		pending.Image = manifest.Image
+		pending.PendingAttempt = attempt
+	}
 	if hostNetwork {
 		state.Set(pending)
 		if err := state.Save(); err != nil {
@@ -202,32 +227,54 @@ func installAppWithRecord(ctx context.Context, runner apps.CommandRunner, state 
 			return fmt.Errorf("failed to save pending app state: %w", err)
 		}
 	}
+	dropPending := func(cause error) error {
+		state.Remove(name)
+		if saveErr := state.Save(); saveErr != nil {
+			state.Set(pending)
+			return fmt.Errorf("%w; pending app state could not be removed: %v", cause, saveErr)
+		}
+		return cause
+	}
 	containerID, err := apps.Install(ctx, runner, manifest, hostPort, dataDir)
 	if err != nil {
+		if apps.ContainerNameConflict(err) {
+			// The name was taken before this run, so the container is not ours
+			// and the pending record must not point recovery or uninstall at it.
+			cause := fmt.Errorf("failed to start container: %s", apps.ConflictGuidance(name))
+			if hostNetwork {
+				return dropPending(cause)
+			}
+			return cause
+		}
 		if hostNetwork {
 			// docker run may create the named container before returning an error.
-			// Keep the record whenever a container exists so recovery can inspect it.
-			output, inspectErr := runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}", apps.ContainerName(name))
-			absent := inspectErr != nil && (strings.Contains(strings.ToLower(output), "no such object") ||
-				strings.Contains(strings.ToLower(output), "no such container"))
-			if !absent {
-				return fmt.Errorf("failed to start container: %w; pending app state remains for recovery", err)
+			// Keep the record whenever a container may exist so recovery can inspect it.
+			output, inspectErr := runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}", container)
+			if !apps.ContainerAbsent(output, inspectErr) {
+				return fmt.Errorf("failed to start container: %w; pending app state remains for recovery: run citadel app start %s", err, name)
 			}
-			state.Remove(name)
-			if saveErr := state.Save(); saveErr != nil {
-				state.Set(pending)
-				return fmt.Errorf("failed to start container: %w; pending app state could not be removed: %v", err, saveErr)
-			}
+			return dropPending(fmt.Errorf("failed to start container: %w", err))
 		}
 		return fmt.Errorf("failed to start container: %w", err)
 	}
 	pending.ContainerID = containerID
 	state.Set(pending)
 	if err := state.Save(); err != nil {
+		if !hostNetwork {
+			// Nothing for this app reached disk, so there is no pending record:
+			// the only leftover can be the container itself.
+			state.Remove(name)
+			if output, removeErr := runner.Run(ctx, "docker", "rm", "-f", container); removeErr != nil && !apps.ContainerAbsent(output, removeErr) {
+				return fmt.Errorf("failed to save app state: %w; container %s is running but not recorded in app state and could not be removed (%v); "+
+					"remove it with: docker rm -f %s, then run citadel app install %s again (app data is kept)", err, container, removeErr, container, name)
+			}
+			return fmt.Errorf("failed to save app state: %w; the new container was removed, run citadel app install %s again", err, name)
+		}
 		pending.ContainerID = ""
 		state.Set(pending)
-		if _, removeErr := runner.Run(ctx, "docker", "rm", "-f", apps.ContainerName(name)); removeErr != nil {
-			return fmt.Errorf("failed to save app state: %w; container removal failed: %v; pending record remains", err, removeErr)
+		if _, removeErr := runner.Run(ctx, "docker", "rm", "-f", container); removeErr != nil {
+			return fmt.Errorf("failed to save app state: %w; container removal failed: %v; pending record remains and container %s carries this install's label, "+
+				"so citadel app start %s adopts it", err, removeErr, container, name)
 		}
 		state.Remove(name)
 		if cleanupErr := state.Save(); cleanupErr != nil {
@@ -321,8 +368,12 @@ func runAppInstall(cmd *cobra.Command, args []string) error {
 	if existing, installed := state.Get(appName); installed {
 		if appName == "ollama-webui" {
 			if existing.ContainerID == "" {
-				if err := apps.RecoverPendingWebUI(ctx, runner, state); err != nil {
+				notice, err := apps.RecoverPendingWebUI(ctx, runner, state, apps.PendingRecoveryOptions{Native: nativeWebUI, AllowPull: true})
+				if err != nil {
 					return err
+				}
+				if notice != "" {
+					fmt.Println(notice)
 				}
 				existing, _ = state.Get(appName)
 			}
@@ -550,8 +601,12 @@ func runAppStart(cmd *cobra.Command, args []string) error {
 	}
 	recovered := appName == "ollama-webui" && installed.ContainerID == ""
 	if recovered {
-		if err := apps.RecoverPendingWebUI(ctx, runner, state); err != nil {
+		notice, err := apps.RecoverPendingWebUI(ctx, runner, state, apps.PendingRecoveryOptions{Native: nativeWebUI, AllowPull: true})
+		if err != nil {
 			return err
+		}
+		if notice != "" {
+			fmt.Println(notice)
 		}
 	}
 

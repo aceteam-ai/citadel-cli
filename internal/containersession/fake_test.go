@@ -161,6 +161,19 @@ func (f *fakeEngine) exec(cmd *exec.Cmd) ([]byte, error) {
 			return notFound("volume")
 		}
 		return nil, nil
+	case args[0] == "volume" && args[1] == "rm":
+		if _, ok := f.volumes[args[2]]; !ok {
+			return notFound("volume")
+		}
+		for _, c := range f.containers {
+			for _, m := range c.mounts {
+				if m.kind == "volume" && m.source == args[2] {
+					return []byte("volume is in use"), errors.New("exit status 1")
+				}
+			}
+		}
+		delete(f.volumes, args[2])
+		return nil, nil
 	case args[0] == "volume" && args[1] == "create":
 		f.volumes[args[len(args)-1]] = labelsOf(args)
 		return nil, nil

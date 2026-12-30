@@ -624,25 +624,36 @@ var ErrEffectNoViewer = errors.New("held effect decision requires an attached vi
 // ViewerHeldEffects returns a separate preview only while the current session
 // has an attached viewer and a healthy guard. SessionStatus and audit never
 // call this method and retain their origin-only held summaries.
-func (m *CobrowseSessionManager) ViewerHeldEffects(sessionID string) ([]effectguard.ViewerHeldRequest, bool) {
+func (m *CobrowseSessionManager) ViewerHeldEffects(sessionID string) (out []effectguard.ViewerHeldRequest, ok bool) {
+	ok = m.withViewerHeldTable(sessionID, func(t *effectguard.HeldTable, generation uint64) {
+		out = t.ViewerList(time.Now(), generation)
+	})
+	return out, ok
+}
+
+// withViewerHeldTable is the one gate for everything the viewer is shown about
+// held requests. It runs read under the session lock, and only while a viewer
+// is attached, the browser is running and the guard is armed with no gap.
+func (m *CobrowseSessionManager) withViewerHeldTable(sessionID string, read func(*effectguard.HeldTable, uint64)) bool {
 	m.mu.Lock()
 	s := m.sessions[sessionID]
 	m.mu.Unlock()
 	if s == nil {
-		return nil, false
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	w := s.effectWatcher
 	if s.state != SessionAttached || s.proc == nil || s.effectGap || s.explicitHandoff || w == nil || w.closed.Load() || !w.armed.Load() {
-		return nil, false
+		return false
 	}
 	select {
 	case <-s.proc.exited:
-		return nil, false
+		return false
 	default:
 	}
-	return w.table.ViewerList(time.Now(), s.generation), true
+	read(w.table, s.generation)
+	return true
 }
 
 // HumanDecideEffect resolves a browser-paused request from the viewer stream.
@@ -712,6 +723,19 @@ func (m *CobrowseSessionManager) decideEffect(sessionID, effectID string, allow,
 		return errEffectWatcherUnavailable
 	}
 	return nil
+}
+
+// HeldEffectApprovals returns the viewer-only presentation (path with query,
+// field values with credentials masked, all bounded) of the session's live
+// held requests. It answers only through
+// withViewerHeldTable, the gate ViewerHeldEffects uses, and its only caller is the viewer stream adapter
+// (TestOnlyTheViewerStreamReadsEffectApprovals). The result must not be
+// logged, audited or stored; session status keeps the origin-only summary.
+func (m *CobrowseSessionManager) HeldEffectApprovals(sessionID string) (out []effectguard.Approval, ok bool) {
+	ok = m.withViewerHeldTable(sessionID, func(t *effectguard.HeldTable, generation uint64) {
+		out = t.Approvals(time.Now(), generation)
+	})
+	return out, ok
 }
 
 // EffectDecisionFailureReason maps a HumanDecideEffect error to a fixed code

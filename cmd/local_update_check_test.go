@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -60,7 +61,7 @@ func TestLocalSignedUpdateCheckDailyAndOff(t *testing.T) {
 		t.Fatalf("disabled check = %v, calls %d", err, checker.checks)
 	}
 	state, _ = readLocalUpdateState()
-	if state.LastSeenVersion != "" || localUpdateStatePath() != filepath.Join(localStateDir(), "update-check.json") {
+	if state.LastSeenVersion != "" || localUpdateStatePath() != filepath.Join(localStateDir(), "updates", "update-check.json") {
 		t.Fatalf("disabled state = %+v", state)
 	}
 	if err := setLocalUpdateEnabled(true); err != nil {
@@ -90,5 +91,38 @@ func TestLocalSignedUpdateRefusesUnverifiedOrCorruptState(t *testing.T) {
 	}
 	if err := checkLocalSignedUpdate(context.Background(), checker, now.Add(48*time.Hour)); err == nil || checker.checks != 1 {
 		t.Fatalf("corrupt state caused network call: %v, calls %d", err, checker.checks)
+	}
+}
+
+func TestLocalUpdateStateUsesPrivateChildOfSharedParent(t *testing.T) {
+	localUpdateFixture(t)
+	if err := os.MkdirAll(localStateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(localStateDir(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := setLocalUpdateEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := platform.ValidatePrivateDir(localUpdateStateDir()); err != nil {
+		t.Fatalf("update state directory is not private: %v", err)
+	}
+	if state, err := readLocalUpdateState(); err != nil || state.Enabled {
+		t.Fatalf("off preference was lost: %+v, %v", state, err)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.Remove(localUpdateStatePath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(localUpdateStateDir(), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readLocalUpdateState(); err == nil {
+		t.Fatal("untrusted state directory silently restored the default")
 	}
 }

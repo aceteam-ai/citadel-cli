@@ -102,7 +102,7 @@ func (cc *ControlCenter) showPasscodeModal() {
 		buttons = append(buttons, "Rotate", "Clear")
 	} else {
 		statusLine = "[red::b]Not set[-:-:-]"
-		body = "No node passcode is set. Console, Desktop, Files, and Shell fail\n" +
+		body = "No node passcode is set. Console, Desktop, Browser, Files, and Shell fail\n" +
 			"CLOSED (access denied) even when enabled, until you set one here."
 		buttons = append(buttons, "Set")
 	}
@@ -217,8 +217,8 @@ func (cc *ControlCenter) showPasscodeInputModal(rotate bool) {
 			verb = "updated"
 		}
 		cc.AddActivity("success", fmt.Sprintf("Node passcode %s.", verb))
-		if !(perms.Console || perms.Desktop || perms.Files || perms.Shell) {
-			cc.AddActivity("info", "Console, Desktop, Files, and Shell are all currently disabled, so this passcode has nothing to gate yet.")
+		if !(perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell) {
+			cc.AddActivity("info", "Console, Desktop, Browser, Files, and Shell are all currently disabled, so this passcode has nothing to gate yet.")
 		}
 	}
 
@@ -266,7 +266,7 @@ func (cc *ControlCenter) showPasscodeClearConfirmModal() {
 
 	modal := tview.NewModal().
 		SetText("[red::b]Clear node passcode?[-:-:-]\n\n" +
-			"Console, Desktop, Files, and Shell (if enabled) will fail\n" +
+			"Console, Desktop, Browser, Files, and Shell (if enabled) will fail\n" +
 			"closed immediately (no worker restart needed) until a new\n" +
 			"passcode is set.\n\nAre you sure?").
 		AddButtons([]string{"Cancel", "Clear"}).
@@ -298,7 +298,7 @@ func (cc *ControlCenter) showPasscodeClearConfirmModal() {
 // VerifyPasscode exactly like Console/Desktop/Files, so the warned set must
 // match the actually-gated set.
 func passcodeClearNeedsWarning(perms *config.Permissions) bool {
-	return perms.Console || perms.Desktop || perms.Files || perms.Shell
+	return perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell
 }
 
 // builtinServicesActionDesc renders the Actions-panel description for the
@@ -338,7 +338,7 @@ func (cc *ControlCenter) doClearNodePasscode() {
 	}
 	cc.AddActivity("success", "Node passcode cleared.")
 	if passcodeClearNeedsWarning(perms) {
-		cc.AddActivity("warning", "Console, Desktop, Files, and/or Shell are enabled; they now fail closed (access denied) until a new passcode is set.")
+		cc.AddActivity("warning", "Console, Desktop, Browser, Files, and/or Shell are enabled; they now fail closed (access denied) until a new passcode is set.")
 	}
 	cc.updatePaneFocus()
 }

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/egresspolicy"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/redact"
 )
@@ -74,6 +75,15 @@ type HTTPProxyHandler struct {
 	// localPorts overrides defaultHTTPProxyLocalPorts. Test seam only; the
 	// zero value uses the default.
 	localPorts map[int]bool
+	// publicOnly overrides the node's public-only source. Test seam only; nil
+	// reads the node source (see SetNodePublicOnlySource).
+	publicOnly func() bool
+}
+
+// publicOnlyNow returns the public-only policy for this job, or nil when the
+// node setting is off.
+func (h *HTTPProxyHandler) publicOnlyNow() *egresspolicy.Policy {
+	return publicOnlyFor(h.publicOnly)
 }
 
 func (h *HTTPProxyHandler) allowedLocalPorts() map[int]bool {
@@ -108,8 +118,10 @@ func httpProxyDestinationAllowed(ip netip.Addr, port int, localPorts map[int]boo
 // guardedDialControl runs after name resolution, immediately before each
 // connect, with the exact address being dialed. Checking here pins the check
 // to the dialed IP, so a DNS answer that changes between a pre-check and the
-// connect (rebinding) cannot slip past it.
-func guardedDialControl(localPorts map[int]bool, own ownAddrSet) func(network, address string, _ syscall.RawConn) error {
+// connect (rebinding) cannot slip past it. A non-nil publicOnly is checked
+// first, so neither an allowlisted local port nor a private or mesh address
+// is reachable while the node is public-only.
+func guardedDialControl(localPorts map[int]bool, own ownAddrSet, publicOnly *egresspolicy.Policy) func(network, address string, _ syscall.RawConn) error {
 	return func(network, address string, _ syscall.RawConn) error {
 		host, portStr, err := net.SplitHostPort(address)
 		if err != nil {
@@ -122,6 +134,9 @@ func guardedDialControl(localPorts map[int]bool, own ownAddrSet) func(network, a
 		port, err := strconv.Atoi(portStr)
 		if err != nil {
 			return fmt.Errorf("%w: unparseable port %q", errHTTPProxyDestinationBlocked, portStr)
+		}
+		if publicOnlyRefuses(publicOnly, ip) {
+			return fmt.Errorf("%w: public-only node", errHTTPProxyDestinationBlocked)
 		}
 		if !httpProxyDestinationAllowed(ip, port, localPorts, own) {
 			return fmt.Errorf("%w: %s port %d", errHTTPProxyDestinationBlocked, ip.Unmap(), port)
@@ -138,7 +153,7 @@ func guardedDialControl(localPorts map[int]bool, own ownAddrSet) func(network, a
 // determined, no client is built and the job is refused (fail closed).
 // timeout bounds the whole request and the wait for response headers; a
 // non-positive value (which net/http reads as unbounded) uses the default.
-func newGuardedHTTPClient(localPorts map[int]bool, timeout time.Duration) (*http.Client, error) {
+func newGuardedHTTPClient(localPorts map[int]bool, timeout time.Duration, publicOnly *egresspolicy.Policy) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = httpProxyDefaultTimeout
 	}
@@ -146,7 +161,7 @@ func newGuardedHTTPClient(localPorts map[int]bool, timeout time.Duration) (*http
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errHTTPProxyDestinationBlocked, err)
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: guardedDialControl(localPorts, own)}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: guardedDialControl(localPorts, own, publicOnly)}
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           dialer.DialContext,
@@ -242,7 +257,7 @@ func (h *HTTPProxyHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	client, err := newGuardedHTTPClient(h.allowedLocalPorts(), httpProxyTimeout(job))
+	client, err := newGuardedHTTPClient(h.allowedLocalPorts(), httpProxyTimeout(job), h.publicOnlyNow())
 	if err != nil {
 		return nil, fmt.Errorf("request refused: %w", err)
 	}

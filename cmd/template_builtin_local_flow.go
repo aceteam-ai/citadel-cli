@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -77,9 +78,12 @@ const (
 	localFlowContainerUser = "65532:65532"
 	localFlowCPUs          = "1"
 	localFlowMemory        = "1g"
-	localFlowPids          = 256
-	localFlowRunsTmpfs     = "type=tmpfs,target=/runs,tmpfs-size=67108864,tmpfs-mode=1777"
-	localFlowTmpTmpfs      = "type=tmpfs,target=/tmp,tmpfs-size=16777216,tmpfs-mode=1777"
+	// localFlowMemorySwap equals localFlowMemory, so the container gets no
+	// swap beyond its memory limit.
+	localFlowMemorySwap = localFlowMemory
+	localFlowPids       = 256
+	localFlowRunsTmpfs  = "type=tmpfs,target=/runs,tmpfs-size=67108864,tmpfs-mode=1777"
+	localFlowTmpTmpfs   = "type=tmpfs,target=/tmp,tmpfs-size=16777216,tmpfs-mode=1777"
 )
 
 // localFlowPinnedImage is the digest-pinned engine image (repository@sha256:...).
@@ -155,8 +159,11 @@ var localFlowPinnedContentHash = func() string {
 type localFlowDeps struct {
 	image   string
 	runtime func() catalog.ContainerRuntime
-	// preflightLimits proves cpu/memory/pids limits are enforceable.
-	preflightLimits func(rt catalog.ContainerRuntime) error
+	// preflightLimits proves cpu/memory/swap/pids limits are enforceable.
+	preflightLimits func(ctx context.Context, rt catalog.ContainerRuntime) error
+	// nodeOrg is the organization this node is configured for. A run whose
+	// stream names another organization is refused.
+	nodeOrg func() string
 	// stateDir is the run-id ledger directory (node config dir, not workspace).
 	stateDir func() (string, error)
 	// exec runs one engine command with optional stdin, capturing at most
@@ -180,9 +187,10 @@ func liveLocalFlowDeps() localFlowDeps {
 	return localFlowDeps{
 		image:   localFlowPinnedImage,
 		runtime: catalog.SelectContainerRuntime,
-		preflightLimits: func(rt catalog.ContainerRuntime) error {
-			return rt.PreflightLimitControllers("cpu", "memory", "pids")
+		preflightLimits: func(ctx context.Context, rt catalog.ContainerRuntime) error {
+			return preflightLocalFlowLimits(ctx, rt, execLocalFlowCommand)
 		},
+		nodeOrg: nodeJobOrgID,
 		stateDir: func() (string, error) {
 			dir := network.GetNodeConfigDir()
 			if strings.TrimSpace(dir) == "" {
@@ -324,7 +332,8 @@ func runLocalFlowBuiltin(ctx context.Context, bind templateRunBinding, params js
 }
 
 // admitLocalFlowRun performs every refusal. Nothing it calls starts a
-// container or writes node state; the returned plan's claimRun writes the
+// container. Its only node write is creating the run ledger directory when it
+// is missing (localFlowRunSeen); the returned plan's claimRun writes the
 // ledger entry.
 func admitLocalFlowRun(ctx context.Context, bind templateRunBinding, params json.RawMessage, inputs []string, deps localFlowDeps) (*localFlowPlan, error) {
 	if bind.TemplateKey != localFlowTemplateKey || bind.TemplateVersion != localFlowTemplateVersion || bind.ContentHash != localFlowPinnedContentHash {
@@ -335,6 +344,18 @@ func admitLocalFlowRun(ctx context.Context, bind templateRunBinding, params json
 	}
 	if bind.NodeID == "" || bind.JobID == "" || bind.OrgID == "" {
 		return nil, localFlowRefuse("node, job and organization identity are required")
+	}
+	// The stream's organization must also be the one this node is configured
+	// for, as lane inventory requires: a stream name alone is not enrollment.
+	nodeOrg := ""
+	if deps.nodeOrg != nil {
+		nodeOrg = deps.nodeOrg()
+	}
+	if nodeOrg == "" {
+		return nil, localFlowRefuse("this node has no configured organization")
+	}
+	if nodeOrg != bind.OrgID {
+		return nil, localFlowRefuse("the stream's organization is not this node's configured organization")
 	}
 	m, err := decodeBuiltinParams(params, localFlowParamKeys...)
 	if err != nil {
@@ -409,7 +430,7 @@ func admitLocalFlowRun(ctx context.Context, bind templateRunBinding, params json
 	if err := localFlowImagePresent(ctx, rt, deps); err != nil {
 		return nil, err
 	}
-	if err := deps.preflightLimits(rt); err != nil {
+	if err := deps.preflightLimits(ctx, rt); err != nil {
 		return nil, localFlowRefuse("container limits cannot be enforced: %v", err)
 	}
 
@@ -534,7 +555,7 @@ func buildLocalFlowRequest(graphCanon, inputCanon []byte, digest, runID string) 
 func localFlowImagePresent(ctx context.Context, rt catalog.ContainerRuntime, deps localFlowDeps) error {
 	inspectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := rt.EngineCommandContext(inspectCtx, "image", "inspect", "--format", "{{.Id}}", deps.image)
+	cmd := localFlowEngineCommand(inspectCtx, rt, "image", "inspect", "--format", "{{.Id}}", deps.image)
 	out, _, err := deps.exec(cmd, nil, 4096)
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
 		return localFlowRefuse("the local Flow engine is unavailable: the pinned image is not present on this node")
@@ -550,7 +571,7 @@ func buildLocalFlowRunArgs(plan *localFlowPlan, image, name string) ([]string, e
 	if plan.binding.Network != localFlowNetwork {
 		return nil, fmt.Errorf("local-flow-run: unsupported network %q", plan.binding.Network)
 	}
-	return []string{
+	args := []string{
 		"run", "--rm", "-i",
 		"--name", name,
 		"--pull", "never",
@@ -561,14 +582,113 @@ func buildLocalFlowRunArgs(plan *localFlowPlan, image, name string) ([]string, e
 		"--user", localFlowContainerUser,
 		"--cpus", localFlowCPUs,
 		"--memory", localFlowMemory,
+		"--memory-swap", localFlowMemorySwap,
 		"--pids-limit", strconv.Itoa(localFlowPids),
 		"--mount", localFlowRunsTmpfs,
 		"--mount", localFlowTmpTmpfs,
 		"-e", "CITADEL_LOCAL_RUNS_DIR=/runs",
 		"-e", "CITADEL_LOCAL_GATEWAY_PORT=" + strconv.Itoa(localFlowUnusedGatewayPort),
 		"-e", "CITADEL_LOCAL_MODELS=[]",
-		image,
-	}, nil
+	}
+	switch plan.runtime.EngineBin {
+	case "podman":
+		// Podman copies the CLI's proxy variables into the container by default.
+		args = append(args, "--http-proxy=false")
+	case "docker":
+		// The docker CLI fills every proxy variable not already set from its
+		// config.json. Setting each one empty leaves nothing for it to inject.
+		for _, key := range localFlowProxyEnvKeys {
+			args = append(args, "-e", key+"=")
+		}
+	default:
+		return nil, fmt.Errorf("local-flow-run: unsupported container runtime %q", plan.runtime.EngineBin)
+	}
+	return append(args, image), nil
+}
+
+// localFlowProxyEnvKeys are the variables the docker CLI fills from its
+// config.json proxies (configfile.ParseProxyConfig).
+var localFlowProxyEnvKeys = []string{
+	"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
+	"FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy",
+}
+
+// localFlowEngineEnvKeys are the only worker variables the engine CLI keeps:
+// what docker and podman need to find their daemon, socket, config and
+// rootless runtime dir. Proxy variables, which may carry credentials, and
+// everything else in the worker environment are dropped.
+var localFlowEngineEnvKeys = map[string]struct{}{
+	"PATH": {}, "HOME": {}, "USER": {}, "LOGNAME": {}, "TMPDIR": {},
+	"XDG_RUNTIME_DIR": {}, "XDG_CONFIG_HOME": {}, "XDG_DATA_HOME": {}, "DBUS_SESSION_BUS_ADDRESS": {},
+	"DOCKER_HOST": {}, "DOCKER_CONTEXT": {}, "DOCKER_CONFIG": {}, "DOCKER_CERT_PATH": {}, "DOCKER_TLS_VERIFY": {},
+	"CONTAINER_HOST": {}, "CONTAINER_CONNECTION": {}, "CONTAINERS_CONF": {},
+	"CONTAINERS_STORAGE_CONF": {}, "CONTAINERS_REGISTRIES_CONF": {},
+}
+
+// localFlowEngineEnv filters environ down to localFlowEngineEnvKeys.
+func localFlowEngineEnv(environ []string) []string {
+	env := make([]string, 0, len(localFlowEngineEnvKeys))
+	for _, kv := range environ {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, keep := localFlowEngineEnvKeys[key]; keep {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// localFlowEngineCommand is how this builtin builds every engine CLI command:
+// it always runs with the minimal localFlowEngineEnv.
+func localFlowEngineCommand(ctx context.Context, rt catalog.ContainerRuntime, args ...string) *exec.Cmd {
+	cmd := rt.EngineCommandContext(ctx, args...)
+	cmd.Env = localFlowEngineEnv(os.Environ())
+	return cmd
+}
+
+// preflightLocalFlowLimits proves the run's cpu, memory, swap and pids limits
+// will be enforced. Rootless podman needs the controllers delegated. Docker
+// accepts the flags on a daemon that cannot enforce them and only warns, so
+// its own report of what the daemon enforces decides. Rootful podman owns
+// every controller.
+func preflightLocalFlowLimits(ctx context.Context, rt catalog.ContainerRuntime, run func(*exec.Cmd, []byte, int) ([]byte, bool, error)) error {
+	if err := rt.PreflightLimitControllers("cpu", "memory", "pids"); err != nil {
+		return err
+	}
+	if rt.EngineBin != "docker" {
+		return nil
+	}
+	infoCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, overflow, err := run(localFlowEngineCommand(infoCtx, rt, "info", "--format",
+		"{{json .MemoryLimit}} {{json .SwapLimit}} {{json .CPUCfsQuota}} {{json .PidsLimit}}"), nil, 4096)
+	if err != nil || overflow {
+		return fmt.Errorf("docker did not report which cgroup limits it enforces")
+	}
+	return checkDockerLimitSupport(string(out))
+}
+
+// checkDockerLimitSupport reads docker info's MemoryLimit, SwapLimit,
+// CPUCfsQuota and PidsLimit, in that order. Anything but four "true" values
+// is a refusal.
+func checkDockerLimitSupport(out string) error {
+	names := []string{"memory", "swap", "cpu quota", "pids"}
+	fields := strings.Fields(out)
+	if len(fields) != len(names) {
+		return fmt.Errorf("docker reported an unreadable cgroup limit line")
+	}
+	var missing []string
+	for i, f := range fields {
+		if f != "true" {
+			missing = append(missing, names[i])
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("docker cannot enforce the %s limit", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func runLocalFlowContainer(ctx context.Context, plan *localFlowPlan, deps localFlowDeps) ([]byte, error) {
@@ -584,9 +704,10 @@ func runLocalFlowContainer(ctx context.Context, plan *localFlowPlan, deps localF
 		_ = clearLocalFlowContainer(plan.ledger, name)
 		return nil, err
 	}
-	// The engine CLI keeps the worker environment (rootless Podman needs its
-	// runtime dir); the container itself receives only the three -e values.
-	cmd := plan.runtime.EngineCommandContext(ctx, args...)
+	// The engine CLI runs with the minimal localFlowEngineEnv (rootless Podman
+	// still finds its runtime dir); the container receives only the three
+	// CITADEL_LOCAL_ values, plus empty proxy variables on docker.
+	cmd := localFlowEngineCommand(ctx, plan.runtime, args...)
 	cmd.WaitDelay = 5 * time.Second
 	stdout, overflow, runErr := deps.exec(cmd, plan.request, localFlowMaxStdoutBytes)
 	if runErr != nil || ctx.Err() != nil {
@@ -625,14 +746,14 @@ func runLocalFlowContainer(ctx context.Context, plan *localFlowPlan, deps localF
 func removeLocalFlowContainer(rt catalog.ContainerRuntime, name string, deps localFlowDeps) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, _, err := deps.exec(rt.EngineCommandContext(ctx, "rm", "-f", name), nil, 4096)
+	_, _, err := deps.exec(localFlowEngineCommand(ctx, rt, "rm", "-f", name), nil, 4096)
 	if err == nil {
 		return nil
 	}
 	// --rm can remove the container before the engine client reports failure.
 	// A successful inventory that lacks this exact name proves cleanup; an
 	// unavailable engine or truncated inventory leaves the debt in place.
-	listed, overflow, listErr := deps.exec(rt.EngineCommandContext(ctx, "ps", "-a", "--format", "{{.Names}}"), nil, 256*1024)
+	listed, overflow, listErr := deps.exec(localFlowEngineCommand(ctx, rt, "ps", "-a", "--format", "{{.Names}}"), nil, 256*1024)
 	if listErr == nil && !overflow {
 		found := false
 		for _, candidate := range strings.Split(string(listed), "\n") {
@@ -669,8 +790,53 @@ func recordLocalFlowContainer(dir, name string, rt catalog.ContainerRuntime) err
 	if err != nil {
 		return err
 	}
-	_, writeErr := io.WriteString(f, rt.EngineBin+"\n")
+	_, writeErr := io.WriteString(f, formatLocalFlowCleanupMarker(rt.EngineBin, localFlowEUID()))
 	return errors.Join(writeErr, f.Sync(), f.Close(), syncLocalFlowRunDir(dir))
+}
+
+// localFlowEUID is the effective uid recorded in a cleanup marker. Root and
+// user workers share the node config dir but not a container store, so only
+// a worker with the same euid can prove the recorded container is gone.
+var localFlowEUID = os.Geteuid
+
+// localFlowMarkerMaxBytes bounds a cleanup marker ("podman\nuid=<uid>\n").
+const localFlowMarkerMaxBytes = 64
+
+func formatLocalFlowCleanupMarker(engine string, euid int) string {
+	return engine + "\nuid=" + strconv.Itoa(euid) + "\n"
+}
+
+// parseLocalFlowCleanupMarker accepts exactly what
+// formatLocalFlowCleanupMarker writes.
+func parseLocalFlowCleanupMarker(data []byte) (engine string, euid int, err error) {
+	lines := strings.Split(string(data), "\n")
+	if len(lines) != 3 || lines[2] != "" {
+		return "", 0, fmt.Errorf("malformed cleanup marker")
+	}
+	engine = lines[0]
+	if engine != "docker" && engine != "podman" {
+		return "", 0, fmt.Errorf("cleanup marker names an unsupported runtime")
+	}
+	uid, ok := strings.CutPrefix(lines[1], "uid=")
+	if !ok {
+		return "", 0, fmt.Errorf("cleanup marker records no worker uid")
+	}
+	euid, err = strconv.Atoi(uid)
+	if err != nil || euid < 0 || strconv.Itoa(euid) != uid {
+		return "", 0, fmt.Errorf("cleanup marker records a malformed worker uid")
+	}
+	return engine, euid, nil
+}
+
+// localFlowCleanupRecovery is the manual recovery every marker refusal names.
+// A marker never expires on its own: it is the only record that a container
+// may still exist.
+const localFlowCleanupRecovery = "to recover, remove the container with the engine and account that started it " +
+	"(docker or podman rm -f <container>), confirm it is gone, then delete the marker file; " +
+	"citadel doctor lists pending markers"
+
+func localFlowCleanupError(path, name string, err error) error {
+	return fmt.Errorf("cleanup marker %s for container %s: %w (%s)", path, name, err, localFlowCleanupRecovery)
 }
 
 func clearLocalFlowContainer(dir, name string) error {
@@ -693,39 +859,86 @@ func reconcileLocalFlowContainers(plan *localFlowPlan, deps localFlowDeps) error
 		if !strings.HasPrefix(entry.Name(), ".cleanup-") {
 			continue
 		}
+		path := filepath.Join(plan.ledger, entry.Name())
 		name := strings.TrimPrefix(entry.Name(), ".cleanup-")
 		if !entry.Type().IsRegular() || !localFlowContainerNamePattern.MatchString(name) {
-			return fmt.Errorf("invalid cleanup marker")
+			return localFlowCleanupError(path, name, fmt.Errorf("invalid cleanup marker"))
 		}
 		info, err := entry.Info()
 		if err != nil {
-			return err
+			return localFlowCleanupError(path, name, err)
 		}
-		if info.Size() > 16 {
-			return fmt.Errorf("invalid cleanup marker runtime")
+		if info.Size() > localFlowMarkerMaxBytes {
+			return localFlowCleanupError(path, name, fmt.Errorf("malformed cleanup marker"))
 		}
-		marker, err := os.ReadFile(filepath.Join(plan.ledger, entry.Name()))
+		marker, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			return localFlowCleanupError(path, name, err)
 		}
-		engine := strings.TrimSpace(string(marker))
-		if engine != "docker" && engine != "podman" {
-			return fmt.Errorf("invalid cleanup marker runtime")
+		engine, euid, err := parseLocalFlowCleanupMarker(marker)
+		if err != nil {
+			return localFlowCleanupError(path, name, err)
+		}
+		if own := localFlowEUID(); euid != own {
+			// Another account's container store: a container absent from this
+			// worker's store proves nothing about the one that account started.
+			return localFlowCleanupError(path, name, fmt.Errorf("written by a worker running as uid %d; this worker runs as uid %d", euid, own))
 		}
 		if err := removeLocalFlowContainer(catalog.ContainerRuntime{EngineBin: engine, Bin: engine}, name, deps); err != nil {
-			return err
+			return localFlowCleanupError(path, name, err)
 		}
 		if err := clearLocalFlowContainer(plan.ledger, name); err != nil {
-			return err
+			return localFlowCleanupError(path, name, err)
 		}
 	}
 	return nil
 }
 
+// localFlowCleanupDoctorWarnings lists the pending cleanup markers in dir for
+// citadel doctor. It only reads: clearing a marker is the worker's or the
+// operator's job (localFlowCleanupRecovery).
+func localFlowCleanupDoctorWarnings(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return []string{fmt.Sprintf("local-flow-run ledger %s is unreadable: %v", dir, err)}
+	}
+	var warnings []string
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".cleanup-") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		detail := "unreadable"
+		if info, err := entry.Info(); err == nil && entry.Type().IsRegular() && info.Size() <= localFlowMarkerMaxBytes {
+			if data, err := os.ReadFile(path); err == nil {
+				if engine, euid, err := parseLocalFlowCleanupMarker(data); err == nil {
+					detail = fmt.Sprintf("%s, worker uid %d", engine, euid)
+				} else {
+					detail = err.Error()
+				}
+			}
+		}
+		warnings = append(warnings, fmt.Sprintf("local-flow-run refuses new runs until cleanup marker %s (%s) is cleared; %s",
+			path, detail, localFlowCleanupRecovery))
+	}
+	return warnings
+}
+
+// localFlowCleanupSupported is false where no local Flow run can start (the
+// ledger lock is unavailable on Windows), so there is nothing to sweep and the
+// reconciler must not report the lock error every minute.
+var localFlowCleanupSupported = runtime.GOOS != "windows"
+
 // sweepLocalFlowContainers runs independently of job admission. The caller
 // uses it once at worker startup and on a timer so a failed forced removal is
 // retried even when no later local Flow job arrives.
 func sweepLocalFlowContainers(deps localFlowDeps) error {
+	if !localFlowCleanupSupported {
+		return nil
+	}
 	dir, err := deps.stateDir()
 	if err != nil {
 		return err
@@ -744,6 +957,9 @@ func sweepLocalFlowContainers(deps localFlowDeps) error {
 }
 
 func runLocalFlowCleanupReconciler(ctx context.Context, deps localFlowDeps, interval time.Duration, report func(error)) {
+	if !localFlowCleanupSupported {
+		return
+	}
 	tick := func() {
 		if err := sweepLocalFlowContainers(deps); err != nil {
 			report(err)

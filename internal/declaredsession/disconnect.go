@@ -9,7 +9,7 @@ import (
 // holder-authored classifications may cross the attachment boundary.
 func attachmentDisconnectReason(reason string) string {
 	switch reason {
-	case "slow_viewer", "protocol_error", "controller_required", "busy", "holder_stopped":
+	case "slow_viewer", "protocol_error", "controller_required", "busy", "holder_stopped", "attach_denied":
 		return reason
 	default:
 		return "protocol_error"

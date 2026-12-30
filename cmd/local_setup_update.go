@@ -12,10 +12,13 @@ const setupUpdateStep = "Keep up to date"
 
 type setupUpdateDeps struct {
 	state            func() (*update.State, error)
+	workerState      func() (*update.State, error)
 	capability       func() update.SelfUpdateCapability
 	workerCapability func() update.SelfUpdateCapability
 	enable           func() (bool, error)
 	disable          func() error
+	workerChooseOn   func() error
+	workerChooseOff  func() error
 	// chooseOn controls local checks. enable retains the worker's separate
 	// update preference until the two switches can be unified.
 	chooseOn func() error
@@ -24,10 +27,13 @@ type setupUpdateDeps struct {
 func productionSetupUpdateDeps() *setupUpdateDeps {
 	return &setupUpdateDeps{
 		state: localUpdateStateForSetup, capability: localUpdateCapability,
+		workerState:      update.LoadState,
 		workerCapability: update.InspectSelfUpdateCapability,
 		enable:           update.EnableAutoUpdateForSetup,
 		disable:          func() error { return setLocalUpdateEnabled(false) },
 		chooseOn:         func() error { return setLocalUpdateEnabled(true) },
+		workerChooseOn:   func() error { return update.SetAutoUpdate(true) },
+		workerChooseOff:  func() error { return update.SetAutoUpdate(false) },
 	}
 }
 
@@ -42,6 +48,20 @@ func (d *setupUpdateDeps) view() localviewer.SetupUpdateState {
 		message = "Citadel checks for signed updates once a day while setup is open."
 	}
 	return localviewer.SetupUpdateState{Available: true, Enabled: st.AutoUpdate, Message: message, UpdateAvailable: st.AvailableUpdate}
+}
+
+func (d *setupUpdateDeps) workerView() localviewer.SetupUpdateState {
+	st, err := d.workerState()
+	if err != nil {
+		log.Printf("[setup] worker update preference read: %v", err)
+		return localviewer.SetupUpdateState{Message: "Worker update settings could not be read. Close Citadel, reopen it, and try again."}
+	}
+	available := d.workerCapability().State == update.SelfUpdateAvailable
+	message := "Worker automatic updates are off."
+	if st.AutoUpdate {
+		message = "Worker automatic updates are on. A running worker installs signed updates when idle."
+	}
+	return localviewer.SetupUpdateState{Available: available, Enabled: st.AutoUpdate, Message: message}
 }
 
 func (d *setupUpdateDeps) start() localviewer.SetupStep {
@@ -78,7 +98,7 @@ func (d *setupUpdateDeps) turnOn() (localviewer.SetupActionResult, error) {
 	}
 	if err := d.chooseOn(); err != nil {
 		log.Printf("[setup] enable automatic updates: %v", err)
-		return localviewer.SetupActionResult{}, errors.New("Couldn't turn automatic updates on. Close Citadel, open it again, and try once more.")
+		return localviewer.SetupActionResult{}, errors.New("Couldn't turn local update checks on. Close Citadel, open it again, and try once more.")
 	}
 	return localviewer.SetupActionResult{OK: true, Message: "Signed update checks are on."}, nil
 }
@@ -86,7 +106,26 @@ func (d *setupUpdateDeps) turnOn() (localviewer.SetupActionResult, error) {
 func (d *setupUpdateDeps) turnOff() (localviewer.SetupActionResult, error) {
 	if err := d.disable(); err != nil {
 		log.Printf("[setup] disable automatic updates: %v", err)
-		return localviewer.SetupActionResult{}, errors.New("Couldn't turn automatic updates off. Close Citadel, open it again, and try once more.")
+		return localviewer.SetupActionResult{}, errors.New("Couldn't turn local update checks off. Close Citadel, open it again, and try once more.")
 	}
 	return localviewer.SetupActionResult{OK: true, Message: "Signed update checks are off."}, nil
+}
+
+func (d *setupUpdateDeps) turnWorkerOn() (localviewer.SetupActionResult, error) {
+	if d.workerCapability().State != update.SelfUpdateAvailable {
+		return localviewer.SetupActionResult{}, errors.New(updateIncapableCopy)
+	}
+	if err := d.workerChooseOn(); err != nil {
+		log.Printf("[setup] enable worker updates: %v", err)
+		return localviewer.SetupActionResult{}, errors.New("Couldn't turn worker automatic updates on. Close Citadel, open it again, and try once more.")
+	}
+	return localviewer.SetupActionResult{OK: true, Message: "Worker automatic updates are on."}, nil
+}
+
+func (d *setupUpdateDeps) turnWorkerOff() (localviewer.SetupActionResult, error) {
+	if err := d.workerChooseOff(); err != nil {
+		log.Printf("[setup] disable worker updates: %v", err)
+		return localviewer.SetupActionResult{}, errors.New("Couldn't turn worker automatic updates off. Close Citadel, open it again, and try once more.")
+	}
+	return localviewer.SetupActionResult{OK: true, Message: "Worker automatic updates are off."}, nil
 }

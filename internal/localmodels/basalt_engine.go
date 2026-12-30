@@ -83,7 +83,7 @@ func basaltArchives() []basaltArchive {
 }
 
 func basaltAssetHost(address *url.URL) bool {
-	return releaseAssetHost(address) || address.Scheme == "https" && address.User == nil && address.Port() == "" &&
+	return releaseAssetHost(address) || address != nil && address.Scheme == "https" && address.User == nil && address.Port() == "" && address.Fragment == "" &&
 		address.Hostname() == "developer.download.nvidia.com"
 }
 
@@ -104,6 +104,9 @@ type basaltInstallSteps struct {
 // InstallWindowsBasalt installs the pinned engine under root, the caller's
 // private per-user directory, only after an explicit CLI action.
 func InstallWindowsBasalt(ctx context.Context, root string, output io.Writer, cachePaths ...string) (string, error) {
+	if err := requireExplicitNetworkRequest(ctx); err != nil {
+		return "", err
+	}
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		return "", fmt.Errorf("the managed engine currently requires Windows x64")
 	}

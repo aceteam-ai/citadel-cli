@@ -10,6 +10,8 @@ retry. Existing human draft and dialog refusals retain precedence.
 The recognizer is a bounded layout heuristic, not native execution or custody
 proof. An absent busy marker does not establish that a harness is idle. This
 change neither introduces a wake operation nor authorizes unattended input.
+The proposed human-vs-wake turn observation and custody contract is in
+[agent-wake-turn-observation.md](agent-wake-turn-observation.md) (design only).
 
 ## Remaining product path
 

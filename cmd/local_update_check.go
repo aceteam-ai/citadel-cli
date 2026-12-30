@@ -26,10 +26,27 @@ type localUpdateCheckState struct {
 var localUpdateStateMu sync.Mutex
 
 func localUpdateStatePath() string {
-	return filepath.Join(localStateDir(), "update-check.json")
+	return filepath.Join(localUpdateStateDir(), "update-check.json")
+}
+
+func localUpdateStateDir() string {
+	return filepath.Join(localStateDir(), "updates")
 }
 
 func readLocalUpdateState() (localUpdateCheckState, error) {
+	parent := localStateDir()
+	if err := platform.ValidateSettingsParent(parent); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return localUpdateCheckState{Enabled: true}, nil
+		}
+		return localUpdateCheckState{}, err
+	}
+	if err := platform.ValidatePrivateDir(localUpdateStateDir()); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return localUpdateCheckState{Enabled: true}, nil
+		}
+		return localUpdateCheckState{}, err
+	}
 	f, err := platform.OpenPrivateFile(localUpdateStatePath())
 	if errors.Is(err, os.ErrNotExist) {
 		return localUpdateCheckState{Enabled: true}, nil
@@ -53,7 +70,14 @@ func readLocalUpdateState() (localUpdateCheckState, error) {
 }
 
 func writeLocalUpdateState(state localUpdateCheckState) error {
-	dir := localStateDir()
+	parent := localStateDir()
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return err
+	}
+	if err := platform.ValidateSettingsParent(parent); err != nil {
+		return err
+	}
+	dir := localUpdateStateDir()
 	if err := platform.EnsurePrivateDir(dir); err != nil {
 		return err
 	}
