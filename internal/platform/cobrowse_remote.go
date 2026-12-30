@@ -93,8 +93,14 @@ func (m *CobrowseSessionManager) RecordTargetOpenedBy(id, target, by string) err
 }
 
 func (s *cobrowseSession) pinRead(id string) (pin, CobrowseTarget, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), targetSyncTimeout)
+	defer cancel()
+	return s.pinReadCtx(ctx, id)
+}
+
+func (s *cobrowseSession) pinReadCtx(ctx context.Context, id string) (pin, CobrowseTarget, error) {
 	if id == "" {
-		p, err := s.pinAction()
+		p, err := s.pinActionCtx(ctx)
 		if err != nil {
 			return p, CobrowseTarget{}, err
 		}
@@ -119,8 +125,6 @@ func (s *cobrowseSession) pinRead(id string) (pin, CobrowseTarget, error) {
 		return pin{}, CobrowseTarget{}, ErrTargetsDisabled
 	}
 	set := targetSetFor(port)
-	ctx, cancel := context.WithTimeout(context.Background(), targetSyncTimeout)
-	defer cancel()
 	tg, err := set.readTarget(ctx, port, id)
 	if err != nil {
 		return pin{}, CobrowseTarget{}, err
