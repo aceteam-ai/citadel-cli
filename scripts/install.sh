@@ -179,14 +179,21 @@ select_release_openssl() {
   return 1
 }
 
-# This key matches the compiled release key in internal/releasesig.
-# A key rotation must update both places before the new signer is used.
+# BEGIN RELEASE KEYS: key id to Ed25519 SPKI. This set must equal trustedKeys
+# in internal/releasesig. A rotation lists both keys until the old one retires.
+release_public_key_spki() {
+  case "$1" in
+    acc280898c1b8791) printf '%s\n' 'MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=' ;;
+    *) return 1 ;;
+  esac
+}
+# END RELEASE KEYS
+
+# Prints the PEM public key for a trusted key id; any other id fails.
 release_public_key() {
-  cat <<'KEY'
------BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=
------END PUBLIC KEY-----
-KEY
+  local spki
+  spki=$(release_public_key_spki "$1") || return 1
+  printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$spki"
 }
 
 # This is the public Developer ID Team ID for the notarized macOS CLI. Keep it
@@ -209,6 +216,7 @@ verify_release_manifest() {
   local version="$2"
   local archive="$3"
   local envelope
+  local key_id
   local signature_b64
   local expected
 
@@ -223,16 +231,18 @@ verify_release_manifest() {
     err "Release signature is too large."
   fi
   envelope=$(< "$dir/checksums.txt.sig")
-  if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"acc280898c1b8791\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
-    err "Release signature has an invalid format or key."
+  if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"([0-9a-f]{16})\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
+    err "Release signature has an invalid format."
   fi
-  signature_b64="${BASH_REMATCH[1]}"
+  key_id="${BASH_REMATCH[1]}"
+  signature_b64="${BASH_REMATCH[2]}"
+  release_public_key "$key_id" > "$dir/release-public.pem" ||
+    err "Release signature key is not trusted."
   if [ "$(uname -s)" = "Darwin" ]; then
     printf '%s' "$signature_b64" | base64 -D > "$dir/signature.raw" || err "Release signature is invalid."
   else
     printf '%s' "$signature_b64" | base64 -d > "$dir/signature.raw" || err "Release signature is invalid."
   fi
-  release_public_key > "$dir/release-public.pem"
   if ! "$RELEASE_OPENSSL" pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
       -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1; then
     err "Release signature verification failed."

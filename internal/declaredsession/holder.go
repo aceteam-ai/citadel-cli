@@ -160,7 +160,7 @@ func runHolderCore(ctx context.Context, options RunHolderOptions, c holderCore) 
 	}()
 	snapshot, err := store.LoadConfig()
 	declaration, exists := snapshot.Lookup(options.Name)
-	if err != nil || !exists || !declaration.Enabled || declaration.Mode != "interactive" || declaration.IsContainer() != c.container {
+	if err != nil || !exists || !declaration.Enabled || !launchableMode(declaration) || declaration.IsContainer() != c.container {
 		return ErrConfig
 	}
 	session, err := store.OpenSession(options.Name, true)
@@ -231,10 +231,26 @@ func runHolderCore(ctx context.Context, options RunHolderOptions, c holderCore) 
 	h.store, h.session, h.logs, h.scope, h.environment = store, session, logs, c.scope, environment
 	h.restartCommand = options.RestartCommand
 	h.resumes = session
-	h.spawn = spawnTerminal
+	h.spawn = spawnerFor(declaration)
 	servers := newHolderServers(holderCtx, h, listener)
 	defer servers.close()
 	return h.run(ctx)
+}
+
+// launchableMode decides which modes a holder may run: interactive anywhere,
+// headless (#1180) only on the host backend. A container session is always
+// an interactive harness (validateRuntime refuses a headless one).
+func launchableMode(d Declaration) bool {
+	return d.Mode == "interactive" || (d.Mode == "headless" && !d.IsContainer())
+}
+
+// spawnerFor picks the child for a declaration's mode: a PTY, or supervised
+// pipes with no controlling terminal for a headless loop.
+func spawnerFor(d Declaration) func(Declaration, []string, []string, uint64) (holderChild, error) {
+	if d.Mode == "headless" {
+		return spawnHeadless
+	}
+	return spawnTerminal
 }
 
 // Bind the managed launch to the declaration which the operator actually

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -132,15 +133,17 @@ type lfFixture struct {
 	limits  error
 	signer  *aepTestSigner
 	failing bool
+	nodeOrg string
 }
 
 func newLFFixture(t *testing.T) *lfFixture {
 	f := &lfFixture{
-		t:      t,
-		engine: &fakeLocalFlowEngine{imagePresent: true, stdout: `{"output":{"answer":1},"usage":{"input_tokens":0,"output_tokens":0}}` + "\n"},
-		image:  lfTestImage,
-		ledger: filepath.Join(t.TempDir(), "local-flow-runs"),
-		signer: newAEPTestSigner(t),
+		t:       t,
+		engine:  &fakeLocalFlowEngine{imagePresent: true, stdout: `{"output":{"answer":1},"usage":{"input_tokens":0,"output_tokens":0}}` + "\n"},
+		image:   lfTestImage,
+		ledger:  filepath.Join(t.TempDir(), "local-flow-runs"),
+		signer:  newAEPTestSigner(t),
+		nodeOrg: lfTestOrg,
 	}
 	prev := localFlowDepsFactory
 	localFlowDepsFactory = f.deps
@@ -157,7 +160,8 @@ func (f *lfFixture) deps() localFlowDeps {
 	return localFlowDeps{
 		image:           f.image,
 		runtime:         func() catalog.ContainerRuntime { return catalog.ContainerRuntime{EngineBin: "docker", Bin: "docker"} },
-		preflightLimits: func(catalog.ContainerRuntime) error { return f.limits },
+		preflightLimits: func(context.Context, catalog.ContainerRuntime) error { return f.limits },
+		nodeOrg:         func() string { return f.nodeOrg },
 		stateDir:        func() (string, error) { return f.ledger, nil },
 		exec:            f.engine.exec,
 		newName:         func() (string, error) { return "citadel-local-flow-test", nil },
@@ -565,13 +569,14 @@ func TestLocalFlowRefusesLLMGraphWithoutNetwork(t *testing.T) {
 func TestLocalFlowArgvNeverUsesHostNetwork(t *testing.T) {
 	// Through the argv seam: a plan that names any network other than none is
 	// a bug and must not produce an argv.
+	docker := catalog.ContainerRuntime{EngineBin: "docker", Bin: "docker"}
 	for _, mode := range []string{"host", "bridge", "container:x", ""} {
-		plan := &localFlowPlan{binding: localFlowBinding{Network: mode}}
+		plan := &localFlowPlan{binding: localFlowBinding{Network: mode}, runtime: docker}
 		if args, err := buildLocalFlowRunArgs(plan, lfTestImage, "citadel-local-flow-test"); err == nil {
 			t.Fatalf("network %q produced argv %v", mode, args)
 		}
 	}
-	plan := &localFlowPlan{binding: localFlowBinding{Network: localFlowNetwork}}
+	plan := &localFlowPlan{binding: localFlowBinding{Network: localFlowNetwork}, runtime: docker}
 	args, err := buildLocalFlowRunArgs(plan, lfTestImage, "citadel-local-flow-test")
 	if err != nil {
 		t.Fatal(err)
@@ -646,6 +651,12 @@ func TestLocalFlowRefusesBeforeExecution(t *testing.T) {
 		{name: "engine image not installed", setup: func(f *lfFixture) { f.engine.imagePresent = false }, job: func(t *testing.T) *worker.Job {
 			return lfJob(t, lfParams(t, nil), lfOwnQueue)
 		}, want: "not present on this node"},
+		{name: "node has no configured organization", setup: func(f *lfFixture) { f.nodeOrg = "" }, job: func(t *testing.T) *worker.Job {
+			return lfJob(t, lfParams(t, nil), lfOwnQueue)
+		}, want: "no configured organization"},
+		{name: "stream organization is not the node's", setup: func(f *lfFixture) { f.nodeOrg = "org-test-other" }, job: func(t *testing.T) *worker.Job {
+			return lfJob(t, lfParams(t, nil), lfOwnQueue)
+		}, want: "not this node's configured organization"},
 		{name: "limits not enforceable", setup: func(f *lfFixture) { f.limits = errors.New("pids not delegated") }, job: func(t *testing.T) *worker.Job {
 			return lfJob(t, lfParams(t, nil), lfOwnQueue)
 		}, want: "limits cannot be enforced"},
@@ -761,7 +772,7 @@ func assertLocalFlowHardenedArgs(t *testing.T, args []string) {
 	for _, want := range []string{
 		"run --rm -i", "--pull never", "--network none", "--cap-drop ALL",
 		"--security-opt no-new-privileges", "--read-only", "--user " + localFlowContainerUser,
-		"--cpus " + localFlowCPUs, "--memory " + localFlowMemory, "--pids-limit 256",
+		"--cpus " + localFlowCPUs, "--memory " + localFlowMemory, "--memory-swap " + localFlowMemory, "--pids-limit 256",
 		"--mount " + localFlowRunsTmpfs,
 	} {
 		if !strings.Contains(joined, want) {
@@ -776,17 +787,231 @@ func assertLocalFlowHardenedArgs(t *testing.T, args []string) {
 	if args[len(args)-1] != lfTestImage {
 		t.Errorf("image is not the last argument, so a command could follow it: %v", args)
 	}
+	// Only the three CITADEL_LOCAL_ values carry content; every other variable
+	// is a proxy key set empty, so the docker CLI cannot inject its own.
 	envs := 0
+	emptyProxies := map[string]bool{}
 	for i, a := range args {
 		if a == "-e" {
-			envs++
-			if !strings.HasPrefix(args[i+1], "CITADEL_LOCAL_") {
-				t.Errorf("unexpected container env %q", args[i+1])
+			v := args[i+1]
+			if strings.HasPrefix(v, "CITADEL_LOCAL_") {
+				envs++
+				continue
 			}
+			key, val, _ := strings.Cut(v, "=")
+			if val != "" || !slices.Contains(localFlowProxyEnvKeys, key) || !strings.HasSuffix(v, "=") {
+				t.Errorf("unexpected container env %q", v)
+			}
+			emptyProxies[key] = true
 		}
 	}
 	if envs != 3 {
 		t.Errorf("container env count = %d, want 3", envs)
+	}
+	if len(emptyProxies) != 0 && len(emptyProxies) != len(localFlowProxyEnvKeys) {
+		t.Errorf("only some proxy keys are blanked: %v", emptyProxies)
+	}
+}
+
+func TestLocalFlowArgvBlocksProxyInjection(t *testing.T) {
+	plan := &localFlowPlan{binding: localFlowBinding{Network: localFlowNetwork}}
+
+	plan.runtime = catalog.ContainerRuntime{EngineBin: "docker", Bin: "docker"}
+	args, err := buildLocalFlowRunArgs(plan, lfTestImage, "citadel-local-flow-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLocalFlowHardenedArgs(t, args)
+	joined := " " + strings.Join(args, " ") + " "
+	for _, key := range localFlowProxyEnvKeys {
+		if !strings.Contains(joined, " -e "+key+"= ") {
+			t.Errorf("docker argv does not blank %s: %v", key, args)
+		}
+	}
+	if strings.Contains(joined, "--http-proxy") {
+		t.Errorf("docker argv carries a podman-only flag: %v", args)
+	}
+
+	plan.runtime = catalog.ContainerRuntime{EngineBin: "podman", Bin: "podman"}
+	args, err = buildLocalFlowRunArgs(plan, lfTestImage, "citadel-local-flow-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLocalFlowHardenedArgs(t, args)
+	if !slices.Contains(args, "--http-proxy=false") {
+		t.Errorf("podman argv does not disable proxy copying: %v", args)
+	}
+
+	plan.runtime = catalog.ContainerRuntime{EngineBin: "nerdctl", Bin: "nerdctl"}
+	if args, err := buildLocalFlowRunArgs(plan, lfTestImage, "citadel-local-flow-test"); err == nil {
+		t.Fatalf("an unknown runtime produced argv %v", args)
+	}
+}
+
+func TestLocalFlowEngineCLIEnvironmentIsMinimal(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://user:secret@proxy.invalid:3128")
+	t.Setenv("http_proxy", "http://user:secret@proxy.invalid:3128")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	t.Setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
+	f := newLFFixture(t)
+	var seen [][]string
+	inner := f.engine.exec
+	deps := f.deps()
+	deps.exec = func(cmd *exec.Cmd, stdin []byte, limit int) ([]byte, bool, error) {
+		seen = append(seen, append([]string{cmd.Args[1]}, cmd.Env...))
+		return inner(cmd, stdin, limit)
+	}
+	localFlowDepsFactory = func() localFlowDeps { return deps }
+	res, _ := f.execute(lfJob(t, lfParams(t, nil), lfOwnQueue))
+	if res.Status != worker.JobStatusSuccess {
+		t.Fatalf("result = %s %v", res.Status, res.Error)
+	}
+	if len(seen) == 0 {
+		t.Fatal("no engine command ran")
+	}
+	for _, cmd := range seen {
+		env := strings.Join(cmd[1:], "\n")
+		for _, banned := range []string{"PROXY", "proxy", "secret", "AWS_"} {
+			if strings.Contains(env, banned) {
+				t.Errorf("engine %s ran with %q in its environment: %v", cmd[0], banned, cmd[1:])
+			}
+		}
+		for _, kept := range []string{"XDG_RUNTIME_DIR=/run/user/1000", "DOCKER_HOST=unix:///run/user/1000/docker.sock"} {
+			if !slices.Contains(cmd[1:], kept) {
+				t.Errorf("engine %s lost %s", cmd[0], kept)
+			}
+		}
+	}
+}
+
+func TestCheckDockerLimitSupport(t *testing.T) {
+	if err := checkDockerLimitSupport("true true true true\n"); err != nil {
+		t.Fatalf("all limits enforced: %v", err)
+	}
+	for out, want := range map[string]string{
+		"false true true true":  "memory",
+		"true false true true":  "swap",
+		"true true false false": "cpu quota, pids",
+		"true true true":        "unreadable",
+		"":                      "unreadable",
+		"true true true null":   "pids",
+	} {
+		err := checkDockerLimitSupport(out)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("checkDockerLimitSupport(%q) = %v, want %q", out, err, want)
+		}
+	}
+	// The live preflight asks docker itself, and a failed query refuses.
+	rt := catalog.ContainerRuntime{EngineBin: "docker", Bin: "docker"}
+	var gotArgs []string
+	err := preflightLocalFlowLimits(context.Background(), rt, func(cmd *exec.Cmd, _ []byte, _ int) ([]byte, bool, error) {
+		gotArgs = cmd.Args[1:]
+		return []byte("true true true true\n"), false, nil
+	})
+	if err != nil || len(gotArgs) == 0 || gotArgs[0] != "info" {
+		t.Fatalf("docker preflight = %v, args %v", err, gotArgs)
+	}
+	err = preflightLocalFlowLimits(context.Background(), rt, func(*exec.Cmd, []byte, int) ([]byte, bool, error) {
+		return nil, false, errors.New("daemon unreachable")
+	})
+	if err == nil {
+		t.Fatal("an unanswered docker info was accepted")
+	}
+}
+
+func TestLocalFlowCleanupMarkerRecordsWorkerUID(t *testing.T) {
+	prev := localFlowEUID
+	t.Cleanup(func() { localFlowEUID = prev })
+	localFlowEUID = func() int { return 1000 }
+
+	f := newLFFixture(t)
+	f.engine.exitCode = 2
+	f.engine.removeErr = errors.New("engine cleanup unavailable")
+	res, _ := f.execute(lfJob(t, lfParams(t, nil), lfOwnQueue))
+	if res.Status != worker.JobStatusFailure {
+		t.Fatalf("result = %s, want cleanup debt", res.Status)
+	}
+	marker := filepath.Join(f.ledger, ".cleanup-citadel-local-flow-test")
+	data, err := os.ReadFile(marker)
+	if err != nil || string(data) != "docker\nuid=1000\n" {
+		t.Fatalf("marker = %q %v", data, err)
+	}
+
+	// A worker under another account sees its own store, where the container
+	// is absent; it must refuse rather than clear the other account's debt.
+	f.engine.removeErr = nil
+	localFlowEUID = func() int { return 0 }
+	err = sweepLocalFlowContainers(f.deps())
+	if err == nil || !strings.Contains(err.Error(), "uid 1000") || !strings.Contains(err.Error(), marker) {
+		t.Fatalf("sweep under another uid = %v, want a refusal naming the marker and its uid", err)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("a mismatched worker cleared the marker: %v", statErr)
+	}
+	secondID := "0f3c2b8e-5a41-4d6b-9c7e-1a2b3c4d5e71"
+	second, _ := f.execute(lfJob(t, lfParams(t, map[string]string{"run_id": secondID}), lfOwnQueue))
+	if second.Status != worker.JobStatusFailure || !strings.Contains(second.Error.Error(), marker) {
+		t.Fatalf("run under another uid = %s %v, want a refusal naming %s", second.Status, second.Error, marker)
+	}
+
+	// The owning account clears it.
+	localFlowEUID = func() int { return 1000 }
+	if err := sweepLocalFlowContainers(f.deps()); err != nil {
+		t.Fatalf("owning worker sweep: %v", err)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("owning worker left the marker: %v", statErr)
+	}
+}
+
+func TestLocalFlowMalformedMarkerRefusalNamesPathAndRecovery(t *testing.T) {
+	f := newLFFixture(t)
+	if err := os.MkdirAll(f.ledger, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"crio\nuid=0\n", "docker\n", "docker\nuid=-1\n", "docker\nuid=01\n", "podman\nuid=5\nextra\n"} {
+		marker := filepath.Join(f.ledger, ".cleanup-citadel-local-flow-stale")
+		if err := os.WriteFile(marker, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := sweepLocalFlowContainers(f.deps())
+		if err == nil || !strings.Contains(err.Error(), marker) || !strings.Contains(err.Error(), "delete the marker file") {
+			t.Fatalf("marker %q: sweep = %v, want a refusal naming the path and the recovery", body, err)
+		}
+		warnings := localFlowCleanupDoctorWarnings(f.ledger)
+		if len(warnings) != 1 || !strings.Contains(warnings[0], marker) {
+			t.Fatalf("marker %q: doctor warnings = %v", body, warnings)
+		}
+	}
+	if err := os.Remove(filepath.Join(f.ledger, ".cleanup-citadel-local-flow-stale")); err != nil {
+		t.Fatal(err)
+	}
+	if warnings := localFlowCleanupDoctorWarnings(f.ledger); len(warnings) != 0 {
+		t.Fatalf("doctor warns with no marker: %v", warnings)
+	}
+	if warnings := localFlowCleanupDoctorWarnings(filepath.Join(t.TempDir(), "missing")); warnings != nil {
+		t.Fatalf("doctor warns about a missing ledger: %v", warnings)
+	}
+}
+
+func TestLocalFlowCleanupIsANoOpWhereUnsupported(t *testing.T) {
+	prev := localFlowCleanupSupported
+	t.Cleanup(func() { localFlowCleanupSupported = prev })
+	localFlowCleanupSupported = false
+	deps := localFlowDeps{stateDir: func() (string, error) { return "", errors.New("must not be asked") }}
+	if err := sweepLocalFlowContainers(deps); err != nil {
+		t.Fatalf("unsupported sweep = %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runLocalFlowCleanupReconciler(context.Background(), deps, time.Millisecond, func(err error) { t.Errorf("reported %v", err) })
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reconciler kept running where cleanup is unsupported")
 	}
 }
 

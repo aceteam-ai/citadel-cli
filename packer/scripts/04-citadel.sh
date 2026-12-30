@@ -14,16 +14,25 @@ INSTALL_DIR="/usr/local/bin"
 
 # This standalone provisioner carries the compiled release trust root because
 # the source checkout is not available in the image during provisioning.
+# BEGIN RELEASE KEYS: key id to Ed25519 SPKI. This set must equal trustedKeys
+# in internal/releasesig. A rotation lists both keys until the old one retires.
+release_public_key_spki() {
+    case "$1" in
+        acc280898c1b8791) printf '%s\n' 'MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=' ;;
+        *) return 1 ;;
+    esac
+}
+# END RELEASE KEYS
+
+# Prints the PEM public key for a trusted key id; any other id fails.
 release_public_key() {
-    cat <<'KEY'
------BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=
------END PUBLIC KEY-----
-KEY
+    local spki
+    spki=$(release_public_key_spki "$1") || return 1
+    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$spki"
 }
 
 verify_release_manifest() {
-    local dir="$1" version="$2" archive="$3" envelope signature_b64 expected
+    local dir="$1" version="$2" archive="$3" envelope key_id signature_b64 expected
     [ -s "$dir/checksums.txt" ] && [ -s "$dir/checksums.txt.sig" ] || {
         echo "ERROR: Release checksum manifest or signature is missing" >&2; return 1;
     }
@@ -32,17 +41,20 @@ verify_release_manifest() {
         echo "ERROR: Release manifest or signature is too large" >&2; return 1;
     }
     envelope=$(< "$dir/checksums.txt.sig")
-    if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"acc280898c1b8791\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
-        echo "ERROR: Release signature has an invalid format or key" >&2; return 1
+    if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"([0-9a-f]{16})\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
+        echo "ERROR: Release signature has an invalid format" >&2; return 1
     fi
-    signature_b64="${BASH_REMATCH[1]}"
+    key_id="${BASH_REMATCH[1]}"
+    signature_b64="${BASH_REMATCH[2]}"
+    release_public_key "$key_id" > "$dir/release-public.pem" || {
+        echo "ERROR: Release signature key is not trusted" >&2; return 1;
+    }
     printf '%s' "$signature_b64" | base64 -d > "$dir/signature.raw" || {
         echo "ERROR: Release signature is invalid" >&2; return 1;
     }
     [ "$(wc -c < "$dir/signature.raw")" -eq 64 ] || {
         echo "ERROR: Release signature has an invalid length" >&2; return 1;
     }
-    release_public_key > "$dir/release-public.pem"
     openssl pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
         -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1 || {
         echo "ERROR: Release signature verification failed or OpenSSL lacks Ed25519 support" >&2; return 1;

@@ -157,7 +157,7 @@ assert_success() {
   assert_equals 7 "$(cat "$record/go.argc")" 'Go argv retains one ldflags argument and the packaged mesh tag'
   assert_equals "$(printf '%s\n' build -buildvcs=false \
     -tags=ts_omit_peerapiserver \
-    "-ldflags=-X github.com/aceteam-ai/citadel-cli/cmd.Version=$fake_git_version" \
+    "-ldflags=-X github.com/aceteam-ai/citadel-cli/cmd.version=$fake_git_version" \
     -o "$output" ./cmd/citadel)" \
     "$(cat "$record/go.argv")" 'exact Go build argv and fixed output'
   assert_equals "$(printf 'CGO_ENABLED=0\nGOOS=%s\nGOARCH=%s\n' "$go_os" "$go_arch")" \
@@ -211,6 +211,21 @@ for target in aarch64-apple-darwin x86_64-apple-darwin \
   assert_equals "$(printf '%s\n' --print host-tuple)" \
     "$(cat "$record/rustc.argv")" 'Rust host probe argv'
 done
+
+prepare_case
+CITADEL_RELEASE_VERSION=9.8.7 run_stage 0 aarch64-apple-darwin
+assert_equals called "$(cat "$record/go.calls")" 'release helper builds once'
+assert_absent "$record/git.calls" 'release version does not depend on Git describe'
+assert_equals "$(printf '%s\n' build -buildvcs=false \
+  -tags=ts_omit_peerapiserver \
+  '-ldflags=-X github.com/aceteam-ai/citadel-cli/cmd.version=9.8.7' \
+  -o "$fake_repo/desktop/src-tauri/binaries/citadel-aarch64-apple-darwin" ./cmd/citadel)" \
+  "$(cat "$record/go.argv")" 'release helper uses the candidate version stamp'
+
+prepare_case
+CITADEL_RELEASE_VERSION='invalid' run_stage 1 aarch64-apple-darwin
+assert_no_build
+assert_absent "$record/git.calls" 'invalid release version fails before provenance query'
 
 for target in '' x86_64-unknown-linux-musl x86_64-pc-windows-gnu \
   aarch64-pc-windows-msvc i686-pc-windows-msvc \

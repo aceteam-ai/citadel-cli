@@ -28,6 +28,18 @@ housekeeping directory. The file lists up to 16 canonical absolute roots with
 nonidentifying aliases and policy thresholds. This is a dry-run observation,
 not automatic cache discovery or cleanup admission.
 
+The policy decides which directories are walked and where Git runs, so on
+Linux and macOS it must be a regular file owned by the effective user that no
+group or other user can write, the same owner rule the journal applies. A
+policy file that fails this check is refused by `plan` and reported as
+`unavailable` by the doctor and `status`. Other platforms check only that it
+is a regular file.
+
+Roots must not overlap: each root is resolved and compared with the earlier
+ones before it is inspected. That comparison and each root's own inspection
+are separate lookups, which is enough for advisory output. A future cleanup
+step must not reuse it as proof that two targets exclude each other.
+
 An explicitly supplied policy file, or one placed at the reserved node path,
 can declare a cache in this format:
 
@@ -182,6 +194,10 @@ worktree. Future observation timestamps and missing/future entry times skip.
 When aged file counts are supplied for caches or scratch, a positive aged count
 passes the age check; worktrees and metadata without aged counts use the newest
 entry time. A directory mtime alone never proves that its files are old.
+For every kind except worktree, one old-enough file is enough to make the
+whole target a candidate, while the candidate byte estimate counts only the
+aged files' bytes. The decision is about the target, not about which files a
+cleaner may remove; newer files in the same target are not cleared by it.
 
 Every receipt says `mode: dry_run`, `deletion_enabled: false` and
 `freed_bytes: 0`. Stdin receipts have `source: supplied_metadata_only`;
@@ -340,7 +356,9 @@ directories but not their child directories. An empty root is valid.
 
 The result contains entry/file counts, logical bytes for regular files only,
 and the newest mtime including directories and the root. It retains no names
-or paths. Directory bytes are excluded. Hard links may be counted more than
+or paths in the result. A read error names the quoted root-relative path of the
+failing entry and stage, never the caller's absolute root. Directory bytes are
+excluded. Hard links may be counted more than
 once, sparse files are logical sizes, timestamps are not verified activity
 history, and a concurrent walk is not an atomic snapshot. The result is not an
 estimate of physically reclaimable space or evidence of complete live state.
@@ -371,11 +389,16 @@ cleanup, timer and platform integration remain incomplete.
 
 `InspectWorktree` checks an explicitly supplied absolute top-level Git
 worktree during `plan --inspect-root` or a declared-policy plan. It refuses a
-symlink root, a non-repository, and a child directory. The Git subprocesses
-have a five-second deadline,
-bounded output, no terminal prompts, no inherited Git environment settings,
-no fsmonitor, and no optional index locks. Errors and results contain only
-fixed reason codes, never worktree paths or Git output.
+symlink root, a non-repository, and a child directory. The top level Git
+reports is compared with the root's symlink-resolved path, so a worktree under
+a symlinked parent is accepted. The Git subprocesses have a five-second
+deadline, bounded output, no terminal prompts, no inherited environment, no
+system or global Git config, no fsmonitor, and no optional index locks.
+Repository-local config is still honored: `git status` can run the
+repository's own clean and process filter drivers, in submodules too. Without
+global config there is no `safe.directory` exemption, so Git's ownership check
+limits this to repositories the invoking user owns. Errors and results contain
+only fixed reason codes, never worktree paths or Git output.
 
 The check treats tracked changes, untracked files, ignored files and submodule
 changes as dirty. A commit reachable from this worktree's HEAD but absent from

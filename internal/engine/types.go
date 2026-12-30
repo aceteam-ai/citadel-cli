@@ -17,22 +17,15 @@
 // instead (see the PR body for the list found while building this).
 //
 // Leaf constraint: this package may import services (and nothing else
-// project-internal today), and must NOT be imported by internal/worker or
-// internal/jobs yet -- that stays true until a later slice migrates a real
-// caller there. Two of the tables this package translates (internal/worker's
-// engineReadyPath/defaultLoadEstimate, internal/jobs's
-// selfProvisioningEngines) live in packages internal/engine must NOT import,
-// since internal/worker and internal/jobs are expected to import
-// internal/engine in a later slice (Phase C) and importing them here today
-// would make that a cycle. Their values are therefore literal copies within
-// this package (see registry.go's readyPathByEngine/loadEstimateByEngine/
-// selfProvisioningEngines vars); TestRegistryEquivalence lives in this
-// package's own EXTERNAL test binary (package engine_test, in
-// registry_test.go) which CAN import internal/worker/internal/jobs/
-// internal/status without creating a cycle, and checks those literal copies
-// against the real tables via the exported accessors added alongside this
-// package (worker.EngineReadyPath, worker.DefaultLoadEstimate,
-// jobs.IsSelfProvisioningEngine).
+// project-internal today); internal/worker and internal/jobs import it, so
+// it must never import them back. Slice 3 (citadel #685) made this package
+// the only owner of the readiness paths and cold-start estimates:
+// internal/worker's EngineReadyPath and defaultLoadEstimate now read
+// registry.go's readyPathByEngine and loadEstimateByEngine through ReadyPath
+// and LoadEstimate. internal/jobs's selfProvisioningEngines is still a
+// separate table, and registry.go's selfProvisioningEngines is a literal copy
+// of it, checked by TestRegistryEquivalence (package engine_test, which can
+// import internal/jobs without a cycle) via jobs.IsSelfProvisioningEngine.
 //
 // internal/status was ALSO one of this package's inputs in slice 1 (Phase A):
 // buildSpec called status.EngineDefaultModel/ManagedEngineHostPort/
@@ -180,15 +173,14 @@ type EngineSpec struct {
 	// for what an empty value means).
 	Dialect RequestDialect
 	// ReadyPath is the endpoint that answers 200 once the engine's API is
-	// serving (internal/worker's engineReadyPath). Empty when the engine has
-	// no readiness-probe entry today.
+	// serving (registry.go's readyPathByEngine, read by internal/worker's
+	// readiness probe through ReadyPath). Empty when the engine has no
+	// readiness probe.
 	ReadyPath string
 	// LoadEstimate is the coarse per-engine cold-start estimate
-	// (internal/worker's defaultLoadEstimate). That function is a switch with
-	// a default case -- a total function, not a lookup with real "absent"
-	// entries -- so EVERY engine here carries the value the real switch would
-	// return for it, including the six that fall through to its 60s default
-	// branch (registry.go's loadEstimateByEngine is the literal copy).
+	// (registry.go's loadEstimateByEngine, read by internal/worker through
+	// LoadEstimate). Every registered engine carries a positive value; the
+	// ones without a specific estimate carry FallbackLoadEstimate.
 	LoadEstimate time.Duration
 	// VRAMEstimateMB is the coarse per-engine VRAM provisioning budget
 	// (tables.go's vramEstimateMBByEngine -- internal/status.EngineVRAMEstimateMB
