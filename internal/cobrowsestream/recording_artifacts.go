@@ -147,7 +147,10 @@ func (r *RecordingArtifacts) transition(from, to recordingState, event, reason s
 		return fmt.Errorf("invalid recording transition")
 	}
 	if err := r.event(event, reason, now); err != nil {
-		return err
+		// A failed timeline cannot authorize more recording, even when the
+		// requested transition was a pause or stop.
+		r.state = recordingStopped
+		return errors.Join(err, r.timeline.Close())
 	}
 	r.state = to
 	if to == recordingStopped {

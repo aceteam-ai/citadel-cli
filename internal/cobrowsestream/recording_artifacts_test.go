@@ -122,3 +122,36 @@ func TestRecordingArtifactsRefusesUnsafePathsAndEmptySegments(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecordingArtifactsTimelineFailureStopsRecording(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACL support is a later recorder gate")
+	}
+	now := time.Unix(100, 0)
+	for _, test := range []struct {
+		name       string
+		transition func(*RecordingArtifacts) error
+	}{
+		{"pause", func(r *RecordingArtifacts) error { return r.Pause("handoff", now.Add(time.Second)) }},
+		{"stop", func(r *RecordingArtifacts) error { return r.Stop(now.Add(time.Second)) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r, err := NewRecordingArtifacts(t.TempDir(), "record_1", now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.timeline.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := test.transition(r); err == nil {
+				t.Fatal("timeline failure was accepted")
+			}
+			if _, _, err := r.BeginSegment(); err == nil {
+				t.Fatal("segment began after a failed timeline transition")
+			}
+			if err := r.Resume(now.Add(2 * time.Second)); err == nil {
+				t.Fatal("recording resumed after a failed timeline transition")
+			}
+		})
+	}
+}
