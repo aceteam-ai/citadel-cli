@@ -332,7 +332,11 @@ func (o liveTemplateRunOps) run(ctx context.Context, req worker.TemplateRunReque
 		"outputs":    int64(len(outRels)),
 		"output_dir": filepath.ToSlash(relOut),
 	})
-	outputs, outputDigests, err := o.collectOutputs(ctx, outRoot, relOut, outRels, templateMaxOutputFiles, templateMaxOutputEntries, templateMaxOutputBytes)
+	maxFiles, maxEntries := templateMaxOutputFiles, templateMaxOutputEntries
+	if runner.Handler == videoFramesBuiltinName {
+		maxFiles, maxEntries = videoFramesMaxOutputs, videoFramesMaxOutputs
+	}
+	outputs, outputDigests, err := o.collectOutputs(ctx, outRoot, relOut, outRels, maxFiles, maxEntries, templateMaxOutputBytes)
 	if err != nil {
 		return nil, errors.Join(err, cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
 	}

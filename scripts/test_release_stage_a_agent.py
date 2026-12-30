@@ -81,6 +81,8 @@ class FakeHost:
             return self.clone_exit, ''
         if argv[1] == 'scripts/stage-a-preflight.sh':
             return self.preflight_exit, ''
+        if argv[1] == 'scripts/stage-a-agent.sh':
+            return 0, ''
         if argv[1] == 'scripts/notarize-draft.sh':
             return self.stage_exit, self.stage_last
         raise AssertionError(argv)
@@ -132,8 +134,9 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.run_agent(host), 'succeeded')
         self.assertEqual(host.executed[0][:2], ('git', 'clone'))
         self.assertIn('release/v2.300.0', host.executed[0])
-        self.assertEqual(host.executed[1], ('bash', 'scripts/stage-a-preflight.sh'))
-        self.assertEqual(host.executed[2],
+        self.assertEqual(host.executed[1], ('bash', 'scripts/stage-a-agent.sh', 'unlock'))
+        self.assertEqual(host.executed[2], ('bash', 'scripts/stage-a-preflight.sh'))
+        self.assertEqual(host.executed[3],
                          ('bash', 'scripts/notarize-draft.sh', 'v2.300.0', '--apple-only'))
         entry = self.ledger()['300']
         self.assertEqual((entry['outcome'], entry['stage_a_sha256']), ('succeeded', DIGEST))
