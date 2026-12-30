@@ -111,6 +111,22 @@ func TestCobrowseSession_ThumbnailRequiresSession(t *testing.T) {
 	}
 }
 
+func TestCobrowseSession_StatusTargetRequiresThumbnail(t *testing.T) {
+	_, err := runSession(t, map[string]string{
+		"action": CobrowseSessionActionStatus, "session_id": "missing", "target_id": "page-a",
+	})
+	if err == nil || !strings.Contains(err.Error(), "target_id is not supported") {
+		t.Fatalf("status accepted target without thumbnail: %v", err)
+	}
+	_, err = runSession(t, map[string]string{
+		"action": CobrowseSessionActionStatus, "session_id": "missing",
+		"target_id": "page-a", "thumbnail": "true",
+	})
+	if err == nil || !strings.Contains(err.Error(), "no such browser session") {
+		t.Fatalf("thumbnail target did not reach status lookup: %v", err)
+	}
+}
+
 func TestCobrowseSession_ListDownloadsRequiresLiveSession(t *testing.T) {
 	if _, err := runSession(t, map[string]string{"action": CobrowseSessionActionListDownloads}); err == nil || !strings.Contains(err.Error(), "session_id") {
 		t.Fatalf("missing session id: %v", err)

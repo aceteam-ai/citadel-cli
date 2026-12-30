@@ -150,6 +150,9 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		}
 	case CobrowseSessionActionSetViewport:
 		err = run()
+	case CobrowseSessionActionStatus:
+		// Status validates target_id after parsing the thumbnail option.
+		err = run()
 	case CobrowseSessionActionSetFileInput:
 		// The approved chooser path validates target_id under the session
 		// action lock. The legacy selector path rejects target_id below.
@@ -232,6 +235,9 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 				return nil, fmt.Errorf("invalid thumbnail option")
 			}
 		}
+		if job.Payload["target_id"] != "" && !thumbnail {
+			return nil, fmt.Errorf("target_id is not supported for status without thumbnail")
+		}
 		if id == "" {
 			if thumbnail {
 				return nil, fmt.Errorf("thumbnail requires a 'session_id' field")
@@ -276,7 +282,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 				if err := json.Unmarshal(out, &fields); err != nil {
 					return nil, err
 				}
-				fields["thumbnail"] = map[string]any{"image": thumb.image, "format": "jpeg", "target_id": thumb.page.ID}
+				image := map[string]any{"image": thumb.image, "format": "jpeg"}
+				if thumb.page.ID != "" {
+					image["target_id"] = thumb.page.ID
+				}
+				fields["thumbnail"] = image
 				return json.Marshal(fields)
 			}
 		case <-deadline:
