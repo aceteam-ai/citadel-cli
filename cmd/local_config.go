@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -71,6 +72,16 @@ type harnessSpec struct {
 	entry    func(exe string) map[string]any
 	// unverified explains why a location could not be confirmed for env, or "".
 	unverified func(env harnessEnv) string
+	// entryName is the key the entry is written under; "" means
+	// localServerName. Only JSON harnesses may set it.
+	entryName string
+}
+
+func (h harnessSpec) entryKey() string {
+	if h.entryName != "" {
+		return h.entryName
+	}
+	return localServerName
 }
 
 // harnessEnv is the injected view of the machine harness paths depend on.
@@ -260,7 +271,7 @@ func renderBlock(h harnessSpec, exe string) string {
 		}
 		return fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = [%s]\n", localServerName, tomlString(exe), strings.Join(args, ", "))
 	}
-	var doc any = map[string]any{localServerName: h.entry(exe)}
+	var doc any = map[string]any{h.entryKey(): h.entry(exe)}
 	keys := h.keyPath()
 	for i := len(keys) - 1; i >= 0; i-- {
 		doc = map[string]any{keys[i]: doc}
@@ -291,6 +302,12 @@ var errWriteDeclined = errors.New("nothing written")
 
 // errAlreadyConfigured means the file already has exactly this entry.
 var errAlreadyConfigured = errors.New("already configured")
+
+// entryDiffersError is a TOML file that already has a different citadel entry
+// and was not asked to replace it. Nothing was written.
+type entryDiffersError string
+
+func (e entryDiffersError) Error() string { return string(e) }
 
 // orderedObject is a JSON object kept as (key, raw value) pairs, so a merge
 // leaves every other value byte-for-byte (numbers, escapes) and key order.
@@ -326,8 +343,13 @@ func parseOrderedObject(data []byte) (*orderedObject, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	// dec.More() reports false when the next token is `}` or `]` even at the
+	// top level, so read the next token explicitly: {"a":1}} is garbage, not
+	// a JSON document (#1585).
+	if _, err := dec.Token(); err == nil {
 		return nil, errors.New("trailing data after the JSON object")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, err
 	}
 	return o, nil
 }
@@ -396,9 +418,9 @@ func hasFlatServerEntries(mcp *orderedObject) bool {
 	return false
 }
 
-// mergeJSON returns old with the citadel entry set under the nested object
-// path keys, preserving every other key, value and order.
-func mergeJSON(path string, old []byte, keys []string, want map[string]any, confirm func(string) bool) ([]byte, error) {
+// mergeJSON returns old with the entry named name set under the nested
+// object path keys, preserving every other key, value and order.
+func mergeJSON(path string, old []byte, keys []string, name string, want map[string]any, confirm func(string) bool) ([]byte, error) {
 	root := &orderedObject{}
 	if len(bytes.TrimSpace(old)) > 0 {
 		var err error
@@ -428,15 +450,15 @@ func mergeJSON(path string, old []byte, keys []string, want map[string]any, conf
 	if err != nil {
 		return nil, err
 	}
-	if cur, ok := servers.get(localServerName); ok {
+	if cur, ok := servers.get(name); ok {
 		if jsonEqual(cur, wantRaw) {
 			return nil, errAlreadyConfigured
 		}
-		if !confirm(fmt.Sprintf("%s already has a different %q server entry. Replace it?", path, localServerName)) {
+		if !confirm(fmt.Sprintf("%s already has a different %q entry. Replace it?", path, name)) {
 			return nil, errWriteDeclined
 		}
 	}
-	servers.set(localServerName, wantRaw)
+	servers.set(name, wantRaw)
 	for i := len(keys) - 1; i >= 0; i-- {
 		chain[i].set(keys[i], chain[i+1].marshal())
 	}
@@ -448,7 +470,10 @@ func mergeJSON(path string, old []byte, keys []string, want map[string]any, conf
 	return out.Bytes(), nil
 }
 
-// inlineMCPServers matches a top-level `mcp_servers = { ... }` assignment.
+// inlineMCPServers conservatively finds an mcp_servers assignment. The parsed
+// document must also have a top-level mcp_servers table before it can block a
+// merge. A text match inside a string or another table may refuse a safe
+// merge, but missing an inline table could leave Codex with invalid TOML.
 var inlineMCPServers = regexp.MustCompile(`(?m)^[ \t]*(mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*=`)
 
 // mergeTOML parses the Codex config, so an existing citadel server in any TOML
@@ -472,7 +497,7 @@ func mergeTOML(path string, old []byte, h harnessSpec, exe string, replace bool)
 				return nil, errAlreadyConfigured
 			}
 			if !replace {
-				return nil, fmt.Errorf("%s already defines mcp_servers.%s differently; edit it to match the block above, or re-run with --replace", path, localServerName)
+				return nil, entryDiffersError(fmt.Sprintf("%s already defines mcp_servers.%s differently; edit it to match the block above, or re-run with --replace", path, localServerName))
 			}
 			stripped, ok := stripTOMLServerTable(old)
 			if !ok {
@@ -629,7 +654,7 @@ func mergeHarnessConfig(h harnessSpec, path, exe string, confirm func(string) bo
 		if h.format == "toml" {
 			next, err = mergeTOML(path, content, h, exe, replace)
 		} else {
-			next, err = mergeJSON(path, content, h.keyPath(), h.entry(exe), confirm)
+			next, err = mergeJSON(path, content, h.keyPath(), h.entryKey(), h.entry(exe), confirm)
 		}
 		if err != nil {
 			return "", err
@@ -1053,7 +1078,17 @@ func olderInstalledCommandWarning(command string, env harnessEnv) string {
 func detectHarnessConfigs(env harnessEnv) []harnessConfigStatus {
 	exists := func(p string) bool {
 		fi, err := os.Stat(p)
-		return err == nil && fi.Mode().IsRegular()
+		if err == nil && fi.Mode().IsRegular() {
+			return true
+		}
+		// A bare command may rely on PATH (the docs' `citadel` entry);
+		// exec.LookPath resolves it the way a shell would (#1585).
+		if !filepath.IsAbs(p) {
+			if _, err := exec.LookPath(p); err == nil {
+				return true
+			}
+		}
+		return false
 	}
 	var out []harnessConfigStatus
 	for _, h := range harnesses {

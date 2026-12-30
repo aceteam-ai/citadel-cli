@@ -47,7 +47,7 @@ directory modes, registry integrity, entitlement/scope/data-class policy,
 enabled state, and a trusted vendor probe result. Unknown account identity is
 not uniqueness or authentication evidence.
 
-Remaining P1 work: safe default-home adoption; owner-bound seat probes;
+Remaining P1 work: default-home adoption for other harnesses; owner-bound seat probes;
 vendor status adapters that never open
 credential files; observed metadata and duplicate-account reconciliation;
 two-seat native isolation proof including keychain/secret-store/daemon behavior. The later
@@ -116,6 +116,7 @@ unprivileged caller's resolved home; there is no implicit node-state fallback:
 citadel harness seat init --registry-dir /absolute/private/registry
 citadel harness seat list --registry-dir /absolute/private/registry --json
 citadel harness seat add example-seat --harness codex --label Example --config-dir /absolute/home/seats/example --registry-dir /absolute/private/registry
+citadel harness seat add codex-default --harness codex --label Default --adopt-default --registry-dir /absolute/private/registry
 citadel harness seat enable example-seat --registry-dir /absolute/private/registry
 citadel harness seat disable example-seat --registry-dir /absolute/private/registry
 citadel harness seat remove example-seat --registry-dir /absolute/private/registry
@@ -142,8 +143,15 @@ Disable/remove change only the saved declaration, not any live process or vendor
 login. Add starts disabled with unknown auth; only declared entitlement, roots
 and ceiling are accepted. The owner is resolved, never supplied by a flag;
 observed plan, models, account and auth cannot be set by add. An existing
-directory is refused rather than adopted. Enable rechecks directory privacy but proves neither login nor
+directory is refused by ordinary add. Enable rechecks directory privacy but proves neither login nor
 launch permission.
+
+An explicit terminal-only `add codex-default --harness codex --adopt-default`
+binds the owner's existing default Codex directory after read-only directory
+privacy checks. It refuses a missing, linked, shared or already-bound path and
+never opens a vendor file. The declaration remains disabled with unknown auth
+and both probe and admission held. Other harness default homes are not adopted
+by this command.
 
 Add prints POSIX-shell human login instructions, never runs them or captures
 their output. Environment assignments are single-quoted and generated from the

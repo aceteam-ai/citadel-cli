@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"strings"
 
@@ -18,14 +19,18 @@ const (
 	MaxActionBytes = 16 << 10
 	MaxSchemaBytes = 32 << 10
 	MaxResultBytes = 64 << 10
+	// MaxScrollDelta bounds one scroll step in CSS pixels.
+	MaxScrollDelta = 10000
 )
 
 // Action is one model-selected browser step. Read-only v1 has no click, type,
 // key, script, or submit action, regardless of what the model asks for.
+// Scroll moves the viewport with a wheel event; it never clicks.
 type Action struct {
 	Kind     string          `json:"action"`
 	URL      string          `json:"url,omitempty"`
 	Selector string          `json:"selector,omitempty"`
+	DY       *float64        `json:"dy,omitempty"`
 	Result   json.RawMessage `json:"result,omitempty"`
 	Reason   string          `json:"reason,omitempty"`
 }
@@ -46,6 +51,9 @@ func DecodeAction(raw []byte) (Action, error) {
 		return Action{}, errors.New("model action must be one JSON object")
 	}
 	action.Kind = strings.TrimSpace(action.Kind)
+	if action.Kind != "scroll" && action.DY != nil {
+		return Action{}, errors.New("dy is only allowed on scroll")
+	}
 	switch action.Kind {
 	case "navigate":
 		if action.Selector != "" || len(action.Result) != 0 || action.Reason != "" {
@@ -62,6 +70,14 @@ func DecodeAction(raw []byte) (Action, error) {
 	case "extract":
 		if action.URL != "" || len(action.Result) != 0 || action.Reason != "" || len(action.Selector) > 512 {
 			return Action{}, errors.New("extract has invalid fields")
+		}
+	case "scroll":
+		if action.URL != "" || action.Selector != "" || len(action.Result) != 0 || action.Reason != "" {
+			return Action{}, errors.New("scroll has unrelated fields")
+		}
+		if action.DY == nil || math.IsNaN(*action.DY) || math.IsInf(*action.DY, 0) ||
+			*action.DY == 0 || math.Abs(*action.DY) > MaxScrollDelta {
+			return Action{}, errors.New("scroll requires a non-zero bounded dy")
 		}
 	case "done":
 		if action.URL != "" || action.Selector != "" || action.Reason != "" || len(action.Result) == 0 || !json.Valid(action.Result) {

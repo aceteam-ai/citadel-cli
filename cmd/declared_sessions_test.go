@@ -22,6 +22,9 @@ type declaredFakeLifecycle struct {
 	classification string
 }
 
+func (f *declaredFakeLifecycle) Report(context.Context) (*declaredsession.Report, error) {
+	return &declaredsession.Report{Sessions: []declaredsession.SessionReport{{Name: "fixture", State: "running"}}}, nil
+}
 func (f *declaredFakeLifecycle) result(action, name string) (declaredsession.ManagedStatus, error) {
 	f.action, f.name = action, name
 	classification := f.classification
@@ -293,4 +296,42 @@ func declaredCommandTempDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func TestDeclaredStatusWithoutNamePrintsTheReport(t *testing.T) {
+	command := newDeclaredSessionsCommand(func(string) (declaredLifecycle, func() error, error) {
+		return &declaredFakeLifecycle{}, func() error { return nil }, nil
+	})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"--node-config-dir", declaredCommandTempDir(t), "status"})
+	if err := command.Execute(); err != nil || !strings.Contains(output.String(), `"sessions":[{"name":"fixture","state":"running"`) {
+		t.Fatal(err, output.String())
+	}
+}
+
+func TestDeclaredStatusWithoutNameListsContainerSessions(t *testing.T) {
+	dir := declaredCommandTempDir(t)
+	saved := containerSessionReports
+	t.Cleanup(func() { containerSessionReports = saved })
+	var asked string
+	containerSessionReports = func(_ context.Context, nodeDir string) []declaredsession.SessionReport {
+		asked = nodeDir
+		return []declaredsession.SessionReport{{Name: "box", Runtime: "container", State: "asleep"}}
+	}
+	command := newDeclaredSessionsCommand(func(string) (declaredLifecycle, func() error, error) {
+		return &declaredFakeLifecycle{}, func() error { return nil }, nil
+	})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(new(bytes.Buffer))
+	command.SetArgs([]string{"--node-config-dir", dir, "status"})
+	if err := command.Execute(); err != nil || asked != dir {
+		t.Fatal(err, asked)
+	}
+	want := `"sessions":[{"name":"fixture","state":"running","restarts":0},{"name":"box","runtime":"container","state":"asleep","restarts":0}]`
+	if !strings.Contains(output.String(), want) {
+		t.Fatal(output.String())
+	}
 }

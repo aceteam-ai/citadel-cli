@@ -21,19 +21,19 @@ type CobrowseTaskHandler struct {
 	orgID          string
 	nodeID         string
 	engines        func(context.Context) []status.LocalEngine
-	desktopEnabled func() bool
+	browserEnabled func() bool
 	passcode       jobs.ShellGate
 }
 
 func (h *CobrowseTaskHandler) CanHandle(kind string) bool {
-	return kind == JobTypeCobrowseTask && h.desktopEnabled != nil && h.desktopEnabled()
+	return kind == JobTypeCobrowseTask && h.browserEnabled != nil && h.browserEnabled()
 }
 
 func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWriter) (*JobResult, error) {
 	refuse := func(err error) (*JobResult, error) {
 		return &JobResult{Status: JobStatusFailure, Error: err}, err
 	}
-	if h.desktopEnabled == nil || !h.desktopEnabled() {
+	if h.browserEnabled == nil || !h.browserEnabled() {
 		return refuse(legacyPermissionRefusal(JobTypeCobrowseTask))
 	}
 	if job == nil {
@@ -176,4 +176,20 @@ func (b taskSessionBrowser) Extract(ctx context.Context, id, selector string) (s
 		return "", cobrowsetask.ErrNeedsHuman
 	}
 	return result, err
+}
+
+// taskScrollPoint is where the wheel event lands. The session manager scrolls
+// the nearest scrollable container under that point, else the page itself.
+const taskScrollPoint = 1.0
+
+func (b taskSessionBrowser) Scroll(ctx context.Context, id string, dy float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	x, y := taskScrollPoint, taskScrollPoint
+	_, err := b.manager.Scroll(id, "", &x, &y, 0, dy)
+	if errors.Is(err, platform.ErrHandedOff) {
+		return cobrowsetask.ErrNeedsHuman
+	}
+	return err
 }

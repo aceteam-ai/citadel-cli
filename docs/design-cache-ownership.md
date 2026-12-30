@@ -408,7 +408,7 @@ names below are the authorities; read them, not this list, for exact behavior):
   through `pullLlamaCppGGUF` (raw `--local-dir` GGUF layout into
   `llamaCppCacheDir()`, with `runGGUFDiskPreflight` netting against
   `alreadyCachedGGUFBytes`) instead of `pullHuggingFace`.
-- **P6's llamacpp half shipped with P1.** `evictLlamaCppGGUF`
+- **P6's llamacpp half shipped with P1.** `evictModelFile`
   (`internal/jobs/model_cache_evict.go`) evicts an exact cached filename
   from the raw GGUF dir. The rest of P6 (bonsai eviction, resolving a repo
   id to "whichever files belong to it") is exactly what the P2 index
@@ -625,7 +625,7 @@ it impossible for hf-hub.
 | `ensureOllamaModel` (#543, the SERVICE_START native-ollama pull) | `internal/jobs/service_handler.go:1252` | Upsert native entry when its pull actually ran — **the one pull site NOT inside `MODEL_CACHE_PULL`**; missing it reopens #739's gap under a new name |
 | `evictOllama` | `internal/jobs/model_cache_evict.go` | Remove entry on success |
 | `evictHuggingFace` | `internal/jobs/model_cache_evict.go` | Remove entry on success |
-| `evictLlamaCppGGUF` | `internal/jobs/model_cache_evict.go` | Remove the file from its entry's `files`; drop the entry when empty |
+| `evictModelFile` | `internal/jobs/model_cache_evict.go` | Remove the file from its entry's `files`; drop the entry when empty |
 
 **Known NON-sites, named so nobody hunts for missing wiring later:**
 
@@ -666,7 +666,7 @@ func (s *Store) ReconcileScan(cacheRoot string) error            // backfill, §
 What each follow-on consumes (hooks designed here; features NOT built here):
 
 - **P6, exact-provenance eviction:** `MODEL_CACHE_EVICT` for a gguf repo id
-  (which `evictLlamaCppGGUF` today honestly refuses) becomes
+  (which `evictModelFile` today honestly refuses) becomes
   `FilesFor("llamacpp", repoID)` → remove each verified file → `RemoveFile`.
   Bonsai eviction is the same three lines. The existing exact-filename path
   stays as the index-miss fallback.
@@ -1193,7 +1193,7 @@ side-effectful executor.
 - **Executor:** `jobs.RunCacheGC` — owns Verify, the per-eviction residency
   re-check, the statfs remeasure loop, and deletion via the SAME per-family
   cores `MODEL_CACHE_EVICT` uses. Concretely: factor the deletion bodies of
-  `evictHuggingFace`/`evictLlamaCppGGUF`/`evictOllama` into
+  `evictHuggingFace`/`evictModelFile`/`evictOllama` into
   JobContext-independent helpers both callers share — one deletion
   implementation per family, and the index updates
   (`removeCacheIndexEntry`-equivalent) ride the shared helpers. GC never

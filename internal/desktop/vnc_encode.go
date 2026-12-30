@@ -30,6 +30,12 @@ const zrleTileSize = 64
 // The full frame is assumed to be frameW pixels wide and 4 bytes per pixel.
 func extractRect(pix []byte, frameW, x, y, w, h int) []byte {
 	out := make([]byte, w*h*4)
+	extractRectInto(out, pix, frameW, x, y, w, h)
+	return out
+}
+
+// extractRectInto is extractRect writing into out, which must hold w*h*4 bytes.
+func extractRectInto(out, pix []byte, frameW, x, y, w, h int) {
 	for row := 0; row < h; row++ {
 		srcStart := ((y+row)*frameW + x) * 4
 		dstStart := row * w * 4
@@ -43,7 +49,6 @@ func extractRect(pix []byte, frameW, x, y, w, h int) []byte {
 			dst[i+3] = src[i+3]
 		}
 	}
-	return out
 }
 
 // writeRawRectHeader writes the 12-byte rectangle header (x, y, w, h, encoding).
@@ -61,7 +66,13 @@ func writeRawRectHeader(buf *bytes.Buffer, x, y, w, h int, encoding int32) {
 // the sub-rectangle (x, y, w, h) of the frame to buf.
 func encodeRawRect(buf *bytes.Buffer, pix []byte, frameW, x, y, w, h int) {
 	writeRawRectHeader(buf, x, y, w, h, encodingRaw)
-	buf.Write(extractRect(pix, frameW, x, y, w, h))
+	// Swap pixels straight into buf's spare capacity instead of allocating a
+	// per-rect copy.
+	n := w * h * 4
+	buf.Grow(n)
+	dst := buf.AvailableBuffer()[:n]
+	extractRectInto(dst, pix, frameW, x, y, w, h)
+	buf.Write(dst)
 }
 
 // zrleEncoder holds the per-connection zlib stream that ZRLE rectangles are
@@ -70,7 +81,9 @@ func encodeRawRect(buf *bytes.Buffer, pix []byte, frameW, x, y, w, h int) {
 // created once per client and reused, never per frame.
 type zrleEncoder struct {
 	zbuf bytes.Buffer
-	zw   *zlib.Writer
+	// tiles is scratch for the uncompressed tile stream, reused across rects.
+	tiles bytes.Buffer
+	zw    *zlib.Writer
 }
 
 func newZRLEEncoder() *zrleEncoder {
@@ -103,7 +116,9 @@ func (e *zrleEncoder) encodeZRLERect(buf *bytes.Buffer, pix []byte, frameW, x, y
 	writeRawRectHeader(buf, x, y, w, h, encodingZRLE)
 
 	// Build the uncompressed ZRLE tile stream for this rect.
-	tiles := buildZRLETiles(pix, frameW, x, y, w, h)
+	e.tiles.Reset()
+	appendZRLETiles(&e.tiles, pix, frameW, x, y, w, h)
+	tiles := e.tiles.Bytes()
 
 	// Write tiles to the continuous zlib stream and flush so the client can
 	// decode this rect immediately. Flush emits a Z_SYNC_FLUSH boundary.
@@ -128,6 +143,13 @@ func (e *zrleEncoder) encodeZRLERect(buf *bytes.Buffer, pix []byte, frameW, x, y
 // CPIXELs (3 bytes/pixel). Exported indirectly via tests.
 func buildZRLETiles(pix []byte, frameW, x, y, w, h int) []byte {
 	var out bytes.Buffer
+	appendZRLETiles(&out, pix, frameW, x, y, w, h)
+	return out.Bytes()
+}
+
+// appendZRLETiles is buildZRLETiles appending to a caller-owned buffer.
+func appendZRLETiles(out *bytes.Buffer, pix []byte, frameW, x, y, w, h int) {
+	out.Grow(h*w*3 + (h/zrleTileSize+1)*(w/zrleTileSize+1))
 	for ty := 0; ty < h; ty += zrleTileSize {
 		th := zrleTileSize
 		if ty+th > h {
@@ -157,7 +179,6 @@ func buildZRLETiles(pix []byte, frameW, x, y, w, h int) []byte {
 			}
 		}
 	}
-	return out.Bytes()
 }
 
 // dirtyTiles compares the previous and current frames (both native BGRX,
@@ -183,16 +204,12 @@ func dirtyTiles(prev, cur []byte, frameW, frameH int) []image.Rectangle {
 		// Track a run of contiguous changed tile-columns to coalesce into one
 		// rectangle per band.
 		runStart := -1
-		for tx := 0; tx <= frameW; tx += zrleTileSize {
-			changed := false
-			if tx < frameW {
-				tw := zrleTileSize
-				if tx+tw > frameW {
-					tw = frameW - tx
-				}
-				changed = tileChanged(prev, cur, frameW, tx, ty, tw, th)
+		for tx := 0; tx < frameW; tx += zrleTileSize {
+			tw := zrleTileSize
+			if tx+tw > frameW {
+				tw = frameW - tx
 			}
-			if changed {
+			if tileChanged(prev, cur, frameW, tx, ty, tw, th) {
 				if runStart < 0 {
 					runStart = tx
 				}
@@ -200,6 +217,11 @@ func dirtyTiles(prev, cur []byte, frameW, frameH int) []image.Rectangle {
 				rects = append(rects, image.Rect(runStart, ty, tx, ty+th))
 				runStart = -1
 			}
+		}
+		// Close a run that reaches the right edge. The edge is not always a
+		// tile boundary, so this cannot be left to the loop.
+		if runStart >= 0 {
+			rects = append(rects, image.Rect(runStart, ty, frameW, ty+th))
 		}
 	}
 	return rects
@@ -226,6 +248,13 @@ func tileChanged(prev, cur []byte, frameW, tx, ty, tw, th int) bool {
 // rects must already be clamped to the frame bounds.
 func writeFramebufferUpdateRects(w io.Writer, pix []byte, frameW int, rects []image.Rectangle, zEnc *zrleEncoder) error {
 	var buf bytes.Buffer
+	return writeFramebufferUpdateRectsBuf(w, &buf, pix, frameW, rects, zEnc)
+}
+
+// writeFramebufferUpdateRectsBuf is writeFramebufferUpdateRects building the
+// message in buf, which is reset first so a caller can reuse it across frames.
+func writeFramebufferUpdateRectsBuf(w io.Writer, buf *bytes.Buffer, pix []byte, frameW int, rects []image.Rectangle, zEnc *zrleEncoder) error {
+	buf.Reset()
 
 	// Drop any degenerate rectangles up front so the number-of-rects header
 	// always matches the rectangles actually written (a mismatch desyncs the
@@ -248,11 +277,11 @@ func writeFramebufferUpdateRects(w io.Writer, pix []byte, frameW int, rects []im
 		x, y := r.Min.X, r.Min.Y
 		rw, rh := r.Dx(), r.Dy()
 		if zEnc != nil {
-			if err := zEnc.encodeZRLERect(&buf, pix, frameW, x, y, rw, rh); err != nil {
+			if err := zEnc.encodeZRLERect(buf, pix, frameW, x, y, rw, rh); err != nil {
 				return err
 			}
 		} else {
-			encodeRawRect(&buf, pix, frameW, x, y, rw, rh)
+			encodeRawRect(buf, pix, frameW, x, y, rw, rh)
 		}
 	}
 

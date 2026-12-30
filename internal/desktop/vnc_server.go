@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"log"
 	"net"
@@ -358,63 +357,21 @@ func (s *VNCServer) rfbSession(conn net.Conn) {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
-		// Per-connection state: the previous captured frame (native BGRX) for
-		// dirty-rectangle diffing, and the continuous ZRLE zlib stream.
-		var prevFrame []byte
-		var zEnc *zrleEncoder
-		defer func() {
-			if zEnc != nil {
-				zEnc.Close()
-			}
-		}()
-
-		for {
-			select {
-			case <-s.stopCh:
-				return
-			case incremental := <-updateRequested:
-				frame, err := s.capturer.Capture()
-				if err != nil {
-					s.logger.Printf("capture error: %v", err)
-					continue
-				}
-
+		fs := &frameSender{
+			capturer: s.capturer,
+			logger:   s.logger,
+			conn:     conn,
+			writeMu:  &writeMu,
+			useZRLE: func() bool {
 				encMu.Lock()
-				useZRLE := zrleEnabled
-				encMu.Unlock()
-
-				if useZRLE && zEnc == nil {
-					zEnc = newZRLEEncoder()
-				}
-
-				// Determine the rectangles to send. A non-incremental request,
-				// or the first frame of a connection, sends the full frame.
-				// Otherwise diff against the previous frame on a 64x64 tile grid.
-				frameW, frameH := frame.Width(), frame.Height()
-				var rects []image.Rectangle
-				if !incremental || prevFrame == nil {
-					rects = []image.Rectangle{image.Rect(0, 0, frameW, frameH)}
-				} else {
-					rects = dirtyTiles(prevFrame, frame.Pix, frameW, frameH)
-				}
-
-				activeEnc := zEnc
-				if !useZRLE {
-					activeEnc = nil
-				}
-
-				writeMu.Lock()
-				err = writeFramebufferUpdateRects(conn, frame.Pix, frameW, rects, activeEnc)
-				writeMu.Unlock()
-				if err != nil {
-					return // connection dead
-				}
-
-				// Stash a copy of this frame as the diff baseline. Capture
-				// returns a fresh buffer each call, so we can retain it.
-				prevFrame = frame.Pix
-			}
+				defer encMu.Unlock()
+				return zrleEnabled
+			},
 		}
+		defer fs.close()
+		// Captures happen only on ticks of the FPS ticker, so the configured
+		// frame rate bounds capture work per connection.
+		fs.run(s.stopCh, updateRequested, ticker.C)
 	}()
 
 	// Client message reader loop

@@ -545,6 +545,10 @@ type ControlCenter struct {
 	pmgr     *PageManager
 	rootView tview.Primitive
 
+	// applyAsync runs a permission Apply callback off the UI goroutine. Nil
+	// means a plain goroutine; tests set it to run inline.
+	applyAsync func(fn func())
+
 	// Callbacks
 	refreshFn          func() (StatusData, error)
 	startServiceFn     func(name string) error
@@ -749,6 +753,14 @@ type PermissionsCallbacks struct {
 	// back fields that changed on disk since (for example co-browse
 	// public-only). Save is the fallback.
 	SaveToggle func(name string, enabled bool) error
+	// Apply, when set, makes a saved toggle take effect in this process
+	// (for example starting or stopping the terminal listener for Console).
+	// It runs off the UI goroutine after a successful save and returns a
+	// short state for the activity log ("applied live", "applies when the
+	// network connects", ...). An error means the change is saved but not
+	// in effect until Control Center restarts. Without Apply, only Shell is
+	// reported live and every other toggle is reported as restart pending.
+	Apply func(name string, enabled bool) (string, error)
 }
 
 // SharingCallbacks manages the organizations this node is shared with. Load
@@ -1698,7 +1710,7 @@ func (cc *ControlCenter) startSelectedService() {
 // avoid a heavy import for one predicate).
 func isFabricManagedEngine(name string) bool {
 	n := strings.ToLower(name)
-	for _, e := range []string{"vllm", "ollama", "llamacpp", "llama.cpp", "llama-cpp", "bonsai", "sglang"} {
+	for _, e := range []string{"vllm", "ollama", "llamacpp", "llama.cpp", "llama-cpp", "llamampere", "bonsai", "sglang"} {
 		if strings.Contains(n, e) {
 			return true
 		}

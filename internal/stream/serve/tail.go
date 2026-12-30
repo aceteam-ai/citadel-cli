@@ -185,7 +185,14 @@ func (t *tailer) initial(ctx context.Context) (*lineReader, error) {
 // The prefix is immutable while a log grows. It distinguishes a checkpointed
 // file from a later file that happens to receive the same inode. Older
 // checkpoints without an anchor cannot safely resume a predecessor.
+//
+// A checkpoint at offset 0 (a file that was empty when it was recorded) has
+// nothing to anchor and matches any file with its inode: every byte of such a
+// file is unread, so reading it from the start loses and repeats nothing.
 func matchesPrefix(f *os.File, p Position) bool {
+	if p.Offset == 0 && p.PrefixBytes == 0 && p.PrefixSHA256 == "" {
+		return true
+	}
 	if p.Offset <= 0 || p.PrefixBytes <= 0 || p.PrefixBytes > maxPrefixBytes || p.PrefixBytes > p.Offset || len(p.PrefixSHA256) != sha256.Size*2 {
 		return false
 	}
@@ -249,7 +256,7 @@ func (t *tailer) drainPredecessor(ctx context.Context) error {
 			if _, err := f.Seek(t.start.Offset, io.SeekStart); err != nil {
 				return err
 			}
-			r := &lineReader{f: f, ino: ino, off: t.start.Offset, read: t.start.Offset}
+			r := &lineReader{f: f, ino: ino, off: t.start.Offset, read: t.start.Offset, prefixBytes: t.start.PrefixBytes, prefixHash: t.start.PrefixSHA256}
 			if err := t.readAvailable(ctx, r); err != nil {
 				return err
 			}
@@ -407,6 +414,11 @@ func (t *tailer) emit(ctx context.Context, r *lineReader, line []byte, start int
 	return t.emitAt(ctx, r, line, start, oversize, r.off)
 }
 
+// fileLineRef names a file line by inode and the byte offset it starts at.
+func fileLineRef(ino uint64, start int64) string {
+	return strconv.FormatUint(ino, 10) + ":" + strconv.FormatInt(start, 10)
+}
+
 func (t *tailer) emitAt(ctx context.Context, r *lineReader, line []byte, start int64, oversize bool, resume int64) error {
 	if oversize && len(line) > deadLetterPrefix {
 		line = line[:deadLetterPrefix]
@@ -417,7 +429,7 @@ func (t *tailer) emitAt(ctx context.Context, r *lineReader, line []byte, start i
 		line:     string(line),
 		oversize: oversize,
 		pos:      t.position(r, resume),
-		ref:      strconv.FormatUint(r.ino, 10) + ":" + strconv.FormatInt(start, 10),
+		ref:      fileLineRef(r.ino, start),
 		at:       time.Now(),
 	})
 }

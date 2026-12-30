@@ -56,7 +56,7 @@ func TestViewerPageInRealBrowser(t *testing.T) {
 	}
 	waitText("#session-goal", "Fixture goal")
 	waitText("#agent-line", "No agent connected")
-	waitText("#approval", "Allow this agent")
+	waitText("#approval", "The agent may click, type, replace what is in fields and press keys")
 
 	// A selector click can land before layout settles (the known #13280
 	// race, owned by S2), so retry the click until the server sees it.

@@ -52,6 +52,11 @@ const (
 	// ReasonHarnessUnverified refuses a send whose bound process the node
 	// cannot positively identify as one harness kind.
 	ReasonHarnessUnverified = "harness_unverified"
+	// ReasonMultilineUnsupported refuses a message containing LF. tmux wraps
+	// a paste in bracketed-paste markers only when the pane's application
+	// asked for them, and the node cannot read that mode, so a raw LF could
+	// submit early in a harness that did not.
+	ReasonMultilineUnsupported = "multiline_unsupported"
 )
 
 // sendableHarnesses are the harness kinds whose screens ReadScreen has been
@@ -302,6 +307,65 @@ func (s *Service) captureText(ctx context.Context, p pane) (string, error) {
 	return string(raw), nil
 }
 
+// captureWithHistory reads the visible screen plus all available history,
+// wrapped lines joined, for scrubbing only. Reading from the start of history
+// keeps a credential wrapped across more than a few rows whole for the
+// detector. Its text is never returned unscrubbed and its history lines are
+// never returned at all.
+func (s *Service) captureWithHistory(ctx context.Context, p pane) (string, error) {
+	raw, err := s.Exec(ctx, nil, "capture-pane", "-p", "-J", "-S", "-", "-t", p.id)
+	if err != nil || !utf8.Valid(raw) {
+		return "", &Refusal{Reason: ReasonTmuxUnavailable}
+	}
+	return string(raw), nil
+}
+
+func lineCount(text string) int {
+	if text == "" {
+		return 0
+	}
+	return strings.Count(text, "\n") + 1
+}
+
+// scrubVisible scrubs extended (history plus screen) as a whole and returns
+// only the part of it that visible (the screen alone) shows: its last lines,
+// and of the top one only the visible suffix when the screen starts inside a
+// wrapped line. A redaction that starts above the cut is kept as one
+// [REDACTED] marker at the start of the result, so a secret wrapped across the
+// top edge is never partly exposed. When the two reads disagree (the screen
+// changed between them), no bytes from the earlier capture are returned; the
+// visible screen is scrubbed on its own instead.
+func scrubVisible(extended, visible string, extra ...string) string {
+	if visible == "" {
+		return ""
+	}
+	visibleLines := strings.Split(visible, "\n")
+	extendedLines := strings.Split(extended, "\n")
+	offset := len(extendedLines) - len(visibleLines)
+	if offset < 0 {
+		return scrubText(visible, extra...)
+	}
+	for i := 1; i < len(visibleLines); i++ {
+		if visibleLines[i] != extendedLines[offset+i] {
+			return scrubText(visible, extra...)
+		}
+	}
+	top := visibleLines[0]
+	first := extendedLines[offset]
+	cut := 0
+	for i := 0; i < offset; i++ {
+		cut += len(extendedLines[i]) + 1
+	}
+	if offset > 0 && top == "" {
+		return scrubText(visible, extra...)
+	}
+	if top != first && (top == "" || len(first) < len(top) || !strings.HasSuffix(first, top)) {
+		return scrubText(visible, extra...)
+	}
+	cut += len(first) - len(top)
+	return scrubFrom(extended, cut, redactionSpans(extended, extra...))
+}
+
 // latestActivity is the newest key-press time of any client attached to the
 // pane's session, or zero when none is attached.
 func (s *Service) latestActivity(ctx context.Context, p pane) (time.Time, error) {
@@ -400,6 +464,10 @@ func (s *Service) capture(ctx context.Context, paneID string, maxBytes int, pane
 			return CaptureResult{}, &Refusal{Reason: "binding_mismatch"}
 		}
 	}
+	extended, err := s.captureWithHistory(ctx, p)
+	if err != nil {
+		return CaptureResult{}, err
+	}
 	text, err := s.captureText(ctx, p)
 	if err != nil {
 		return CaptureResult{}, err
@@ -409,7 +477,9 @@ func (s *Service) capture(ctx context.Context, paneID string, maxBytes int, pane
 	}
 	capturedAt := s.now().UTC().Format(time.RFC3339)
 	text = trimScreen(text)
-	scrubbed := Scrub(text, extra...)
+	// The visible capture decides only how many lines are returned; every
+	// returned byte comes from the scrubbed capture that includes history.
+	scrubbed := scrubVisible(trimScreen(extended), text, extra...)
 	tail := Scrub(tailBytes(scrubbed, maxBytes), extra...)
 	result := CaptureResult{Tail: tailBytes(tail, maxBytes), CapturedAt: capturedAt, Evidence: "none"}
 	screen := ReadScreen(text)
@@ -450,18 +520,67 @@ func tailBytes(s string, n int) string {
 // Scrub replaces every credential trust.CheckSecrets finds, and every literal
 // in extra, with [REDACTED].
 func Scrub(text string, extra ...string) string {
+	text = replaceLiterals(text, extra...)
+	merged := secretSpans(text)
+	if len(merged) == 0 {
+		return text
+	}
+	var b strings.Builder
+	pos := 0
+	for _, span := range merged {
+		b.WriteString(text[pos:span[0]])
+		b.WriteString("[REDACTED]")
+		pos = span[1]
+	}
+	b.WriteString(text[pos:])
+	return b.String()
+}
+
+func replaceLiterals(text string, extra ...string) string {
 	for _, value := range extra {
 		if value != "" {
 			text = strings.ReplaceAll(text, value, "[REDACTED]")
 		}
 	}
+	return text
+}
+
+// secretSpans returns the sorted, merged byte spans of every credential
+// trust.CheckSecrets finds in text.
+func secretSpans(text string) [][2]int {
 	findings := trust.CheckSecrets("", text)
 	if len(findings) == 0 {
-		return text
+		return nil
 	}
 	spans := make([][2]int, 0, len(findings))
 	for _, f := range findings {
 		spans = append(spans, [2]int{f.Start, f.End})
+	}
+	return mergeSpans(spans)
+}
+
+func redactionSpans(text string, extra ...string) [][2]int {
+	spans := secretSpans(text)
+	for _, value := range extra {
+		if value == "" {
+			continue
+		}
+		for off := 0; off < len(text); {
+			i := strings.Index(text[off:], value)
+			if i < 0 {
+				break
+			}
+			start := off + i
+			spans = append(spans, [2]int{start, start + len(value)})
+			off = start + len(value)
+		}
+	}
+	return mergeSpans(spans)
+}
+
+func mergeSpans(spans [][2]int) [][2]int {
+	if len(spans) == 0 {
+		return nil
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
 	merged := spans[:1]
@@ -475,10 +594,23 @@ func Scrub(text string, extra ...string) string {
 		}
 		merged = append(merged, span)
 	}
+	return merged
+}
+
+func scrubText(text string, extra ...string) string {
+	return scrubFrom(text, 0, redactionSpans(text, extra...))
+}
+
+func scrubFrom(text string, cut int, spans [][2]int) string {
 	var b strings.Builder
-	pos := 0
-	for _, span := range merged {
-		b.WriteString(text[pos:span[0]])
+	pos := cut
+	for _, span := range spans {
+		if span[1] <= cut {
+			continue
+		}
+		if span[0] > pos {
+			b.WriteString(text[pos:span[0]])
+		}
 		b.WriteString("[REDACTED]")
 		pos = span[1]
 	}
@@ -615,6 +747,11 @@ func (s *Service) send(ctx context.Context, req SendRequest, fp string) SendResu
 	} else if ok {
 		return replay(prior, fp)
 	}
+	// Before any tmux call and without a record, like sendRefusal: the
+	// refusal depends only on the message, and lifting it later may send it.
+	if strings.Contains(req.Message, "\n") {
+		return SendResult{Status: StatusRejected, Reason: ReasonMultilineUnsupported}
+	}
 	reject := func(reason string) SendResult {
 		prior, existed, err := s.Ledger.Reserve(req.OfferID, Entry{Fingerprint: fp, Status: StatusRejected, Reason: reason}, s.now())
 		switch {
@@ -729,8 +866,8 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 		return SendResult{Status: StatusRejected, Reason: reason}
 	}
 	// -p wraps the text in bracketed-paste markers when the harness asked for
-	// them, and -r keeps LF as LF, so a newline inside the message is text,
-	// never an extra submit. -d deletes the buffer once pasted.
+	// them, and -r keeps LF as LF. Send refuses a message holding LF, because
+	// without the markers a raw LF can submit early. -d deletes the buffer.
 	if _, err := s.Exec(ctx, nil, "paste-buffer", "-d", "-p", "-r", "-b", buffer, "-t", p.id); err != nil {
 		_, _ = s.Exec(context.WithoutCancel(ctx), nil, "delete-buffer", "-b", buffer)
 		return unknown
@@ -762,6 +899,11 @@ func (s *Service) submit(ctx context.Context, p pane, message string, start time
 		return unknown
 	}
 	if s.settle(ctx) != nil {
+		return unknown
+	}
+	// A key press from any attached client since the send began may have
+	// landed before, with or after the Enter: the outcome is then unknown.
+	if latest, err := s.latestActivity(ctx, again); err != nil || (!latest.IsZero() && !latest.Before(start.Truncate(time.Second))) {
 		return unknown
 	}
 	text, err := s.captureText(ctx, again)

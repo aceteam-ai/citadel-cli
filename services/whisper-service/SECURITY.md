@@ -42,11 +42,13 @@ header, then run:
 ```sh
 pip-audit -r requirements.txt --no-deps --disable-pip \
   --ignore-vuln GHSA-rrmf-rvhw-rf47 \
-  --ignore-vuln GHSA-h35f-9h28-mq5c
+  --ignore-vuln GHSA-h35f-9h28-mq5c \
+  --ignore-vuln GHSA-rr9w-vmjp-9cg9
 ```
 
-The exceptions are narrow and currently unavoidable with the newest matching
-CPU Torch/Torchaudio ABI published for Python 3.12:
+The first two exceptions are narrow and currently unavoidable with the newest
+matching CPU Torch/Torchaudio ABI published for Python 3.12. The Pillow exception
+is temporary because no patched release exists:
 
 - `GHSA-rrmf-rvhw-rf47` is a low-severity `torch.jit.script` memory-corruption
   issue fixed in Torch 2.13. This sidecar never imports or calls TorchScript.
@@ -56,6 +58,11 @@ CPU Torch/Torchaudio ABI published for Python 3.12:
   distributions on macOS filesystems. Setuptools is present because Torch
   requires a version below 82. The Linux runtime never builds or publishes an
   sdist.
+- `GHSA-rr9w-vmjp-9cg9` is a medium-severity crash in Pillow ImageMath integer
+  division and modulo, affecting versions through 13.0.0. This sidecar transcribes
+  audio and never imports Pillow or ImageMath; Pillow is present as a matplotlib
+  dependency. When a fixed Pillow is released, pin it and remove this exception
+  in the same change (#2731).
 
 Pip Audit reports direct URL requirements as unversioned skips, so reviewers
 must also verify the two wheel URLs and hashes in both input and lock. CI pins

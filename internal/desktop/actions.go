@@ -204,8 +204,7 @@ func ExecuteActions(ctx context.Context, actions []Action) error {
 	case "linux":
 		return executeLinuxActions(ctx, actions)
 	case "darwin":
-		// TODO: cliclick for macOS
-		return fmt.Errorf("actions not implemented on macOS")
+		return errMacInputUnavailable
 	case "windows":
 		// TODO: PowerShell/SendInput for Windows
 		return fmt.Errorf("actions not implemented on Windows")

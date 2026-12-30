@@ -103,6 +103,9 @@ that system networking cannot.`,
   citadel connect`,
 	Args: cobra.MaximumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		// Ride a running worker's mesh rather than rewriting its state (#2351).
+		network.PreferWorkerSessionAttach()
+
 		// Bare-target mode: a single target (name or IP) with no :port,
 		// shared with 'citadel ssh' via connectToNode (#754). A port
 		// (host:port) always routes to the existing raw-TCP path below,

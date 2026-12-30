@@ -27,7 +27,7 @@ func (job Job) Format(state fmt.State, verb rune) {
 		return
 	}
 	if jobprivacy.IsPrivatePayload(job.Type) {
-		_, _ = io.WriteString(state, "<FILE_FETCH job; payload omitted>")
+		_, _ = io.WriteString(state, "<credential-bearing job; payload omitted>")
 		return
 	}
 	type plain Job

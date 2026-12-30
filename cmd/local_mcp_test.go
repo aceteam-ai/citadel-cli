@@ -33,6 +33,9 @@ type cmdFakeBrowser struct {
 	landing, title string
 	// target, when set, is what InspectTarget reports.
 	target *platform.TargetInfo
+	// typeOpts and keyMods record the last targeted edit, for argument tests.
+	typeOpts platform.TypeOptions
+	keyMods  int
 }
 
 func newCmdFakeBrowser() *cmdFakeBrowser {
@@ -120,10 +123,22 @@ func (f *cmdFakeBrowser) Click(id, _ string, _, _ *float64) (platform.CobrowseSe
 	return st, err
 }
 func (f *cmdFakeBrowser) Type(id, _ string) (platform.CobrowseSessionStatus, error) { return f.ok(id) }
+func (f *cmdFakeBrowser) TypeWith(id, _ string, o platform.TypeOptions) (platform.CobrowseSessionStatus, error) {
+	f.mu.Lock()
+	f.typeOpts = o
+	f.mu.Unlock()
+	return f.ok(id)
+}
 func (f *cmdFakeBrowser) Select(id, _, v, l string) (platform.SelectResult, error) {
 	return platform.SelectResult{Value: v, Label: l}, f.gate(id)
 }
 func (f *cmdFakeBrowser) Key(id, _ string) (platform.CobrowseSessionStatus, error) { return f.ok(id) }
+func (f *cmdFakeBrowser) KeyWith(id, _ string, modifiers int) (platform.CobrowseSessionStatus, error) {
+	f.mu.Lock()
+	f.keyMods = modifiers
+	f.mu.Unlock()
+	return f.ok(id)
+}
 func (f *cmdFakeBrowser) Scroll(id, _ string, _, _ *float64, _, _ float64) (platform.CobrowseSessionStatus, error) {
 	return f.ok(id)
 }

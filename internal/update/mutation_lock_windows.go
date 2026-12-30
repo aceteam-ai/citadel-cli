@@ -402,6 +402,57 @@ func (l *mutationLock) Release() error {
 	return closeErr
 }
 
+// createStageFile creates the same-directory swap stage. A new file's owner is
+// the token's default owner, which for an elevated administrator is
+// BUILTIN\Administrators, not the user. When the worker user owns the
+// installed executable (a per-user install), the stage is created with that
+// user as its explicit owner, so the owner check in setStageOwner holds. The
+// descriptor carries no DACL, so the directory's inherited ACEs still apply.
+// Any other caller keeps the default owner and the owner check decides.
+func createStageFile(dir string, identity installedIdentity) (*os.File, error) {
+	if identity.owner == nil || !currentTokenUserIs(identity.owner) {
+		return os.CreateTemp(dir, ".citadel-update-stage-")
+	}
+	sd, err := windows.SecurityDescriptorFromString("O:" + identity.owner.String())
+	if err != nil {
+		return nil, err
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	for tries := 0; tries < 16; tries++ {
+		var random [12]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, ".citadel-update-stage-"+hex.EncodeToString(random[:]))
+		path16, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			return nil, err
+		}
+		h, err := windows.CreateFile(path16, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, sa, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if errors.Is(err, windows.ERROR_FILE_EXISTS) {
+			continue
+		}
+		if err != nil {
+			return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		}
+		return os.NewFile(uintptr(h), path), nil
+	}
+	return nil, fmt.Errorf("could not allocate unique swap stage in %s", dir)
+}
+
+func currentTokenUserIs(sid *windows.SID) bool {
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return false
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return false
+	}
+	return user.User.Sid.Equals(sid)
+}
+
 func setStageOwner(file *os.File, identity installedIdentity) error {
 	sd, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {

@@ -58,6 +58,18 @@ not CUDA). Take them with the next bump.
    new pin, while an operator-edited file is preserved.
 5. Run the smoke test below, then the `services` and `internal/compose` tests.
 
+## llamAmpere
+
+`services/compose/llamampere.yml` pins `ghcr.io/jakeatx/llamampere`, a llama.cpp
+fork for NVIDIA Ampere cards, the same way. Upstream does not publish a
+container image for every release, so pick the newest `server-cuda12-v<version>`
+tag that resolves (`docker manifest inspect`), not the newest release. The tag
+is an OCI index for linux/amd64 only; the image is built for compute capability
+8.6 and needs an AVX2 CPU. On a bump, also recheck the preset names in
+`services/extra_args.go`, that `--no-cache-disk` still exists, and register the
+new template hash in `KnownComposeHashes["llamampere"]`. The smoke script below
+does not cover this image; its check is a chat completion on an Ampere node.
+
 ## Release smoke step
 
 Before the `VERSION` bump PR merges (so before any tag exists), the release

@@ -86,6 +86,9 @@ REQUIREMENTS:
   citadel ssh gpu-node-1 --passcode 123456`,
 	Args: cobra.MaximumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		// Ride a running worker's mesh rather than rewriting its state (#2351).
+		network.PreferWorkerSessionAttach()
+
 		// Ensure network connection (also needed for the interactive picker
 		// below, before connectToNode gets a chance to ensure it itself).
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

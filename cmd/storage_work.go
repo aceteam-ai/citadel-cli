@@ -180,6 +180,9 @@ func storageJobHandlers(workspace, permissionsDir string) ([]worker.JobHandler, 
 	if !pull.Configured() {
 		return nil, errors.New("workspace does not support safe object staging")
 	}
+	// Same live permission as OBJECT_PULL: rechecked right before publication.
+	chunk := jobs.NewFileWriteChunkHandler(workspace)
+	chunk.Enabled = func() bool { return storageFilesAllowed(permissionsDir) }
 	fileHandler := func(t string, h jobs.JobHandler) worker.JobHandler {
 		return storageFileGate{inner: worker.NewLegacyHandlerAdapter(t, h), dir: permissionsDir, typeName: t}
 	}
@@ -190,6 +193,7 @@ func storageJobHandlers(workspace, permissionsDir string) ([]worker.JobHandler, 
 		fileHandler(worker.JobTypeFileReadBytes, readBytes),
 		fileHandler(worker.JobTypeFileReadRangeV2, jobs.NewFileReadBytesRangeV2Handler(workspace)),
 		fileHandler(worker.JobTypeObjectPull, pull),
+		fileHandler(worker.JobTypeFileWriteChunk, chunk),
 		worker.NewLegacyHandlerAdapter(worker.JobTypeResourceSnapshot, storageDiskSnapshot{workspace: workspace}),
 	}, nil
 }

@@ -68,7 +68,7 @@ func TestStorageProfileHandlerAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := worker.NewRunner(nil, handlers, worker.RunnerConfig{})
-	want := []string{worker.JobTypeFileList, worker.JobTypeFileReadBytes, worker.JobTypeFileReadRangeV2, worker.JobTypeObjectPull, worker.JobTypeResourceSnapshot}
+	want := []string{worker.JobTypeFileList, worker.JobTypeFileReadBytes, worker.JobTypeFileReadRangeV2, worker.JobTypeObjectPull, worker.JobTypeFileWriteChunk, worker.JobTypeResourceSnapshot}
 	sort.Strings(want)
 	got := runner.SupportedJobTypes()
 	if !reflect.DeepEqual(got, want) {

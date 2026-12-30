@@ -4,8 +4,9 @@
 #
 # With the Developer ID identity in the login keychain, codesign asks for the
 # login password once per signed file. This helper moves stage A onto its own
-# keychain, allows codesign to use the signing key without a prompt, and stores
-# the notary profile there, so a release asks at most once, to unlock it.
+# keychain, allows codesign to use the signing key without a prompt, and
+# stores the notary profile there unless one is already saved, so a release
+# asks at most once, to unlock it.
 #
 # Usage:
 #   scripts/setup-macos-signing-keychain.sh --p12 FILE [--profile NAME]
@@ -31,7 +32,7 @@ p12=""
 mode="setup"
 
 usage() {
-  sed -n '10,12p' "$0" | sed 's/^# *//' >&2
+  sed -n '/^# Usage:/,/^#$/p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -76,9 +77,11 @@ in_search_list() {
   security list-keychains -d user | sed 's/^ *"//; s/"$//' | grep -Fxq "$kc"
 }
 
+# Stage A looks the profile up through the default keychain search list
+# (login plus this keychain), so a profile already saved by an earlier
+# `notarytool store-credentials` keeps working; only a missing one is stored.
 notary_ok() {
-  xcrun notarytool history --keychain-profile "$profile" --keychain "$kc" \
-    >/dev/null 2>&1
+  xcrun notarytool history --keychain-profile "$profile" >/dev/null 2>&1
 }
 
 check_owned_file() {
@@ -162,9 +165,9 @@ fi
 step "allowing codesign to use the key (enter the signing keychain password)"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s "$kc" >/dev/null
 
-# 5. Notary profile, stored in the same keychain.
+# 5. Notary profile: reuse any readable one; otherwise store it here.
 if notary_ok; then
-  step "notary profile $profile already readable"
+  step "notary profile $profile already readable; reusing it"
 else
   step "storing notary profile $profile (follow the notarytool prompts)"
   xcrun notarytool store-credentials "$profile" --keychain "$kc"

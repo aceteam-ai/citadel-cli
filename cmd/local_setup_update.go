@@ -15,13 +15,17 @@ type setupUpdateDeps struct {
 	capability func() update.SelfUpdateCapability
 	enable     func() (bool, error)
 	disable    func() error
+	// chooseOn saves "on" as the human's explicit choice; enable keeps an
+	// earlier "off".
+	chooseOn func() error
 }
 
 func productionSetupUpdateDeps() *setupUpdateDeps {
 	return &setupUpdateDeps{
 		state: update.LoadState, capability: update.InspectSelfUpdateCapability,
-		enable:  update.EnableAutoUpdateForSetup,
-		disable: func() error { return update.SetAutoUpdate(false) },
+		enable:   update.EnableAutoUpdateForSetup,
+		disable:  func() error { return update.SetAutoUpdate(false) },
+		chooseOn: func() error { return update.SetAutoUpdate(true) },
 	}
 }
 
@@ -56,6 +60,21 @@ func (d *setupUpdateDeps) start() localviewer.SetupStep {
 	}
 	step.Status, step.Message = stepOK, "Automatic updates are on. You can turn them off below."
 	return step
+}
+
+const updateIncapableCopy = "This copy can't update itself. Use its installer or package manager to keep Citadel up to date."
+
+// turnOn is the human's explicit choice, so unlike start it replaces a saved
+// "off". It refuses before writing when this copy cannot update itself.
+func (d *setupUpdateDeps) turnOn() (localviewer.SetupActionResult, error) {
+	if d.capability().State != update.SelfUpdateAvailable {
+		return localviewer.SetupActionResult{}, errors.New(updateIncapableCopy)
+	}
+	if err := d.chooseOn(); err != nil {
+		log.Printf("[setup] enable automatic updates: %v", err)
+		return localviewer.SetupActionResult{}, errors.New("Couldn't turn automatic updates on. Close Citadel, open it again, and try once more.")
+	}
+	return localviewer.SetupActionResult{OK: true, Message: "Automatic updates are on."}, nil
 }
 
 func (d *setupUpdateDeps) turnOff() (localviewer.SetupActionResult, error) {

@@ -31,7 +31,25 @@ type SessionSearchConfig struct {
 	// from every session of the worker user, so it is never weaker than that.
 	Gate    jobs.ShellGate
 	Enabled func() bool
-	Search  func(context.Context, sessionsearch.Options) (sessionsearch.Report, error)
+	// Search runs the local search. Returning ErrSessionSearchRootWorker
+	// refuses with root_worker instead of search_unavailable.
+	Search func(context.Context, sessionsearch.Options) (sessionsearch.Report, error)
+	// Audit receives one line per job: job id, result code and hit count.
+	// Nothing else may be passed to it. Optional.
+	Audit func(format string, args ...any)
+}
+
+// ErrSessionSearchRootWorker is what a Search callback returns on a worker
+// running as root: native search is scoped to the worker's Unix user, and
+// root's home cannot be tied to the account owner.
+var ErrSessionSearchRootWorker = errors.New("session search does not run on a root worker")
+
+// sessionSearchWireKeys are the search request keys, the identity and passcode
+// keys and the dispatcher's transport metadata. Anything else is refused, as
+// for SESSION_TRANSCRIPT_READ.
+var sessionSearchWireKeys = map[string]bool{
+	"requester_user_id": true, "owner_user_id": true, "query": true, "harness": true, "since": true, "until": true,
+	jobs.ShellPasscodePayloadKey: true, "node_id": true, "target_node": true, "timeout_ms": true, "rayId": true,
 }
 
 type SessionSearchHandler struct{ cfg SessionSearchConfig }
@@ -60,6 +78,7 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	// deletes) the request entry holding the query and the passcode instead
 	// of leaving it pending for redelivery against the passcode throttle.
 	fail := func(code string) (*JobResult, error) {
+		h.audit(job, code, 0)
 		return &JobResult{Status: JobStatusTerminalFailure, Error: errors.New("SESSION_SEARCH " + code), Output: map[string]any{"code": code}}, nil
 	}
 	// Only Redis adapters bind SourceQueue to the stream actually read. A
@@ -68,6 +87,15 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		job == nil || job.Type != JobTypeSessionSearch || (job.Source != "redis" && job.Source != "redis-api") ||
 		job.SourceQueue != "jobs:v1:shell:org_"+h.cfg.OrgID+":node:"+h.cfg.NodeID {
 		return fail("wrong_source")
+	}
+	// The stream proves routing; a payload naming another node is still a
+	// misrouted job. Both keys are optional, but when present they must name
+	// this node. This runs before the passcode gate, so a misrouted job never
+	// counts against the throttle.
+	for _, key := range []string{"node_id", "target_node"} {
+		if value, present := job.Payload[key]; present && value != h.cfg.NodeID {
+			return fail("node_mismatch")
+		}
 	}
 	if !h.wired() {
 		return fail("unavailable")
@@ -78,6 +106,11 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	passcode, _ := job.Payload[jobs.ShellPasscodePayloadKey].(string)
 	if reason := jobs.ShellGateReason(h.cfg.Gate, passcode); reason != "" {
 		return fail(reason)
+	}
+	for key := range job.Payload {
+		if !sessionSearchWireKeys[key] {
+			return fail("invalid_request")
+		}
 	}
 	requester, requesterOK := job.Payload["requester_user_id"].(string)
 	owner, ownerOK := job.Payload["owner_user_id"].(string)
@@ -108,6 +141,9 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 			return fail("invalid_request")
 		}
 	}
+	// since and until take RFC 3339 (with its offset) or a bare date. A bare
+	// date is midnight UTC, not the requester's or the node's local midnight;
+	// a caller that means a local day sends RFC 3339 with its offset.
 	for key, target := range map[string]*time.Time{"since": &opts.Since, "until": &opts.Until} {
 		if value, exists := job.Payload[key]; exists {
 			stamp, valid := value.(string)
@@ -130,6 +166,9 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 		return fail("invalid_request")
 	}
 	report, err := h.cfg.Search(ctx, opts)
+	if errors.Is(err, ErrSessionSearchRootWorker) {
+		return fail("root_worker")
+	}
 	if err != nil {
 		return fail("search_unavailable")
 	}
@@ -143,7 +182,22 @@ func (h *SessionSearchHandler) Execute(ctx context.Context, job *Job, _ StreamWr
 	if decoder.Decode(&output) != nil {
 		return fail("search_unavailable")
 	}
+	h.audit(job, "ok", len(report.Hits))
 	return &JobResult{Status: JobStatusSuccess, Output: output}, nil
+}
+
+// audit writes the one line per job. The job id is passed only when it has the
+// queue id shape; the code is a fixed handler code or a shell gate reason,
+// never payload text.
+func (h *SessionSearchHandler) audit(job *Job, code string, hits int) {
+	if h.cfg.Audit == nil {
+		return
+	}
+	id := "-"
+	if job != nil && sessionSearchQueueID.MatchString(job.ID) {
+		id = job.ID
+	}
+	h.cfg.Audit("session search job=%s code=%s hits=%d", id, code, hits)
 }
 
 func canonicalSessionSearchUUID(value string) bool {

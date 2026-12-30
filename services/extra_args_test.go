@@ -217,6 +217,9 @@ func commandTokens(t *testing.T, file, svc, extraVar, extra string) []string {
 		"${LLAMACPP_MODEL}", "",
 		"${BONSAI_MODEL:-Bonsai-27B-Q1_0.gguf}", "Bonsai-27B-Q1_0.gguf",
 		"${BONSAI_CTX:-8192}", "8192",
+		"${LLAMAMPERE_MODEL:+--model}", "",
+		"${LLAMAMPERE_MODEL:+/models/}", "",
+		"${LLAMAMPERE_MODEL}", "",
 	)
 	out := r.Replace(cmd)
 	if strings.Contains(out, "${") {
@@ -236,6 +239,7 @@ func TestExtraArgsRenderIntoComposeCommand(t *testing.T) {
 	}{
 		{"llamacpp.yml", "llamacpp", EnvLlamacppExtraArgs, []string{"--host", "0.0.0.0", "--port", "8080"}},
 		{"llamacpp.darwin.yml", "llamacpp", EnvLlamacppExtraArgs, []string{"--host", "0.0.0.0", "--port", "8080"}},
+		{"llamampere.yml", "llamampere", EnvLlamAmpereExtraArgs, []string{"--host", "0.0.0.0", "--port", "8080", "--no-cache-disk"}},
 		{"bonsai.yml", "bonsai", EnvBonsaiExtraArgs, []string{
 			"--host", "0.0.0.0", "--port", "8080", "--model", "/models/Bonsai-27B-Q1_0.gguf",
 			"-ngl", "99", "--ctx-size", "8192", "--flash-attn", "on",

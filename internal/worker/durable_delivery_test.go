@@ -840,3 +840,55 @@ func TestDurableLegacyCooperativeCancellationCommitsCancelled(t *testing.T) {
 }
 
 func (f *deliveryFixture) renewalCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.renews }
+
+// The serialized durable-results-v1 bound is checked before success: a result
+// of exactly the maximum commits, and one byte more commits a small typed
+// failure instead of lapsing the lease and inviting re-execution.
+func TestDurableResultSizeBoundBeforeSuccess(t *testing.T) {
+	overhead, _ := json.Marshal(map[string]any{"result": map[string]any{"content": ""}})
+	for _, extra := range []int{0, 1} {
+		t.Run(fmt.Sprintf("max+%d", extra), func(t *testing.T) {
+			f := newDeliveryFixture(t, "CLOCK_FIXTURE", `{}`)
+			r, w := f.runner(nil)
+			stream := r.newStreamWriter(f.job)
+			content := strings.Repeat("a", redisapi.MaxDurableResultBytes-len(overhead)+extra)
+			if err := stream.WriteEnd(map[string]any{"content": content}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.source.Ack(context.Background(), f.job); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			envelopes := f.envelopes
+			f.envelopes = nil
+			f.mu.Unlock()
+			if len(envelopes) != 1 {
+				t.Fatalf("expected one completion, got %d", len(envelopes))
+			}
+			if extra == 0 {
+				if len(envelopes[0]) != redisapi.MaxDurableResultBytes || w.ends != 1 || w.errs != 0 || w.result["content"] != content {
+					t.Fatalf("maximum-size result did not commit as success: %d bytes, ends=%d errs=%d", len(envelopes[0]), w.ends, w.errs)
+				}
+				w.result = nil
+				f.check(t)
+				return
+			}
+			var body struct {
+				Error struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if len(envelopes[0]) > 1024 || json.Unmarshal(envelopes[0], &body) != nil || body.Error.Code != redisapi.DurableResultTooLargeCode {
+				t.Fatalf("oversize result was not a small typed failure: %.200s", envelopes[0])
+			}
+			if strings.Contains(string(envelopes[0]), "aaaa") || !strings.Contains(body.Error.Message, fmt.Sprint(redisapi.MaxDurableResultBytes+1)) {
+				t.Fatalf("oversize failure leaked result bytes or omitted the size: %s", envelopes[0])
+			}
+			if w.ends != 0 || w.errs != 1 {
+				t.Fatalf("oversize result published success: ends=%d errs=%d", w.ends, w.errs)
+			}
+			f.check(t)
+		})
+	}
+}

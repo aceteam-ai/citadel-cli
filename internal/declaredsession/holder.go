@@ -99,9 +99,12 @@ type holder struct {
 	backoff        time.Duration
 	rapidExits     int
 	restartCommand bool
-	spawn          func(Declaration, []string, []string, uint64) (holderChild, error)
-	resolve        func(string, string, []string) (string, error)
-	await          func(context.Context, <-chan struct{}, time.Duration) error
+	// resumes is resume.json; nil leaves argv selection exactly as declared.
+	resumes    resumeRecords
+	transcript func(root, cwd, id string) bool
+	spawn      func(Declaration, []string, []string, uint64) (holderChild, error)
+	resolve    func(string, string, []string) (string, error)
+	await      func(context.Context, <-chan struct{}, time.Duration) error
 }
 
 // RunHolder is the production entry. Scope verification cannot be skipped by
@@ -157,7 +160,7 @@ func runHolderCore(ctx context.Context, options RunHolderOptions, c holderCore) 
 	}()
 	snapshot, err := store.LoadConfig()
 	declaration, exists := snapshot.Lookup(options.Name)
-	if err != nil || !exists || !declaration.Enabled || declaration.Mode != "interactive" || declaration.IsContainer() != c.container {
+	if err != nil || !exists || !declaration.Enabled || !launchableMode(declaration) || declaration.IsContainer() != c.container {
 		return ErrConfig
 	}
 	session, err := store.OpenSession(options.Name, true)
@@ -227,10 +230,27 @@ func runHolderCore(ctx context.Context, options RunHolderOptions, c holderCore) 
 	h := newHolder(holderCtx, declaration, state)
 	h.store, h.session, h.logs, h.scope, h.environment = store, session, logs, c.scope, environment
 	h.restartCommand = options.RestartCommand
-	h.spawn = spawnTerminal
+	h.resumes = session
+	h.spawn = spawnerFor(declaration)
 	servers := newHolderServers(holderCtx, h, listener)
 	defer servers.close()
 	return h.run(ctx)
+}
+
+// launchableMode decides which modes a holder may run: interactive anywhere,
+// headless (#1180) only on the host backend. A container session is always
+// an interactive harness (validateRuntime refuses a headless one).
+func launchableMode(d Declaration) bool {
+	return d.Mode == "interactive" || (d.Mode == "headless" && !d.IsContainer())
+}
+
+// spawnerFor picks the child for a declaration's mode: a PTY, or supervised
+// pipes with no controlling terminal for a headless loop.
+func spawnerFor(d Declaration) func(Declaration, []string, []string, uint64) (holderChild, error) {
+	if d.Mode == "headless" {
+		return spawnHeadless
+	}
+	return spawnTerminal
 }
 
 // Bind the managed launch to the declaration which the operator actually
@@ -404,11 +424,27 @@ func (h *holder) startChild() error {
 			path = value
 		}
 	}
+	resume, err := h.planResume()
+	if err != nil {
+		return ErrUnavailable
+	}
+	if resume != nil {
+		argv = resume.argv
+	}
 	executable, err := h.resolve(argv[0], h.declaration.Cwd, filepath.SplitList(path))
 	if err != nil {
 		return ErrUnavailable
 	}
 	argv[0] = executable
+	reason := ""
+	if resume != nil {
+		// The reference is durable before the child that uses it exists, so a
+		// crash right after spawn can never leave an older id to be resumed.
+		if resume.write && h.resumes.WriteResume(resume.ref) != nil {
+			return ErrUnavailable
+		}
+		h.state.ResumeID, h.state.ResumeStatus, reason = resume.ref.ID, resume.status, resume.status
+	}
 	h.state.ChildGeneration++
 	child, err := h.spawn(h.declaration, argv, h.environment.Env, h.state.ChildGeneration)
 	if child == nil {
@@ -439,7 +475,7 @@ func (h *holder) startChild() error {
 		h.beginCleanup(true)
 		return ErrUnavailable
 	}
-	event := Event{Kind: "spawn", At: time.Now().UTC(), Incarnation: h.state.Incarnation, ChildGeneration: h.state.ChildGeneration, ResolvedExecutable: executable, EnvironmentHash: h.state.EnvironmentHash}
+	event := Event{Kind: "spawn", Reason: reason, At: time.Now().UTC(), Incarnation: h.state.Incarnation, ChildGeneration: h.state.ChildGeneration, ResolvedExecutable: executable, EnvironmentHash: h.state.EnvironmentHash}
 	err = h.logs.AppendEvent(event)
 	if errors.Is(err, ErrBusy) {
 		h.eventsPending = append(h.eventsPending, event)

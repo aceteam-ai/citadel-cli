@@ -194,7 +194,11 @@ func (g *OwnerGuard) Close() error {
 }
 
 func (s *SessionStore) withRecord(write func() error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), s.recordLockWait())
+	return s.withRecordWait(s.recordLockWait(), write)
+}
+
+func (s *SessionStore) withRecordWait(wait time.Duration, write func() error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	// Each acquisition opens an independent file description, so flock also
 	// serializes callers sharing this SessionStore without an unbounded mutex.
@@ -308,7 +312,8 @@ func (s *SessionStore) validateState(state State) error {
 	if state.Scope.Name != "" && state.Scope.Name != "citadel-sess-"+s.paths.Name+".scope" {
 		return ErrUnsafe
 	}
-	if state.Holder.PID < 0 || state.Child.PID < 0 || len(state.BinaryVersion) > 128 || len(state.Scope.ControlGroup) > 4096 || (state.ResolvedExecutable != "" && !filepath.IsAbs(state.ResolvedExecutable)) || (state.EnvironmentHash != "" && !validDigest(state.EnvironmentHash)) {
+	if state.Holder.PID < 0 || state.Child.PID < 0 || len(state.BinaryVersion) > 128 || len(state.Scope.ControlGroup) > 4096 || (state.ResolvedExecutable != "" && !filepath.IsAbs(state.ResolvedExecutable)) || (state.EnvironmentHash != "" && !validDigest(state.EnvironmentHash)) ||
+		(state.ResumeID != "" && !validResumeID(state.ResumeID)) || !oneOf(state.ResumeStatus, "", ResumeStatusResumed, ResumeStatusUnavailable) {
 		return ErrUnsafe
 	}
 	return nil

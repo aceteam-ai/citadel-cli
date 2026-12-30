@@ -169,6 +169,7 @@ func TestClientOperationFieldsAreClosedAndLifecycleIdentityRequired(t *testing.T
 		func(f *wireFrame) { f.Data = []byte("private") },
 		func(f *wireFrame) { f.State = &State{} },
 		func(f *wireFrame) { f.Hello = &Hello{} },
+		func(f *wireFrame) { f.Viewers = new(int) },
 		func(f *wireFrame) { f.Reason = "private" },
 		func(f *wireFrame) { f.ReadOnly = true },
 		func(f *wireFrame) { f.Sequence = 1 },

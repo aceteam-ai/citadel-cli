@@ -1,0 +1,62 @@
+# services/compose/llamampere.yml
+#
+# llamAmpere (https://github.com/JakeATX/llamAmpere): a llama.cpp fork with
+# CUDA kernels tuned for NVIDIA Ampere (compute capability 8.6), serving the
+# same llama-server CLI and HTTP API (aceteam-ai/citadel-cli#2612). Only
+# advertised where services.ComputeCapBlock admits it; every other card keeps
+# the stock llamacpp engine.
+
+services:
+  llamampere:
+    # Pinned by digest for the reason given in llamacpp.yml. This is the newest
+    # server-cuda12 image upstream has published (tag v0.9.1.2, 2026-12-19); the
+    # later v0.9.2.x and v0.9.3 releases ship archives but no container image.
+    # linux/amd64 only, built for sm_86, and its CPU paths need AVX2.
+    # services/image_refs_test.go fails on a floating tag. Bump procedure:
+    # docs/llamacpp-image-pin.md.
+    image: ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.1.2@sha256:5ef214d9f1aa0cbbe2b909a519bfef0f06c80e48741d1d15bd53da074ce413f5
+    container_name: citadel-llamampere
+    # Manifest memory_limit (citadel-cli#2171) caps the container's RAM with
+    # no swap: both keys read the same value, so the engine can only fail
+    # itself. Citadel injects the variable at every compose up (empty when
+    # unset), and 0 means no limit. services/memory_limit.go owns the rule.
+    mem_limit: ${CITADEL_LLAMAMPERE_MEM_LIMIT:-0}
+    memswap_limit: ${CITADEL_LLAMAMPERE_MEM_LIMIT:-0}
+    # Host port is owned by citadel (services/ports.go). Loopback-only by
+    # default: the server has no auth of its own (see llamacpp.yml). `bind: all`
+    # in citadel.yaml is the escape hatch (services/bind.go).
+    ports:
+      - "${CITADEL_LLAMAMPERE_BIND:-127.0.0.1}:${CITADEL_LLAMAMPERE_HOST_PORT}:8080"
+    # The default store is llamacpp's own directory, so a GGUF either engine
+    # pulled is on disk once (services/caches.go). `model_store.llamampere`
+    # moves it.
+    volumes:
+      - "${CITADEL_LLAMAMPERE_MODEL_STORE:-~/citadel-cache/llamacpp}:/models${CITADEL_LLAMAMPERE_MODEL_STORE_MODE:+:ro}"
+    # The image declares VOLUME /cache for a prompt-cache disk tier. That tier
+    # would persist prompt content on the node, so it is off (--no-cache-disk)
+    # and /cache is a tmpfs, which also avoids one anonymous volume per
+    # recreated container. The RAM prompt cache is unaffected.
+    tmpfs:
+      - /cache
+    # Upstream pins host memory for MoE experts and host KV, and needs more than
+    # Docker's 64 MB /dev/shm. A sized shm is used instead of `ipc: host`, which
+    # would share the host's IPC namespace with the container.
+    ulimits:
+      memlock: -1
+    shm_size: "2gb"
+    # LLAMAMPERE_MODEL is a GGUF path relative to /models; the three separate
+    # substitutions are explained in llamacpp.yml. Unset, the server starts with
+    # no model. Manifest `extra_args` (services.ValidateExtraArgs) come last.
+    command: >-
+      --host 0.0.0.0
+      --port 8080
+      --no-cache-disk
+      ${LLAMAMPERE_MODEL:+--model} ${LLAMAMPERE_MODEL:+/models/}${LLAMAMPERE_MODEL}
+      ${CITADEL_LLAMAMPERE_EXTRA_ARGS:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

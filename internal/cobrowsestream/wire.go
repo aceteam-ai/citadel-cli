@@ -11,7 +11,11 @@
 // wire contract defined here.
 package cobrowsestream
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
+)
 
 // StreamPath is the WebSocket route the server serves. The session id is passed
 // as the "id" query parameter (e.g. ws://<mesh-ip>:5911/cobrowse/stream?id=cb-…).
@@ -52,12 +56,15 @@ func (m InitMessage) Marshal() ([]byte, error) { return json.Marshal(m) }
 
 // Input message "type" values a viewer sends as TEXT JSON frames.
 const (
-	InputTypeMouse       = "mouse"
-	InputTypeKey         = "key"
-	InputTypePaste       = "paste"
-	maxPasteTextBytes    = 4 * 1024
-	InputTypeSelectProbe = "select_probe"
-	InputTypeSelect      = "select"
+	InputTypeMouse         = "mouse"
+	InputTypeKey           = "key"
+	InputTypePaste         = "paste"
+	maxPasteTextBytes      = 4 * 1024
+	InputTypeSelectProbe   = "select_probe"
+	InputTypeSelect        = "select"
+	InputTypeSelectionRead = "selection_read"
+	SelectionResultType    = "selection_result"
+	maxSelectionBytes      = 4 * 1024
 	// InputTypeTargetSwitch and InputTypeTargetClose choose or close one of the
 	// session's open pages (tabs and popups). Both need the same live control
 	// as any other input.
@@ -103,6 +110,20 @@ type DialogDecisionResult struct {
 // effect_decision input.
 const EffectDecisionResultType = "effect_decision_result"
 
+// HeldEffectType announces the current requests paused by the browser guard.
+// The screenshot remains a separate BINARY frame. An empty list clears prior
+// offers, including when the guard is no longer available.
+const HeldEffectType = "held_effect"
+
+// HeldEffectMessage contains the site, method and bounded form field names for
+// the attached viewer. It never carries a URL path, query, request body,
+// headers or submitted field values.
+type HeldEffectMessage struct {
+	Type    string                          `json:"type"` // always "held_effect"
+	Active  bool                            `json:"active"`
+	Effects []effectguard.ViewerHeldRequest `json:"effects"`
+}
+
 // EffectDecisionResult answers one effect_decision. Error is a fixed code
 // (unsupported, busy, no_viewer, unknown_effect, guard_unavailable,
 // decision_failed), never a URL or browser text.
@@ -112,6 +133,20 @@ type EffectDecisionResult struct {
 	EffectID string `json:"effect_id,omitempty"`
 	Decision string `json:"decision,omitempty"`
 	Error    string `json:"error,omitempty"`
+}
+
+// HeldEffectsType is the "type" of the TEXT frame that shows the attached
+// viewer what each held request would send. The server sends it when the set
+// changes, starting with the first held request.
+const HeldEffectsType = "held_effects"
+
+// HeldEffectsMessage lists the live held requests in a viewer-only form: the
+// origin, the path with its query and the body fields, with credential values
+// masked and every part bounded (see effectguard.Approval). It is sent only
+// to the viewer connection; status and audit keep the origin-only summary.
+type HeldEffectsMessage struct {
+	Type    string                 `json:"type"` // always "held_effects"
+	Effects []effectguard.Approval `json:"effects"`
 }
 
 // FileChooserType is the "type" of the TEXT frame that tells the viewer whether
@@ -204,15 +239,16 @@ type InputMessage struct {
 	DeltaY     float64 `json:"deltaY,omitempty"`     // wheel
 
 	// Key fields (Type == "key").
-	KeyEvent  string `json:"keyEvent,omitempty"`  // CDP: keyDown|keyUp|rawKeyDown|char
-	Key       string `json:"key,omitempty"`       // DOM key, e.g. "a", "Enter"
-	Code      string `json:"code,omitempty"`      // DOM code, e.g. "KeyA"
-	Text      string `json:"text,omitempty"`      // literal text for keyDown/char or paste (up to 4 KiB)
-	KeyCode   int    `json:"keyCode,omitempty"`   // windowsVirtualKeyCode
-	Modifiers int    `json:"modifiers,omitempty"` // CDP modifiers bitmask (alt=1,ctrl=2,meta=4,shift=8)
-	Value     string `json:"value,omitempty"`     // native select option value (select only)
-	ProbeID   string `json:"probe_id,omitempty"`  // viewer correlation for select_probe replies
-	Target    string `json:"target,omitempty"`    // page id for target_switch and target_close
+	KeyEvent  string `json:"keyEvent,omitempty"`   // CDP: keyDown|keyUp|rawKeyDown|char
+	Key       string `json:"key,omitempty"`        // DOM key, e.g. "a", "Enter"
+	Code      string `json:"code,omitempty"`       // DOM code, e.g. "KeyA"
+	Text      string `json:"text,omitempty"`       // literal text for keyDown/char or paste (up to 4 KiB)
+	KeyCode   int    `json:"keyCode,omitempty"`    // windowsVirtualKeyCode
+	Modifiers int    `json:"modifiers,omitempty"`  // CDP modifiers bitmask (alt=1,ctrl=2,meta=4,shift=8)
+	Value     string `json:"value,omitempty"`      // native select option value (select only)
+	ProbeID   string `json:"probe_id,omitempty"`   // viewer correlation for select_probe replies
+	RequestID string `json:"request_id,omitempty"` // viewer correlation for selection_read replies
+	Target    string `json:"target,omitempty"`     // page id for target_switch and target_close
 
 	// File attach fields (Type == "file_attach").
 	StagedName    string `json:"staged_name,omitempty"`     // a name from the last file_chooser frame
@@ -249,6 +285,10 @@ func parseInputMessage(data []byte) (InputMessage, bool) {
 	}
 	switch m.Type {
 	case InputTypeMouse, InputTypeKey, InputTypeSelectProbe, InputTypeSelect:
+	case InputTypeSelectionRead:
+		if !validSelectionRequestID(m.RequestID) {
+			return InputMessage{}, false
+		}
 	case InputTypePaste:
 		if len(m.Text) == 0 || len(m.Text) > maxPasteTextBytes {
 			return InputMessage{}, false
@@ -273,6 +313,20 @@ func parseInputMessage(data []byte) (InputMessage, bool) {
 		return InputMessage{}, false
 	}
 	return m, true
+}
+
+func validSelectionRequestID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // clamp01 bounds v to [0,1] so an out-of-range coordinate never dispatches an

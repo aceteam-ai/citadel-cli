@@ -11,6 +11,7 @@ import (
 )
 
 func TestCIRunnerUnitsVerifyWithSystemd(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestCIRunnerUnitsVerifyWithSystemd")
 	verify, err := exec.LookPath("systemd-analyze")
 	if err != nil {
 		t.Skip("systemd-analyze is not installed")

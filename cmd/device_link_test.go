@@ -580,6 +580,35 @@ func TestRollbackEnrollmentCredentialsRedisMode(t *testing.T) {
 	}
 }
 
+func TestRollbackEnrollmentCredentialsRemovesOwnerPin(t *testing.T) {
+	path := writeRollbackFixture(t, "device_api_token: new-bearer\norg_id: org-new\nowner_user_id: new-owner\naceteam_api_key: operator-key\n")
+	prior, err := snapshotEnrollmentFields(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prior["owner_user_id"] != "new-owner" {
+		t.Fatalf("snapshot omitted the owner pin: %v", prior)
+	}
+	token := &nexus.TokenResponse{DeviceAPIToken: "new-bearer", OrgID: "org-new", OwnerUserID: "new-owner"}
+	if err := rollbackEnrollmentCredentials(path, token); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRollbackFixture(t, path); got["owner_user_id"] != nil || got["aceteam_api_key"] != "operator-key" {
+		t.Fatalf("rollback left this enrollment's owner pin or dropped an operator key: %v", got)
+	}
+}
+
+func TestRollbackEnrollmentCredentialsRestoresPriorOwnerPin(t *testing.T) {
+	path := writeRollbackFixture(t, "device_api_token: new-bearer\norg_id: org-new\nowner_user_id: new-owner\n")
+	token := &nexus.TokenResponse{DeviceAPIToken: "new-bearer", OrgID: "org-new", OwnerUserID: "new-owner"}
+	if err := rollbackEnrollmentCredentialsRestoring(path, token, map[string]interface{}{"owner_user_id": "prior-owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRollbackFixture(t, path); got["owner_user_id"] != "prior-owner" {
+		t.Fatalf("rollback did not restore the prior owner pin: %v", got)
+	}
+}
+
 func TestControlCenterLinkUsesPolledToken(t *testing.T) {
 	registeredNodeID.Lock()
 	previousID := registeredNodeID.id

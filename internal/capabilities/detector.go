@@ -329,6 +329,7 @@ func matchEngines(names []string) []string {
 			{"sglang", "sglang"},
 			{"ollama", "ollama"},
 			{"llamacpp", "llamacpp"},
+			{"llamampere", "llamampere"},
 		}
 
 		for _, r := range rules {
@@ -339,8 +340,9 @@ func matchEngines(names []string) []string {
 		}
 
 		// "llama" is a fallback for llamacpp, but only when the name
-		// does not also contain "ollama" (which is a substring match).
-		if strings.Contains(name, "llama") && !hasOllama && !seen["llamacpp"] {
+		// does not also contain "ollama" (which is a substring match) or
+		// "llamampere" (a separate engine with its own rule above).
+		if strings.Contains(name, "llama") && !hasOllama && !strings.Contains(name, "llamampere") && !seen["llamacpp"] {
 			seen["llamacpp"] = true
 			engines = append(engines, "llamacpp")
 		}

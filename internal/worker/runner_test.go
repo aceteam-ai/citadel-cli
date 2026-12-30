@@ -1529,11 +1529,12 @@ func TestRunnerSupportedJobTypesReflectsRegistration(t *testing.T) {
 	handlers := []JobHandler{
 		NewMockJobHandler(JobTypeShellCommand, false),
 		NewMockJobHandler(JobTypeCobrowse, false),
+		NewMockJobHandler(JobTypeCobrowseTask, false),
 	}
 	runner := NewRunner(source, handlers, RunnerConfig{WorkerID: "test"})
 
 	got := runner.SupportedJobTypes()
-	want := map[string]bool{JobTypeCobrowse: true, JobTypeShellCommand: true}
+	want := map[string]bool{JobTypeCobrowse: true, JobTypeCobrowseTask: true, JobTypeShellCommand: true}
 	if len(got) != len(want) {
 		t.Fatalf("supportedJobTypes() = %v, want %d entries", got, len(want))
 	}

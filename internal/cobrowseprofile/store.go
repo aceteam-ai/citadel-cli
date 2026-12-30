@@ -61,10 +61,18 @@ func (s *Store) SetPassphrase(passphrase string, ackDataLoss bool) error {
 	return s.vault().SetPassphrase(passphrase, s.Policy(), ackDataLoss)
 }
 
-// ChangePassphrase rotates the passphrase, re-wrapping the existing key. Saved
-// profiles stay readable.
+// ChangePassphrase rotates the passphrase. Saved profiles stay readable: the
+// existing key is re-wrapped, or replaced and every profile re-sealed when the
+// current secret is too weak to have protected it (RotateSecret).
 func (s *Store) ChangePassphrase(current, passphrase string, ackDataLoss bool) error {
-	return s.vault().ChangePassphrase(current, passphrase, s.Policy(), ackDataLoss)
+	if !ackDataLoss {
+		return nodevault.ErrAckRequired
+	}
+	policy := s.Policy()
+	if err := nodevault.ValidateAtRest(passphrase, policy); err != nil {
+		return err
+	}
+	return RotateSecret(s.dir, current, passphrase, policy, ackDataLoss)
 }
 
 // Lockout is the vault's failed-attempt lockout.
@@ -167,6 +175,34 @@ func (s *Store) Forget() error {
 		if err := os.Remove(storePath(s.dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("cobrowseprofile: delete profile %s: %w", n, err)
 		}
+		if err := removeStaged(storePath(s.dir, n)); err != nil {
+			return fmt.Errorf("cobrowseprofile: delete profile %s: %w", n, err)
+		}
 	}
 	return s.vault().Remove()
+}
+
+// ListProfiles returns owner's browser PIN profiles (those with a data key
+// wrap) and when each blob was last sealed. It reveals names and times only:
+// no PIN, share or key is needed or read.
+func (b *BrowserPINStore) ListProfiles(owner string) ([]BrowserProfileInfo, error) {
+	if err := validateOwner(owner); err != nil {
+		return nil, err
+	}
+	kf, err := b.readKeys(owner)
+	if errors.Is(err, ErrBrowserPINNotEnrolled) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BrowserProfileInfo, 0, len(kf.Profiles))
+	for _, n := range sortedProfileNames(kf) {
+		info := BrowserProfileInfo{Name: n}
+		if st, err := os.Lstat(storePathIn(b.blobDir(owner), n)); err == nil && st.Mode().IsRegular() {
+			info.LastSealed = st.ModTime().UTC()
+		}
+		out = append(out, info)
+	}
+	return out, nil
 }

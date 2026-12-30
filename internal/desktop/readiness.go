@@ -107,10 +107,7 @@ func DiagnoseDesktopReadiness() error {
 		// Windows GDI capture is always available when a desktop session exists.
 		return nil
 	case "darwin":
-		return &VNCReadinessError{
-			Reason: ReasonPlatformUnsup,
-			Detail: "desktop capture is not yet implemented on macOS",
-		}
+		return diagnoseDarwinDesktop(os.Stat)
 	default:
 		return &VNCReadinessError{
 			Reason: ReasonPlatformUnsup,

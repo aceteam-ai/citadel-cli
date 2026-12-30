@@ -15,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsestream"
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
 	"github.com/aceteam-ai/citadel-cli/internal/localcobrowse"
 	"github.com/aceteam-ai/citadel-cli/internal/localcobrowse/fakebrowser"
@@ -30,15 +33,20 @@ type harness struct {
 	dir    string
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T, stream ...cobrowsestream.Session) *harness {
 	t.Helper()
 	h := &harness{fake: fakebrowser.New(), dir: t.TempDir()}
 	h.svc = localcobrowse.New(localcobrowse.Config{
 		Browser:   h.fake,
 		URLPolicy: func(context.Context, string) error { return nil },
 	})
+	var sess cobrowsestream.Session
+	if len(stream) > 0 {
+		sess = stream[0]
+	}
 	h.srv = New(Config{
 		Service:  h.svc,
+		Stream:   sess,
 		OpenURL:  func(u string) error { h.opened = append(h.opened, u); return nil },
 		TokenDir: h.dir,
 	})
@@ -340,7 +348,9 @@ func TestServeRefusesNonLoopback(t *testing.T) {
 }
 
 // TestOpenExchangeDropsOldViewers checks a successful /open releases the old
-// tab's stream claim (its token was just revoked).
+// tab's stream claim (its token was just revoked). It covers the case with no
+// stream configured; TestOpenExchangeDropsLiveViewerStream covers the live
+// stream (#1585).
 func TestOpenExchangeDropsOldViewers(t *testing.T) {
 	h := newHarness(t)
 	h.srv.mu.Lock()
@@ -353,6 +363,77 @@ func TestOpenExchangeDropsOldViewers(t *testing.T) {
 	u, _ := url.Parse(h.srv.MintURL())
 	if r := h.do(t, "GET", u.RequestURI(), nil, false); r.StatusCode != 200 {
 		t.Fatalf("exchange: %d", r.StatusCode)
+	}
+}
+
+// TestOpenExchangeDropsLiveViewerStream is the live-stream half of #1585: a
+// viewer whose websocket is streaming must be dropped when the /open exchange
+// succeeds (its token was just revoked), and ActiveConnections must fall to
+// zero.
+func TestOpenExchangeDropsLiveViewerStream(t *testing.T) {
+	page := newFakeCDPPage(t, 8, 8)
+	h := &harness{fake: fakebrowser.New(), dir: t.TempDir()}
+	h.svc = localcobrowse.New(localcobrowse.Config{
+		Browser:   h.fake,
+		URLPolicy: func(context.Context, string) error { return nil },
+	})
+	h.srv = New(Config{
+		Service:  h.svc,
+		Stream:   handoffSession{port: page.ln.Addr().(*net.TCPAddr).Port, svc: h.svc},
+		OpenURL:  func(u string) error { h.opened = append(h.opened, u); return nil },
+		TokenDir: h.dir,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.Serve(ln); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.srv.Close)
+	h.base = "http://127.0.0.1:" + strconv.Itoa(h.srv.Port())
+
+	st, err := h.svc.Start(context.Background(), "", "g", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := http.Header{"Origin": []string{h.origin()}}
+	hdr.Add("Cookie", h.srv.cookieName()+"="+h.srv.cookie)
+	u := "ws" + strings.TrimPrefix(h.base, "http") + "/api/stream?id=" + st.SessionID + "&csrf=" + h.srv.bearer
+	conn, resp, err := websocket.DefaultDialer.Dial(u, hdr)
+	if err != nil {
+		t.Fatalf("dial stream: %v", err)
+	}
+	defer conn.Close()
+	if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("stream upgrade: %d", resp.StatusCode)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("stream init frame: %v", err)
+	}
+	waitActive(t, h.srv.stream, 1)
+
+	// The successful /open exchange must drop the live viewer.
+	mu, _ := url.Parse(h.srv.MintURL())
+	if r := h.do(t, "GET", mu.RequestURI(), nil, false); r.StatusCode != 200 {
+		t.Fatalf("exchange: %d", r.StatusCode)
+	}
+	waitActive(t, h.srv.stream, 0)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Fatal("the dropped viewer must not keep receiving frames")
+	}
+}
+
+func waitActive(t *testing.T, s *cobrowsestream.StreamHandler, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.ActiveConnections() != want && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := s.ActiveConnections(); got != want {
+		t.Fatalf("ActiveConnections = %d, want %d", got, want)
 	}
 }
 
