@@ -27,7 +27,8 @@ requires:
   gpu: false
   # v1 image is built for amd64 only (see build-meeting-service.yml). arm64 is a
   # follow-up: chromium arm64 exists, but the multi-arch build + audio validation
-  # on arm is out of scope for the vertical-slice PR.
+  # on arm is out of scope for the vertical-slice PR. Add arm64 here only after an
+  # arm64 image passes scripts/browser_runtime_canary.py and is published.
   arch: [amd64]
 
 ports:

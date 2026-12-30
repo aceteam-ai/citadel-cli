@@ -3,6 +3,7 @@
 package worklock
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,7 +26,8 @@ type Lock struct {
 // locks the record's own byte can never read the holder PID. Locking a byte far
 // past the record keeps the record readable. The worker lock (Acquire, IsHeld)
 // stays on byte 0 so old and new binaries still exclude each other; never use
-// AcquireFile for citadel-work.lock.
+// AcquireFile for citadel-work.lock. Its record is kept readable instead by
+// writing it from offset 1 behind recordPad (#1875).
 const recordFreeLockOffset = 1 << 30
 
 // Acquire takes an exclusive, non-blocking lock on the worker lock file derived
@@ -82,7 +84,12 @@ func acquireAt(path, version string, logf func(format string, args ...any), offs
 
 	if err := f.Truncate(0); err == nil {
 		rec := lockRecord{PID: os.Getpid(), StartUnix: time.Now().Unix(), Version: version}
-		_, _ = f.WriteAt(encodeRecord(rec), 0)
+		data := encodeRecord(rec)
+		if offset == 0 {
+			// This handle locks byte 0, so keep the record off it (#1875).
+			data = encodePaddedRecord(rec)
+		}
+		_, _ = f.WriteAt(data, 0)
 		_ = f.Sync()
 	}
 
@@ -167,13 +174,23 @@ func (l *Lock) Path() string {
 	return l.path
 }
 
+// readRecord reads the holder record. When another handle holds the worker lock
+// on byte 0, a read covering that byte fails with ERROR_LOCK_VIOLATION, so the
+// record is read again from offset 1 (see recordPad and decodeRecordAfterPad).
 func readRecord(f *os.File) lockRecord {
 	buf := make([]byte, 512)
-	n, _ := f.ReadAt(buf, 0)
+	n, err := f.ReadAt(buf, 0)
+	if n > 0 {
+		return decodeRecord(buf[:n])
+	}
+	if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return lockRecord{}
+	}
+	n, _ = f.ReadAt(buf, 1)
 	if n <= 0 {
 		return lockRecord{}
 	}
-	return decodeRecord(buf[:n])
+	return decodeRecordAfterPad(buf[:n])
 }
 
 // processIsCitadel reports whether the given PID is a citadel process. On Windows

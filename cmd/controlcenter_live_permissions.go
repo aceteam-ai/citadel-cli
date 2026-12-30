@@ -64,7 +64,7 @@ const (
 // Every other toggle is still applied only at the next start.
 func ccApplyPermissionToggle(ops ccSurfaceOps, name string, enabled bool) (string, error) {
 	switch name {
-	case "Shell", "Files":
+	case "Shell", "Files", "Browser":
 		return ccApplyLive, nil
 	case "Console":
 		ccSurfaceMu.Lock()

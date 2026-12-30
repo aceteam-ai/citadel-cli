@@ -59,7 +59,7 @@ def stage_a(fake):
     """Synthetic maintainer attestation, never Apple or signing commands."""
     old = {name: hashlib.sha256(fake.original_bytes[name]).hexdigest()
            for name in release.release_asset_names(TAG)}
-    rows = {}
+    rows, dmgs = {}, {}
     for arch in ('amd64', 'arm64'):
         name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
         binary = darwin_pair(arch)[1]
@@ -69,7 +69,19 @@ def stage_a(fake):
                          notary_submission_id='11111111-2222-3333-4444-555555555555',
                          notary_status='Accepted', codesign_verified=True, hardened_runtime=True,
                          timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
-    record = dict(version=release.APPLE_RECEIPT_VERSION, tag=TAG, commit=SHA, release_id=8, original_digests=old, darwin=rows)
+        dmg = f'citadel_{TAG}_darwin_{arch}.dmg'
+        fake.bytes[dmg] = ('signed ' + dmg).encode()
+        dmgs[arch] = dict(
+            old_sha256=old[dmg], new_sha256=hashlib.sha256(fake.bytes[dmg]).hexdigest(),
+            bundled_binary_sha256=hashlib.sha256(binary).hexdigest(),
+            app_notary_submission_id='11111111-2222-3333-4444-555555555555',
+            dmg_notary_submission_id='11111111-2222-3333-4444-555555555555',
+            app_notary_status='Accepted', dmg_notary_status='Accepted',
+            app_codesign_verified=True, dmg_codesign_verified=True,
+            app_stapled=True, dmg_stapled=True, app_assessed=True,
+            hardened_runtime=True, timestamp_requested=True, team_id='TESTTEAM01')
+    record = dict(version=release.APPLE_RECEIPT_VERSION, tag=TAG, commit=SHA,
+                  release_id=8, original_digests=old, darwin=rows, dmg=dmgs)
     fake.bytes[release.APPLE_RECEIPT] = json.dumps(record).encode()
     fake.bytes[release.APPLE_ATTESTATION] = fake_attestation(fake.bytes[release.APPLE_RECEIPT])
     os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(fake.bytes[release.APPLE_RECEIPT]).hexdigest()
@@ -88,7 +100,6 @@ def windows_assets(fake, signed):
     """Synthetic Windows assets: real zips of synthetic PEs, signed or not."""
     result = {}
     for name in release.windows_asset_names(TAG):
-        seed = name + ('-signed' if signed else '')
         if name.endswith('.zip'):
             members = (windows_fixtures.signed_members if signed else windows_fixtures.unsigned_members)(name)
             result[name] = windows_fixtures.windows_zip(members)
@@ -386,7 +397,13 @@ class Fake(release.Runner):
             pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(
                 b'synthetic signature'
             )
+        elif argv[:4] == ['go', 'run', './scripts/releasesign', 'check-attest-key']:
+            assert env['GOTOOLCHAIN'] == 'local'
+            if self.fault == 'attest-key':
+                raise release.Refused('SENTINEL PRIVATE DIAGNOSTIC')
+            return 'stage A attestation key ok: key_id=synthetic\n'
         elif argv[:4] == ['go', 'run', './scripts/releasesign', 'attest']:
+            assert env['GOTOOLCHAIN'] == 'local'
             receipt = pathlib.Path(argv[argv.index('--receipt') + 1]).read_bytes()
             pathlib.Path(argv[argv.index('--out') + 1]).write_bytes(fake_attestation(
                 receipt, tag=argv[argv.index('--tag') + 1],
@@ -505,17 +522,27 @@ class NotaryFake(Fake):
         return super().run(argv, env=env, timeout=timeout)
 
 
+def stage_macos_inputs(fake, root):
+    source = root / 'macos-inputs'
+    source.mkdir(exist_ok=True)
+    for name in release.darwin_asset_names(TAG):
+        (source / name).write_bytes(fake.bytes[name])
+    return str(source)
+
+
 class ReleaseDraftTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='draft-proof-')
         self.addCleanup(self.tmp.cleanup)
         self.fake = Fake(pathlib.Path(self.tmp.name))
+        macos_inputs = stage_macos_inputs(self.fake, pathlib.Path(self.tmp.name))
         protocol = pathlib.Path(self.tmp.name) / 'internal/protocol'
         protocol.mkdir(parents=True)
         (protocol / 'protocol.go').write_text('const FabricProtocolVersion = 1\n')
         self.env = mock.patch.dict(
             os.environ,
-            {'CITADEL_RELEASE_SIGNING_KEY': '/synthetic/key.pem'},
+            {'CITADEL_RELEASE_SIGNING_KEY': '/synthetic/key.pem',
+             'CITADEL_CI_MACOS_INPUT_DIR': macos_inputs},
             clear=True,
         )
         self.env.start()
@@ -534,6 +561,95 @@ class ReleaseDraftTests(unittest.TestCase):
             release.sign_draft(self.fake, TAG)
             if self.fake.release['draft']:
                 release.sign_draft(self.fake, TAG, publish=True)
+
+    def test_dmg_stage_uses_fake_signing_notarization_and_stapling(self):
+        unsigned = b'unsigned helper'
+        signed = b'signed helper'
+        image = pathlib.Path(self.tmp.name) / 'unsigned.dmg'
+        image.write_bytes(b'unsigned disk image')
+
+        class DmgRunner:
+            def __init__(self):
+                self.calls = []
+
+            def run(self, argv, *, timeout=60):
+                self.calls.append(argv)
+                if argv[:2] == ['hdiutil', 'attach']:
+                    mount = pathlib.Path(argv[argv.index('-mountpoint') + 1])
+                    executables = mount / 'Citadel.app/Contents/MacOS'
+                    executables.mkdir(parents=True)
+                    (executables / 'citadel').write_bytes(unsigned)
+                    (executables / 'citadel-desktop').write_bytes(b'desktop')
+                elif argv[:2] == ['hdiutil', 'create']:
+                    pathlib.Path(argv[argv.index('-o') + 1]).write_bytes(b'signed image')
+                elif argv[0] == 'ditto':
+                    pathlib.Path(argv[-1]).write_bytes(b'app archive')
+                elif argv[:2] == ['xcrun', 'notarytool']:
+                    return json.dumps({'id': '11111111-2222-3333-4444-555555555555',
+                                       'status': 'Accepted'})
+                return ''
+
+        fake = DmgRunner()
+        row = release.notary.notarize_dmg(
+            fake, image, hashlib.sha256(unsigned).hexdigest(), signed,
+            'test-profile', 'test-keychain', 'test-identity', 'TESTTEAM01')
+        self.assertEqual(image.read_bytes(), b'signed image')
+        self.assertEqual(row['bundled_binary_sha256'], hashlib.sha256(signed).hexdigest())
+        self.assertTrue(row['app_stapled'] and row['dmg_stapled'])
+        self.assertEqual(sum(argv[:2] == ['xcrun', 'notarytool'] for argv in fake.calls), 2)
+        self.assertEqual(sum(argv[:2] == ['xcrun', 'stapler'] and argv[2] == 'staple'
+                             for argv in fake.calls), 2)
+        self.assertEqual(sum(argv[0] == 'codesign' and '--sign' in argv
+                             for argv in fake.calls), 3)
+
+        image.write_bytes(b'unsigned disk image')
+        refused = DmgRunner()
+        with self.assertRaisesRegex(release.notary.Refused, 'bundled helper differs'):
+            release.notary.notarize_dmg(
+                refused, image, hashlib.sha256(b'other').hexdigest(), signed,
+                'test-profile', 'test-keychain', 'test-identity', 'TESTTEAM01')
+        self.assertFalse(any(argv[0] == 'codesign' for argv in refused.calls))
+
+    def test_dmg_stage_refuses_symlinked_executable_directories(self):
+        unsigned = b'unsigned helper'
+        signed = b'signed helper'
+        image = pathlib.Path(self.tmp.name) / 'unsigned.dmg'
+        image.write_bytes(b'unsigned disk image')
+
+        for linked_dir in ('Contents', 'MacOS'):
+            with self.subTest(linked_dir=linked_dir):
+                outside = pathlib.Path(self.tmp.name) / f'outside-{linked_dir}'
+                executables = outside / 'MacOS' if linked_dir == 'Contents' else outside
+                executables.mkdir(parents=True)
+                helper = executables / 'citadel'
+                helper.write_bytes(unsigned)
+                (executables / 'citadel-desktop').write_bytes(b'desktop')
+
+                class DmgRunner:
+                    def __init__(self):
+                        self.calls = []
+
+                    def run(self, argv, *, timeout=60):
+                        self.calls.append(argv)
+                        if argv[:2] == ['hdiutil', 'attach']:
+                            mount = pathlib.Path(argv[argv.index('-mountpoint') + 1])
+                            app = mount / 'Citadel.app'
+                            if linked_dir == 'Contents':
+                                app.mkdir()
+                                (app / 'Contents').symlink_to(outside, target_is_directory=True)
+                            else:
+                                contents = app / 'Contents'
+                                contents.mkdir(parents=True)
+                                (contents / 'MacOS').symlink_to(outside, target_is_directory=True)
+                        return ''
+
+                runner = DmgRunner()
+                with self.assertRaisesRegex(release.notary.Refused, 'symlink'):
+                    release.notary.notarize_dmg(
+                        runner, image, hashlib.sha256(unsigned).hexdigest(), signed,
+                        'test-profile', 'test-keychain', 'test-identity', 'TESTTEAM01')
+                self.assertEqual(helper.read_bytes(), unsigned)
+                self.assertFalse(any(argv[0] == 'codesign' for argv in runner.calls))
 
     def test_platform_contract_is_exact(self):
         names = release.archive_names('v2.242.0')
@@ -570,7 +686,7 @@ class ReleaseDraftTests(unittest.TestCase):
 
         def transform(_runner, directory, tag, profile):
             self.assertEqual((tag, profile), (TAG, 'citadel-notary'))
-            metadata = {}
+            metadata, dmgs = {}, {}
             for arch in ('amd64', 'arm64'):
                 archive = directory / f'citadel_{tag}_darwin_{arch}.tar.gz'
                 binary = darwin_pair(arch)[1]
@@ -579,7 +695,17 @@ class ReleaseDraftTests(unittest.TestCase):
                     notary_submission_id='11111111-2222-3333-4444-555555555555',
                     notary_status='Accepted', codesign_verified=True, hardened_runtime=True,
                     timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
-            return metadata
+                dmg = directory / f'citadel_{tag}_darwin_{arch}.dmg'
+                dmg.write_bytes(b'signed disk image')
+                dmgs[arch] = dict(
+                    bundled_binary_sha256=hashlib.sha256(binary).hexdigest(),
+                    app_notary_submission_id='11111111-2222-3333-4444-555555555555',
+                    dmg_notary_submission_id='11111111-2222-3333-4444-555555555555',
+                    app_notary_status='Accepted', dmg_notary_status='Accepted',
+                    app_codesign_verified=True, dmg_codesign_verified=True,
+                    app_stapled=True, dmg_stapled=True, app_assessed=True,
+                    hardened_runtime=True, timestamp_requested=True, team_id='TESTTEAM01')
+            return {'darwin': metadata, 'dmg': dmgs}
 
         class AppleEnvironment(dict):
             def get(self, key, default=None):
@@ -587,7 +713,7 @@ class ReleaseDraftTests(unittest.TestCase):
                     raise AssertionError('Apple-only stage read manifest-key configuration')
                 return super().get(key, default)
         apple_output = io.StringIO()
-        with mock.patch.object(release.notary, 'notarize_archives', side_effect=transform), \
+        with mock.patch.object(release.notary, 'notarize_release_assets', side_effect=transform), \
              mock.patch.object(release.sys, 'platform', 'darwin'), \
              mock.patch.object(release.os, 'environ', AppleEnvironment(os.environ)), \
              mock.patch.object(pathlib.Path, 'home', side_effect=AssertionError('Apple stage resolved key home')):
@@ -608,7 +734,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertEqual(len(uploads), 1)
         self.assertEqual({pathlib.Path(p).name for p in uploads[0][4:uploads[0].index('--repo')]},
                          {release.APPLE_RECEIPT, release.APPLE_ATTESTATION,
-                          f'citadel_{TAG}_darwin_amd64.tar.gz', f'citadel_{TAG}_darwin_arm64.tar.gz'})
+                          *release.darwin_asset_names(TAG)})
         self.assertEqual(self.fake.bytes['citadel_' + TAG + '_linux_amd64.tar.gz'],
                          original['citadel_' + TAG + '_linux_amd64.tar.gz'])
         os.environ['CITADEL_APPLE_STAGE_A_SHA256'] = hashlib.sha256(self.fake.bytes[release.APPLE_RECEIPT]).hexdigest()
@@ -707,9 +833,9 @@ class ReleaseDraftTests(unittest.TestCase):
         draft = self.fake.release['body']
         self.staged_and_signed()
         body = self.fake.release['body']
-        receipt_lines = [l for l in draft.splitlines() if release.MARKER in l]
+        receipt_lines = [line for line in draft.splitlines() if release.MARKER in line]
         self.assertEqual(len(receipt_lines), 1)
-        self.assertEqual([l for l in body.splitlines() if release.MARKER in l], receipt_lines)
+        self.assertEqual([line for line in body.splitlines() if release.MARKER in line], receipt_lines)
         self.assertEqual(release.receipt_from(body), self.fake.receipt)
         manifest = hashlib.sha256(self.fake.bytes['checksums.txt']).hexdigest()
         self.assertEqual(release.notarized_manifest_digest(body), manifest)
@@ -856,6 +982,13 @@ class ReleaseDraftTests(unittest.TestCase):
             lambda row: row['darwin']['amd64'].update(binary_sha256='a' * 64),
             lambda row: row['darwin']['amd64'].update(team_id='OTHERTEAM1'),
             lambda row: row['darwin']['amd64'].update(team_id='short'),
+            lambda row: row.pop('dmg'),
+            lambda row: row['dmg'].pop('arm64'),
+            lambda row: row['dmg']['amd64'].update(app_stapled=False),
+            lambda row: row['dmg']['amd64'].update(dmg_stapled=False),
+            lambda row: row['dmg']['amd64'].update(dmg_notary_status='Invalid'),
+            lambda row: row['dmg']['amd64'].update(new_sha256='a' * 64),
+            lambda row: row['dmg']['amd64'].update(bundled_binary_sha256='a' * 64),
             lambda row: row['original_digests'].update({release.archive_names(TAG)[0]: 'a' * 64}),
         ]
         for index, edit in enumerate(edits):
@@ -964,6 +1097,19 @@ class ReleaseDraftTests(unittest.TestCase):
                 release.sign_draft(self.fake, TAG, notarize=True)
         self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'sign']))
 
+    def test_stage_a_unusable_attestation_key_refuses_before_notary_submission(self):
+        self.fake.fault = 'attest-key'
+        notarize = mock.Mock(side_effect=AssertionError('notary submission made'))
+        with mock.patch.object(release.sys, 'platform', 'darwin'), \
+             mock.patch.object(release.notary, 'notarize_archives', notarize):
+            with self.assertRaises(release.Refused) as caught:
+                release.sign_draft(self.fake, TAG, notarize=True)
+        self.assertEqual(str(caught.exception),
+                         'stage A attestation private key is unavailable or invalid')
+        notarize.assert_not_called()
+        self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
+        self.assertFalse(self.fake.has_command(['go', 'run', './scripts/releasesign', 'attest']))
+
     def test_stage_a_changed_draft_refuses_before_replacement(self):
         self.fake.changed = True
         def transform(_runner, directory, _tag, _profile):
@@ -971,13 +1117,14 @@ class ReleaseDraftTests(unittest.TestCase):
             self.fake.bytes.pop(release.APPLE_RECEIPT)
             self.fake.bytes.pop(release.APPLE_ATTESTATION)
             self.fake.sync_assets()
-            for arch in ('amd64', 'arm64'):
-                name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
+            for name in release.darwin_asset_names(TAG):
                 (directory / name).write_bytes(self.fake.bytes[name])
-            return {arch: {k: v for k, v in row.items() if k not in ('old_sha256', 'new_sha256')}
-                    for arch, row in record['darwin'].items()}
+            return {kind: {arch: {k: v for k, v in row.items()
+                                  if k not in ('old_sha256', 'new_sha256')}
+                           for arch, row in record[kind].items()}
+                    for kind in ('darwin', 'dmg')}
         with mock.patch.object(release.sys, 'platform', 'darwin'), \
-             mock.patch.object(release.notary, 'notarize_archives', side_effect=transform):
+             mock.patch.object(release.notary, 'notarize_release_assets', side_effect=transform):
             with self.assertRaisesRegex(release.Refused, 'changed before'):
                 release.sign_draft(self.fake, TAG, notarize=True)
         self.assertFalse(self.fake.has_command(['gh', 'api', '--method']))
@@ -1246,6 +1393,7 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertIn('--draft', create)
         self.assertEqual(len([x for x in create if x.endswith(('.zip', '.tar.gz'))]), 6)
         self.assertEqual(len([x for x in create if x.endswith('_setup.exe')]), 2)
+        self.assertEqual(len([x for x in create if x.endswith('.dmg')]), 2)
         self.assertEqual(
             sum(1 for kind, args in self.fake.calls if kind == 'run' and args[0] == 'makensis'),
             2,
@@ -1273,9 +1421,27 @@ class ReleaseDraftTests(unittest.TestCase):
             v for k, v in self.fake.calls
             if k == 'run' and v[:2] == ['go', 'build']
         ]
-        self.assertEqual(len(builds), 8)
+        self.assertEqual(len(builds), 6)
         for command in builds:
             self.assertEqual(command.count('-tags=ts_omit_peerapiserver'), 1)
+
+    def test_ci_macos_inputs_require_exact_archives_and_dmgs(self):
+        source = pathlib.Path(os.environ['CITADEL_CI_MACOS_INPUT_DIR'])
+        destination = pathlib.Path(self.tmp.name) / 'copied'
+        destination.mkdir()
+        release.copy_macos_inputs(str(source), destination, TAG)
+        self.assertEqual({item.name for item in destination.iterdir()},
+                         set(release.darwin_asset_names(TAG)))
+        for name in release.darwin_asset_names(TAG):
+            self.assertEqual((destination / name).read_bytes(), self.fake.bytes[name])
+
+        missing = source / release.dmg_names(TAG)[0]
+        missing.unlink()
+        with self.assertRaisesRegex(release.Refused, 'incomplete'):
+            release.copy_macos_inputs(str(source), destination, TAG)
+        missing.symlink_to(destination / missing.name)
+        with self.assertRaisesRegex(release.Refused, 'regular file'):
+            release.copy_macos_inputs(str(source), destination, TAG)
 
     def test_ci_refuses_a_desktop_app_not_bound_to_the_approved_run(self):
         app = {'citadel-desktop.exe': DESKTOP_APP}
@@ -1356,7 +1522,9 @@ class ReleaseDraftTests(unittest.TestCase):
             name = f'citadel_{TAG}_darwin_{arch}.tar.gz'
             with tarfile.open(target / name, 'r:gz') as archive:
                 self.assertEqual(archive.getnames(), ['citadel'])
-                self.assertEqual(archive.extractfile('citadel').read(), b'synthetic binary')
+                with tarfile.open(fileobj=io.BytesIO(self.fake.original_bytes[name]), mode='r:gz') as original:
+                    self.assertEqual(archive.extractfile('citadel').read(),
+                                     original.extractfile('citadel').read())
 
     def test_ci_no_candidate_never_gates_the_darwin_upload_on(self):
         target = self.fake.root / 'ci-darwin-originals'
@@ -1638,10 +1806,11 @@ class ReleaseDraftTests(unittest.TestCase):
         self.assertIn("branches: [main, 'release/**', 'feat/**'", ci)
         # Protection is verified by main-side workflow code before any branch
         # code is checked out, with the branch passed through env only.
-        guard = workflow.index('Require release branch protection')
-        self.assertLess(guard, workflow.index('actions/checkout@'))
-        self.assertLess(workflow.index('Install release tools'), guard)
-        guard_step = workflow[guard : workflow.index('actions/checkout@')]
+        draft_job = workflow.split('\n  draft:\n', 1)[1]
+        guard = draft_job.index('Require release branch protection')
+        self.assertLess(guard, draft_job.index('actions/checkout@'))
+        self.assertLess(draft_job.index('Install release tools'), guard)
+        guard_step = draft_job[guard : draft_job.index('actions/checkout@')]
         for required in (
             'HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}',
             'rules/branches/${HEAD_BRANCH}',
@@ -1655,7 +1824,7 @@ class ReleaseDraftTests(unittest.TestCase):
             'shell: bash',
         ):
             self.assertIn(required, guard_step)
-        self.assertEqual(workflow.count('github.event.workflow_run.head_branch }}'), 1)
+        self.assertEqual(draft_job.count('github.event.workflow_run.head_branch }}'), 1)
         self.assertNotIn('secrets.', workflow)
         self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', workflow)
         self.assertIn('name: darwin-ci-originals', workflow)
@@ -1719,7 +1888,9 @@ class ReleaseBranchTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='branch-proof-')
         self.addCleanup(self.tmp.cleanup)
         self.fake = Fake(pathlib.Path(self.tmp.name))
-        env = mock.patch.dict(os.environ, {}, clear=True)
+        env = mock.patch.dict(os.environ, {
+            'CITADEL_CI_MACOS_INPUT_DIR': stage_macos_inputs(
+                self.fake, pathlib.Path(self.tmp.name))}, clear=True)
         env.start()
         self.addCleanup(env.stop)
 
@@ -2022,6 +2193,8 @@ class SignSourceBindingTests(unittest.TestCase):
         protocol = pathlib.Path(self.tmp.name) / 'internal/protocol'
         protocol.mkdir(parents=True)
         (protocol / 'protocol.go').write_text('const FabricProtocolVersion = 1\n')
+        os.environ['CITADEL_CI_MACOS_INPUT_DIR'] = stage_macos_inputs(
+            fake, pathlib.Path(self.tmp.name))
         with mock.patch.object(
             release.version, 'plan', return_value={'candidate': True, 'tag': TAG}
         ), contextlib.redirect_stdout(io.StringIO()):
