@@ -64,9 +64,10 @@ attributes RAM, VRAM, and CPU to each individual running service or app, so when
 a node is memory or GPU pressured you can see what is actually holding it.
 
 Default scope is citadel-managed workloads (running serving engines and catalog
-apps). Pass --system to ALSO list the GPU holders citadel did not launch (a
-model started outside citadel, a build, a dev process), each marked KIND=system,
-so a contended GPU's real owner is visible in one table.
+apps). Pass --system to ALSO list the holders citadel did not launch: every
+non-citadel GPU process plus the top non-citadel processes by RAM (a model
+started outside citadel, an agent CLI, a build), each marked KIND=system, so
+the real owner of a contended GPU or of the node's RAM is visible in one table.
 
 It is read-only: it collects status once, formats, and prints. It never starts,
 stops, or evicts anything.
@@ -101,7 +102,15 @@ func init() {
 type psOptions struct {
 	system bool
 	sortBy string // "vram" | "ram" | "cpu" (validated by runPs)
+	// rssTop is the top non-citadel processes by RSS (resmon.TopRSS), listed
+	// as system rows under --system alongside the GPU holders. The caller
+	// excludes the GPU consumer pids, so no process appears twice.
+	rssTop []resmon.Consumer
 }
+
+// psSystemRSSLimit caps how many top-RSS non-citadel processes --system lists,
+// so a busy node's table stays readable.
+const psSystemRSSLimit = 10
 
 // psRow is one rendered workload row. CPU/RAM/VRAM are pointers so a genuinely
 // unknown value (no stats row, no GPU) is distinguishable from a real zero and
@@ -188,16 +197,25 @@ func runPs(_ *cobra.Command, _ []string) error {
 	// "citadel status" prints. managedNames classifies bare-named managed
 	// services as managed so they are not double-listed as system rows.
 	var snap *resmon.Snapshot
+	var rssTop []resmon.Consumer
 	if psSystem {
 		ctx, cancel := context.WithTimeout(context.Background(), psSystemTimeout)
 		defer cancel()
 		s := resmon.CollectWithManaged(ctx, managedNames)
 		snap = &s
+		// Also the top RAM holders that hold no VRAM (an agent CLI, a build),
+		// which the compute-apps list never shows. GPU consumers and this
+		// command's own process are excluded.
+		exclude := map[int]bool{os.Getpid(): true}
+		for _, c := range s.Consumers {
+			exclude[c.PID] = true
+		}
+		rssTop = resmon.TopRSS(ctx, managedNames, exclude, psSystemRSSLimit)
 	}
 
 	runtimeBin := catalog.SelectContainerRuntime().EngineBin
 
-	rows := buildPSRows(nodeStatus, snap, runtimeBin, psOptions{system: psSystem, sortBy: psSortBy})
+	rows := buildPSRows(nodeStatus, snap, runtimeBin, psOptions{system: psSystem, sortBy: psSortBy, rssTop: rssTop})
 
 	if psJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -256,6 +274,16 @@ func buildPSRows(st *status.NodeStatus, snap *resmon.Snapshot, runtimeBin string
 				continue
 			}
 			rows = append(rows, psSystemRow(c))
+		}
+	}
+	if opts.system {
+		hasGPU := snap != nil && snap.HasGPU
+		for i := range opts.rssTop {
+			c := &opts.rssTop[i]
+			if c.Kind == resmon.OwnerCitadelManaged {
+				continue
+			}
+			rows = append(rows, psSystemRSSRow(c, hasGPU))
 		}
 	}
 
@@ -327,6 +355,28 @@ func psSystemRow(c *resmon.Consumer) psRow {
 	// process on a node with a GPU: VRAM is always a real value (even 0).
 	vram := c.VRAMBytes
 	row.VRAMBytes = &vram
+	return row
+}
+
+// psSystemRSSRow builds a row for a non-citadel process listed for its RAM
+// (resmon.TopRSS). It is not in the compute-apps list, so on a GPU node its
+// VRAM is a real zero; with no GPU signal VRAM stays unknown ("-").
+func psSystemRSSRow(c *resmon.Consumer, hasGPU bool) psRow {
+	row := psRow{
+		Name:    c.Owner,
+		Kind:    "system",
+		Runtime: string(c.Kind),
+		Status:  status.ServiceStatusRunning,
+		PID:     c.PID,
+	}
+	if c.RSSBytes > 0 {
+		ram := c.RSSBytes
+		row.RAMBytes = &ram
+	}
+	if hasGPU {
+		var zero uint64
+		row.VRAMBytes = &zero
+	}
 	return row
 }
 

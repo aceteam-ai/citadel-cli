@@ -25,10 +25,39 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
+	"github.com/aceteam-ai/citadel-cli/internal/egresspolicy"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/spf13/cobra"
 )
+
+func init() {
+	ciRunnerCmd.AddCommand(&cobra.Command{
+		Use: "rpc-stdin", Hidden: true, Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if os.Geteuid() != 0 {
+				return errors.New("ci-runner rpc-stdin requires root")
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			return cirunner.BridgeStdin(ctx, os.Stdin, os.Stdout)
+		},
+	})
+}
+
+func unprovisionCIRunner() error { return cirunner.ErrUnsupportedPlatform }
+
+// ciSupervisorClient: a Linux node reads its own on-link routes at every
+// firewall application, so arms need no host refresh.
+func ciSupervisorClient() cirunner.SupervisorClient {
+	return cirunner.SocketClient{Path: ciHandoffSocket}
+}
+
+// ciRuntimeHooks: a Linux node resets its job account in place and has no
+// runtime image to re-import or remove.
+func ciRuntimeHooks() (func(context.Context, string) error, func(context.Context) error) {
+	return nil, nil
+}
 
 // ciProvisionState is the worker's static view of the one-time root step.
 func ciProvisionState() cirunner.ProvisionState {
@@ -197,10 +226,17 @@ func applyCIFirewall(ciUser string) error {
 	}
 	// Refresh local routes and interface masks for every application, including
 	// resets after network changes.
-	spec.OnLink, err = browserurl.DefaultInterfacePrefixes()
+	spec.OnLink, err = egresspolicy.DefaultInterfacePrefixes()
 	if err != nil {
 		return fmt.Errorf("read on-link prefixes for CI confinement: %w", err)
 	}
+	// Inside the WSL2 distro the Windows host's LAN is invisible to this
+	// kernel; the host persists its prefixes here. A damaged file fails closed.
+	host, err := cirunner.ReadHostOnLink(cirunner.HostOnLinkPath)
+	if err != nil {
+		return fmt.Errorf("read host on-link prefixes for CI confinement: %w", err)
+	}
+	spec.OnLink = append(spec.OnLink, host...)
 	ruleset, err := cirunner.RenderRuleset(spec)
 	if err != nil {
 		return err
@@ -221,6 +257,19 @@ func applyCIFirewall(ciUser string) error {
 		return err
 	}
 	return os.Rename(tmp, cirunner.FirewallMarkerPath)
+}
+
+// setCIHostOnLink persists the Windows host's on-link prefixes, passed in by
+// the host through wsl.exe, before the firewall is applied. Root only.
+func setCIHostOnLink(list string) error {
+	if os.Geteuid() != 0 {
+		return errors.New("ci-runner firewall apply --host-onlink must run as root")
+	}
+	prefixes, err := cirunner.ParseHostOnLink(list)
+	if err != nil {
+		return err
+	}
+	return cirunner.WriteHostOnLink(cirunner.HostOnLinkPath, prefixes)
 }
 
 func ciFirewallSpec(ciUser string) (cirunner.FirewallSpec, error) {

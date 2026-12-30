@@ -17,7 +17,7 @@ import (
 // store, or a short description when none is selected. "" for a service that
 // does not select a GGUF.
 func servedModelFileFor(s Service, configDir string) string {
-	if !svcports.IsGGUFModelEngine(s.Name) {
+	if !svcports.IsModelFileEngine(s.Name) {
 		return ""
 	}
 	if s.ComposeFile != "" {

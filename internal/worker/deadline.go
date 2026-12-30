@@ -583,9 +583,9 @@ func (r *Runner) executeWithDeadline(
 		}
 		return completedHandlerResult(retainActualExit, execCtx.Err(), timeout, hr.result, hr.err)
 	case <-execCtx.Done():
-		if !retainActualExit && holdsBatchedSlot(ctx) && errors.Is(context.Cause(execCtx), errJobCancelRequested) {
-			// A batched inference job stopped by the platform's cancel flag
-			// (aceteam-ai/aceteam#16052). Its handler closes the engine request
+		if !retainActualExit && inferenceCancellable(ctx, job) && errors.Is(context.Cause(execCtx), errJobCancelRequested) {
+			// An inference job stopped by the platform's cancel flag
+			// (aceteam-ai/aceteam#16052, citadel-cli#1571). Its handler closes the engine request
 			// and returns at once with the usage counted up to the stop, which
 			// the cancelled terminal carries so the work done is billed. Wait
 			// briefly for that result; past the drain the job is abandoned as

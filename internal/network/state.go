@@ -49,7 +49,7 @@ func GetStateDir() string {
 		return filepath.Join(fixture.node, "network")
 	}
 	return resolveStateDir(stateDirInputs{
-		pointerDir:        readMachineStatePointer(),
+		pointerDir:        readTrustedMachineStatePointer(),
 		configNodeDir:     getNodeConfigDirFromGlobalConfig(),
 		ownerHome:         getOwnerHomeDir(),
 		legacyStateExists: legacyStateExistsAt,
@@ -188,6 +188,38 @@ func machineStatePointerPath() string {
 // writing it requires root, which is exactly why it converges every user.
 var globalConfigDirForState = getGlobalConfigDirForState
 
+// machineStatePointerTrusted reports whether the dir holding the state-dir
+// pointer may steer node state. On Windows that dir is %ProgramData%\Citadel,
+// which a standard user may be able to create on a per-user install; a planted
+// pointer would move this user's device and network keys into a folder the
+// other user can read. Mode bits set no ACL there, so the dir must pass
+// checkMachineConfigDir (administrator owned, not writable by other users)
+// before the pointer is used. Off Windows the ACL check is nil and only the
+// plain-directory shape is checked.
+func machineStatePointerTrusted() bool {
+	return checkMachineConfigDir(globalConfigDirForState(), checkMachineDirACL) == nil
+}
+
+// readTrustedMachineStatePointer is readMachineStatePointer behind
+// machineStatePointerTrusted: an untrusted pointer reads as absent.
+func readTrustedMachineStatePointer() string {
+	if !machineStatePointerTrusted() {
+		return ""
+	}
+	return readMachineStatePointer()
+}
+
+// machineConfigYAMLCandidate returns the machine-wide config.yaml path for
+// getNodeConfigDirFromGlobalConfig, or "" when its dir fails the same trust
+// rule as the pointer.
+func machineConfigYAMLCandidate() string {
+	dir := getGlobalConfigDirForState()
+	if checkMachineConfigDir(dir, checkMachineDirACL) != nil {
+		return ""
+	}
+	return filepath.Join(dir, "config.yaml")
+}
+
 // readMachineStatePointer reads node_config_dir from the machine-global pointer
 // file, or returns "" if it is absent/unreadable. The file contains only a
 // path (optionally surrounded by whitespace).
@@ -302,8 +334,11 @@ func getNodeConfigDirFromGlobalConfig() string {
 	if fixture := stateScope(); fixture != nil {
 		return fixture.node
 	}
-	candidates := []string{
-		filepath.Join(getGlobalConfigDirForState(), "config.yaml"),
+	var candidates []string
+	// The machine-wide config.yaml comes first, but only from a trusted dir
+	// (see machineStatePointerTrusted); an untrusted one is ignored.
+	if path := machineConfigYAMLCandidate(); path != "" {
+		candidates = append(candidates, path)
 	}
 	// User-local config written by non-root init. Resolve the owner (SUDO_USER-
 	// aware) rather than trusting the raw invoker $HOME, which is /root under sudo.

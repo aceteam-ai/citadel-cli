@@ -227,11 +227,13 @@ func (h *ModelCachePullHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte,
 		return h.pullPLEFile(ctx, job.ID, engine, ple, job.Payload, out)
 	case "bonsai":
 		return h.pullBonsai(ctx, job.ID, job.Payload)
+	case "basalt":
+		return h.pullBasalt(ctx, job.ID, modelName, job.Payload)
 	default:
 		if _, selfProvisioned := selfProvisioningEngines[engine]; selfProvisioned {
 			return skipSelfProvisioned(ctx, job.ID, engine, modelName)
 		}
-		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp, llamampere and bonsai; "+
+		return nil, fmt.Errorf("unsupported engine %q: this handler pulls for ollama, vllm, granite-docling, llamacpp, llamampere, bonsai and basalt; "+
 			"engines whose compose owns its weights (%s) are a no-op", engine, strings.Join(sortedSelfProvisioningEngines(), ", "))
 	}
 }

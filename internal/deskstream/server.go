@@ -24,9 +24,10 @@ import (
 // starts at an IDR and an on-demand keyframe (requestKeyframe) can be served by
 // restarting that viewer's encoder without disturbing others.
 type Server struct {
-	host string
-	port int
-	fps  int
+	host        string
+	port        int
+	fps         int
+	gatewayOnly bool
 
 	logger   Logger
 	upgrader websocket.Upgrader
@@ -73,7 +74,18 @@ type Config struct {
 	Host string // bind host (default "127.0.0.1")
 	Port int    // bind port (default DefaultPort)
 	FPS  int    // target frame rate (default 15)
+
+	// GatewayOnly marks a server reached only through the HTTPS gateway's
+	// StreamPath route (citadel work, citadel-cli#501), never through a raw
+	// mesh listener on Port. It counts toward GatewayServing, not Serving, so
+	// the heartbeat never tells a client that dials the raw mesh port that
+	// something listens there.
+	GatewayOnly bool
 }
+
+// StreamPath is the WebSocket path the stream is served on. The gateway route
+// uses the same path, so a request is forwarded unchanged.
+const StreamPath = "/desktop/h264"
 
 // DefaultPort is the default localhost/mesh port for the H.264 stream server.
 // Chosen adjacent to the VNC port (5900) so node operators can reason about the
@@ -93,10 +105,11 @@ func NewServer(cfg Config) *Server {
 		cfg.FPS = 15
 	}
 	s := &Server{
-		host:   cfg.Host,
-		port:   cfg.Port,
-		fps:    cfg.FPS,
-		logger: &stdLogger{l: log.New(os.Stderr, "[h264] ", log.LstdFlags)},
+		host:        cfg.Host,
+		port:        cfg.Port,
+		fps:         cfg.FPS,
+		gatewayOnly: cfg.GatewayOnly,
+		logger:      &stdLogger{l: log.New(os.Stderr, "[h264] ", log.LstdFlags)},
 	}
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -152,14 +165,30 @@ func (s *Server) RemoveListener(ln net.Listener) {
 	}
 }
 
-// liveServers counts the Servers in this process that are currently running.
-// Serving reads it so the node's heartbeat advertises H.264 only while a
-// stream server is actually listening, not merely when one could start.
-var liveServers atomic.Int64
+// liveServers counts the mesh-exposed Servers in this process that are
+// currently running. Serving reads it so the node's heartbeat advertises H.264
+// only while a stream server is actually listening, not merely when one could
+// start. liveGatewayServers counts the GatewayOnly ones separately.
+var (
+	liveServers        atomic.Int64
+	liveGatewayServers atomic.Int64
+)
 
-// Serving reports whether at least one H.264 stream Server in this process is
-// running.
+// Serving reports whether at least one mesh-exposed H.264 stream Server in
+// this process is running. A GatewayOnly server does not count.
 func Serving() bool { return liveServers.Load() > 0 }
+
+// GatewayServing reports whether at least one GatewayOnly H.264 stream Server
+// in this process is running, so the gateway's StreamPath route has a backend.
+func GatewayServing() bool { return liveGatewayServers.Load() > 0 }
+
+// liveCounter returns the counter this server's running state is tracked in.
+func (s *Server) liveCounter() *atomic.Int64 {
+	if s.gatewayOnly {
+		return &liveGatewayServers
+	}
+	return &liveServers
+}
 
 // Start begins accepting H.264 stream connections.
 func (s *Server) Start() error {
@@ -178,7 +207,7 @@ func (s *Server) Start() error {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/desktop/h264", s.handleStream)
+	mux.HandleFunc(StreamPath, s.handleStream)
 	mux.HandleFunc("/health", s.handleHealth)
 
 	s.httpServer = &http.Server{
@@ -199,7 +228,7 @@ func (s *Server) Start() error {
 	}
 
 	s.running = true
-	liveServers.Add(1)
+	s.liveCounter().Add(1)
 	extras := append([]net.Listener(nil), s.extraListeners...)
 	httpServer := s.httpServer
 	s.mu.Unlock()
@@ -230,7 +259,7 @@ func (s *Server) Stop() {
 		return
 	}
 	s.running = false
-	liveServers.Add(-1)
+	s.liveCounter().Add(-1)
 	httpServer := s.httpServer
 	s.httpServer = nil
 	s.mu.Unlock()

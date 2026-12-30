@@ -283,7 +283,7 @@ func readHousekeepingPolicyFile(path string) (housekeeping.Policy, error) {
 	}
 	defer file.Close()
 	opened, statErr := file.Stat()
-	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+	if statErr != nil || !housekeepingPolicyTrusted(opened) || !os.SameFile(info, opened) {
 		return housekeeping.Policy{}, housekeeping.ErrInput
 	}
 	return housekeeping.ReadPolicy(file)
@@ -313,6 +313,9 @@ func inspectHousekeepingPolicy(parent context.Context, now time.Time, path strin
 				return housekeeping.Input{}, housekeeping.ErrInput
 			}
 		}
+		// The overlap check and each root's later Lstat are separate lookups,
+		// which is enough for advisory output. A cleanup step must not reuse
+		// this as proof that targets exclude one another.
 		resolvedRoots = append(resolvedRoots, resolved)
 		rootInfos = append(rootInfos, info)
 		one, err := inspectHousekeepingRoot(ctx, now, target.Root, target.ID, target.Kind, target.MinimumAgeHours, target.KeepFreeBytes)

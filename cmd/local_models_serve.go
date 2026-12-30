@@ -11,12 +11,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localmodels"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/worklock"
+	"github.com/aceteam-ai/citadel-cli/services"
 	"github.com/spf13/cobra"
 )
 
@@ -28,44 +30,52 @@ var localModelsServeCmd = &cobra.Command{
 	Hidden: true,
 	Args:   cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
-			return fmt.Errorf("the managed engine currently requires Windows x64")
-		}
-		model, err := filepath.Abs(args[0])
-		if err != nil {
-			return err
-		}
-		info, err := os.Stat(model)
-		if err != nil || !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(model), ".gguf") {
-			return fmt.Errorf("model must be an existing GGUF file")
-		}
-		alias, err := localModelAlias(model, localModelsAlias)
-		if err != nil {
-			return err
-		}
-		server, err := installedLocalEngine(cmd)
+		model, alias, server, err := resolveLocalModelServe(cmd, args[0])
 		if err != nil {
 			return err
 		}
 		stateDir := filepath.Join(localStateDir(), "models")
-		engineKeyPath, err := createLocalEngineKey(stateDir)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(engineKeyPath)
-		engineKey, err := os.ReadFile(engineKeyPath)
-		if err != nil {
-			return err
-		}
-		spec := localmodels.EngineLaunchSpec{Server: server, Model: model, Alias: alias,
-			KeyFile: engineKeyPath, Key: strings.TrimSpace(string(engineKey))}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
 		return serveLocalModelHost(ctx, stateDir, alias, localModelsIdleTimeout,
-			func(ctx context.Context) (*localmodels.RunningEngine, error) {
-				return localmodels.LaunchEngine(ctx, spec)
+			func(ctx context.Context, progress func(int)) (*localmodels.RunningEngine, error) {
+				// Every launch gets its own key. The engine has read the file
+				// by the time it is ready.
+				keyPath, err := createLocalEngineKey(stateDir)
+				if err != nil {
+					return nil, err
+				}
+				defer os.Remove(keyPath)
+				key, err := os.ReadFile(keyPath)
+				if err != nil {
+					return nil, err
+				}
+				return localmodels.LaunchEngine(ctx, localmodels.EngineLaunchSpec{Server: server,
+					Model: model, Alias: alias, KeyFile: keyPath,
+					Key: strings.TrimSpace(string(key)), Progress: progress})
 			}, cmd.OutOrStdout())
 	},
+}
+
+// resolveLocalModelServe checks a model file and finds its served name and the
+// verified engine that will run it. It is a variable so tests can run on an OS
+// without the engine.
+var resolveLocalModelServe = func(cmd *cobra.Command, file string) (model, alias, server string, err error) {
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		return "", "", "", fmt.Errorf("the managed engine currently requires Windows x64")
+	}
+	if model, err = filepath.Abs(file); err != nil {
+		return "", "", "", err
+	}
+	info, err := os.Stat(model)
+	if err != nil || !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(model), ".gguf") {
+		return "", "", "", fmt.Errorf("model must be an existing GGUF file")
+	}
+	if alias, err = localModelAlias(model, localModelsAlias); err != nil {
+		return "", "", "", err
+	}
+	server, err = installedLocalEngine(cmd)
+	return model, alias, server, err
 }
 
 // serveLocalModelHost runs one model host for this OS user until ctx ends:
@@ -90,14 +100,25 @@ func serveLocalModelHost(ctx context.Context, stateDir, alias string, idle time.
 	if err != nil {
 		return err
 	}
+	control, err := localmodels.NewHostToken()
+	if err != nil {
+		return err
+	}
+	ctx, stopHost := context.WithCancel(ctx)
+	defer stopHost()
 	host, err := localmodels.NewHost(localmodels.HostConfig{
 		Alias: alias, Key: key, Launch: launch, IdleTimeout: idle,
+		ControlToken: control, Shutdown: stopHost,
 		Logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
 	})
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	// A fixed port keeps connected apps working across host restarts.
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(services.ModelHostPort)))
+	if err != nil {
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
 	if err != nil {
 		return err
 	}
@@ -106,7 +127,7 @@ func serveLocalModelHost(ctx context.Context, stateDir, alias string, idle time.
 		return err
 	}
 	state := localmodels.HostState{Version: 1, PID: os.Getpid(),
-		Port: listener.Addr().(*net.TCPAddr).Port, Model: alias, KeyFile: keyPath}
+		Port: listener.Addr().(*net.TCPAddr).Port, Model: alias, KeyFile: keyPath, ControlToken: control}
 	statePath := filepath.Join(stateDir, localmodels.HostStateFileName)
 	if err := localmodels.WriteHostState(stateDir, state); err != nil {
 		_ = listener.Close()

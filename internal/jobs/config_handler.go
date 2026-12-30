@@ -217,6 +217,7 @@ type DeviceConfig struct {
 	// `true` here (together with a NodePasscode) to actually enable a surface.
 	ConsoleEnabled *bool `json:"consoleEnabled,omitempty"`
 	DesktopEnabled *bool `json:"desktopEnabled,omitempty"`
+	BrowserEnabled *bool `json:"browserEnabled,omitempty"`
 	FilesEnabled   *bool `json:"filesEnabled,omitempty"`
 
 	// ShellEnabled is the programmatic opt-IN for remote shell command execution
@@ -502,7 +503,7 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	// platform.ConfigDir(): that path is invoker-scoped and can diverge between a
 	// system service and an interactive command. Only fields the platform set are
 	// touched; nil pointers leave the persisted value intact.
-	if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.NodePasscode != nil {
+	if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.BrowserEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.NodePasscode != nil {
 		permissionsDir := h.PermissionsDir
 		if permissionsDir == "" {
 			permissionsDir = platform.ConfigDir()
@@ -516,6 +517,9 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 		} else {
 			if config.ConsoleEnabled != nil {
 				perms.Console = *config.ConsoleEnabled
+			}
+			if config.BrowserEnabled != nil {
+				perms.Browser = *config.BrowserEnabled
 			}
 			if config.DesktopEnabled != nil {
 				perms.Desktop = *config.DesktopEnabled
@@ -546,6 +550,9 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 				if config.ConsoleEnabled != nil {
 					result += fmt.Sprintf("\nConsole (terminal) access %s", enabledLabel(*config.ConsoleEnabled))
 				}
+				if config.BrowserEnabled != nil {
+					result += fmt.Sprintf("\nBrowser (isolated co-browse) access %s", enabledLabel(*config.BrowserEnabled))
+				}
 				if config.DesktopEnabled != nil {
 					result += fmt.Sprintf("\nDesktop (screen/VNC) access %s", enabledLabel(*config.DesktopEnabled))
 				}
@@ -565,7 +572,7 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 				// Guardrail: an enabled surface with no passcode fails closed. Surface
 				// that in the job result so an operator who enabled without a passcode
 				// understands why access is still denied.
-				if (perms.Console || perms.Desktop || perms.Files || perms.Shell) && !perms.HasPasscode() {
+				if (perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell) && !perms.HasPasscode() {
 					result += "\nNote: a sensitive surface is enabled but no passcode is set — access stays denied until a passcode is set"
 				}
 			}
@@ -764,6 +771,10 @@ type ManifestService struct {
 	// struct, so a field missing here is silently DROPPED on every
 	// APPLY_DEVICE_CONFIG.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// MemoryLimit mirrors cmd/manifest.go Service.MemoryLimit
+	// (aceteam-ai/citadel-cli#2171). It MUST be modeled here for the same
+	// #528/#850 reason as ExtraArgs above.
+	MemoryLimit string `yaml:"memory_limit,omitempty"`
 	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service (GPU
 	// arbitration). Modeled here for the same reason: a config apply must not
 	// drop a service's gpu block, or the marker that lets a preempted service
@@ -910,6 +921,12 @@ func deviceConfigServiceManifestEnv(env []string, manifestPath, svcName string) 
 	// aceteam-ai/citadel-cli#2200: the manifest's validated llama-server
 	// extra_args (llamacpp/bonsai), or an explicit empty entry so an ambient
 	// value cannot reach the engine. A refused list degrades to the empty entry.
+	// aceteam-ai/citadel-cli#2171: the manifest memory cap (explicit empty
+	// entry otherwise). A refused value starts uncapped here, logged.
+	env, mlErr := memoryLimitComposeEnvFromManifest(env, manifestPath, svcName)
+	if mlErr != nil {
+		clilog.Writef("warning", "memory_limit for %s ignored: %v", svcName, mlErr)
+	}
 	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
 	if eaErr != nil {
 		clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)
@@ -1016,6 +1033,9 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		// workspace-binding compose fall back to its :- home default.
 		if err := h.refuseEmptyWorkspaceForComposeUp(svcName); err != nil {
 			return err
+		}
+		if err := rt.PreflightNetworkNone(composeFile); err != nil {
+			return fmt.Errorf("cannot start %s: %w", svcName, err)
 		}
 		composeArgs := []string{"-f", composeFile}
 		composeArgs = append(composeArgs, compose.EnvFileArgs(composeFile)...)

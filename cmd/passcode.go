@@ -91,8 +91,8 @@ func runPasscodeSet(cmd *cobra.Command, args []string) error {
 
 	fmt.Println("Node passcode set.")
 	fmt.Println("Takes effect immediately, no worker restart needed (the gate reloads permissions.yaml per connection).")
-	if !(perms.Console || perms.Desktop || perms.Files || perms.Shell) {
-		fmt.Println("Note: Console, Desktop, Files, and Shell are all currently disabled, so this passcode has nothing to gate yet.")
+	if !(perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell) {
+		fmt.Println("Note: Console, Desktop, Browser, Files, and Shell are all currently disabled, so this passcode has nothing to gate yet.")
 	}
 	return nil
 }
@@ -107,8 +107,8 @@ func runPasscodeClear(cmd *cobra.Command, args []string) error {
 	// Shell is included here (citadel#763): internal/jobs/shell_command.go gates
 	// an enabled Shell handler on VerifyPasscode the same way Console/Desktop/
 	// Files are gated, so this warning must name it too.
-	if perms.Console || perms.Desktop || perms.Files || perms.Shell {
-		fmt.Println("Console, Desktop, Files, and/or Shell are enabled; they now fail closed (access denied) until a new passcode is set.")
+	if perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell {
+		fmt.Println("Console, Desktop, Browser, Files, and/or Shell are enabled; they now fail closed (access denied) until a new passcode is set.")
 	}
 	fmt.Println("Takes effect immediately, no worker restart needed.")
 	return nil

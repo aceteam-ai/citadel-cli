@@ -65,6 +65,15 @@ by `release_draft.release_branch`. A release spans hours (draft build, Windows
 stage, canary, Apple stage, publication), so no stage reads `main`: main keeps
 moving and cannot make an in-flight draft unsignable.
 
+The canary is `scripts/release-canary.sh vX.Y.Z <ssh-target>` (#2751): it
+installs the draft's checksum-verified linux binary on a test node with a
+timestamped backup, restarts the one active worker unit (refusing when it
+cannot tell which) and prints PASS or FAIL for version, consuming, loopback or
+mesh listeners, a post-quantum peer handshake and new worker log errors. The
+report holds counts and fixed words only, so it can go into the bump PR.
+`--rollback <ssh-target>` restores the backup. `release_canary.evaluate` owns
+the verdicts; `scripts/test_release_canary.py` pins them on recorded fixtures.
+
 0. **Cut.** From any checkout:
 
    ```bash
@@ -134,16 +143,28 @@ moving and cannot make an in-flight draft unsignable.
    CI verifies archive consistency and each CLI's recorded main package, exact
    version stamp and OS/architecture using that same parser. Each setup
    executable is bound to the successful CI build by its digest in the CI
-   receipt; the release verifier does not unpack its embedded binary. CI
+   receipt; the release verifier does not unpack its embedded binary. The
+   amd64 setup also carries the desktop app, which the draft job does not build:
+   `fetch_desktop_app` downloads the `citadel-desktop-windows-amd64` artifact by
+   ID from the same CI run the receipt names, and refuses unless the artifact's
+   run, commit and branch match, its digest matches the one recorded at upload,
+   and it holds exactly one unsigned amd64 executable. CI
    rechecks the fresh release branch and the gates, and creates an unsigned **draft** release whose tag name is
    the version and whose `target_commitish` is the exact source commit. CI
    pushes no tag (see "Where tags are created"). It never signs, publishes or
    updates Homebrew.
 3. CI prints a `CITADEL_DRAFT_RECEIPT` in its Actions log binding the tag,
-   source commit, merged PR, CI run and manifest SHA-256. The draft body holds
+   source commit, merged PR, CI run, manifest SHA-256 and the unsigned desktop
+   app's SHA-256 (`desktop_app_sha256`). The draft body holds
    a copy, but the signer requires equality with the successful workflow log.
    This prevents replacement of both the archives and unsigned manifest from
    being mistaken for the original CI output. Missing/deleted logs fail closed.
+   `scripts/release.sh --draft-status` is read-only: it lists each draft with
+   its stage (`unsigned`, `stage_a_done` or `signed`, from uploaded asset names)
+   and age, and exits 2 when an `unsigned` draft is two hours old or its age
+   cannot be read (`release_draft.draft_status`). The release operator's loop
+   runs it and alerts on exit 2; it runs on the release side so the alert still
+   fires when the Mac is down.
 4. Complete the separate Apple-only Stage A and the Windows stage described
    below. On the operator's offline-key release machine, with a clean
    checkout of fresh `origin/release/vX.Y.Z` and authenticated GitHub CLI, use the receipt digests
@@ -198,6 +219,32 @@ files, using a small local GGUF. It does not run in CI because it needs a model
 file and a container runtime. A failure blocks the release until the pin is
 fixed or bumped. The pin, its tests and the bump procedure are in
 [llama.cpp engine image pin](llamacpp-image-pin.md).
+
+### Enrollment smoke step
+
+A release whose changes touch any of these categories needs a clean-box
+enrollment smoke run of the release binary before it is published:
+
+- enrollment or device linking (`citadel init`, `citadel enroll`, the device
+  link and its rollback);
+- authentication (device authorization, tokens, saved credentials);
+- service units (systemd, launchd or Windows service install, rematerialization,
+  the worker's start path).
+
+Run `scripts/smoke-enroll.sh --host <proxmox-host> --ct <ctid> --binary <vX.Y.Z|path>`
+against a container created for that run. The script pushes the binary, runs
+`citadel init --new-device --verbose` under `systemd-run`, prints the device code
+(pass `--notify-cmd` to be told when one is waiting, since a code expires after
+about 10 minutes), and after approval reports PASS or FAIL for each assertion:
+init exited 0, the init log has no device link warning, the worker unit is
+active with no restarts after the settle time, its journal has no
+`read-only file system` lines, and `citadel status` shows the worker running and
+publishing. It refuses a container whose hostname is listed in the operator's
+known-nodes file (`--known-nodes`, default `~/.config/citadel/smoke-known-nodes`,
+which must exist) or that already holds citadel state. It ends by printing the
+network node id: delete that node from the platform and destroy the container.
+A FAIL blocks the release. The checks themselves are covered by
+`scripts/test-smoke-enroll.sh`, which runs without a container.
 
 ### Where tags are created
 

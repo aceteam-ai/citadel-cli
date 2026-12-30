@@ -25,17 +25,30 @@ import (
 	"syscall"
 )
 
-// ggufModelEngines are the engines whose served model is a GGUF file under
-// their model store (EngineCacheDirs family CacheFamilyGGUFDir).
-var ggufModelEngines = map[string]bool{
-	"llamacpp":   true,
-	"llamampere": true,
-	"bonsai":     true,
+// modelFileExts maps the engines whose served model is one file under their
+// model store (EngineCacheDirs family CacheFamilyGGUFDir) to its extension.
+var modelFileExts = map[string]string{
+	"llamacpp":   ".gguf",
+	"llamampere": ".gguf",
+	"bonsai":     ".gguf",
+	"basalt":     ".basalt",
 }
 
-// IsGGUFModelEngine reports whether name serves a GGUF file selected by a path
-// under its model store, so a SERVICE_START model goes through ResolveGGUFModel.
-func IsGGUFModelEngine(name string) bool { return ggufModelEngines[name] }
+// IsModelFileEngine reports whether name serves a model file selected by a path
+// under its model store, so a SERVICE_START model goes through ResolveModelFile.
+func IsModelFileEngine(name string) bool { return modelFileExts[name] != "" }
+
+// ModelFileExt returns the extension of the model files name serves, or "".
+func ModelFileExt(name string) string { return modelFileExts[name] }
+
+// ResolveModelFile resolves ref to the file engine should load: ResolveGGUFModel
+// for the llama-server engines, ResolveBasaltPack for basalt.
+func ResolveModelFile(engine, storeDir, ref string, repoFiles func(name string) []string) (string, error) {
+	if engine == "basalt" {
+		return ResolveBasaltPack(storeDir, ref, repoFiles)
+	}
+	return ResolveGGUFModel(storeDir, ref, repoFiles)
+}
 
 // Refusal classes, wrapped (errors.Is) by the errors ResolveGGUFModel returns.
 var (

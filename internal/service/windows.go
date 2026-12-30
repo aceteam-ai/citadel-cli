@@ -7,10 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 const windowsServiceName = "CitadelAgent"
 const windowsDisplayName = "Citadel Node Agent"
+
+// serviceStartTimeout bounds how long install waits for RUNNING.
+const serviceStartTimeout = 60 * time.Second
 
 type windowsManager struct{}
 
@@ -52,10 +56,17 @@ func (m *windowsManager) Install(cfg ServiceConfig) error {
 	}
 	_ = runCmd("sc.exe", "description", windowsServiceName, desc)
 
-	// Configure failure recovery: restart after 60s on each of the first 3 failures.
+	// Configure failure recovery: restart after 60s on each of the first 3
+	// failures (the SCM repeats the last action for later ones). The update
+	// restart relies on this: it exits non-zero for the SCM to relaunch the
+	// updated binary. failureflag 1 also counts a reported stop with a
+	// non-zero exit code as a failure, not only a crash (citadel-cli#1579).
 	_ = runCmd("sc.exe", "failure", windowsServiceName,
 		"reset=", "86400",
 		"actions=", "restart/60000/restart/60000/restart/60000")
+	if err := runCmd("sc.exe", "failureflag", windowsServiceName, "1"); err != nil {
+		fmt.Printf("Warning: could not set the service failure flag: %v\n", err)
+	}
 
 	// Set the CITADEL_SERVICE environment variable for the service.
 	// Windows services inherit system environment, so we set it at the
@@ -65,6 +76,11 @@ func (m *windowsManager) Install(cfg ServiceConfig) error {
 	// Start the service.
 	if err := runCmd("sc.exe", "start", windowsServiceName); err != nil {
 		return fmt.Errorf("sc start failed: %w", err)
+	}
+	// sc start returns once the start is requested; confirm the service
+	// actually reported RUNNING (error 1053 was a service that never did).
+	if err := waitForRunning(m.Status, serviceStartTimeout, time.Second, time.Now, time.Sleep); err != nil {
+		return fmt.Errorf("%s was installed but did not start: %w", windowsServiceName, err)
 	}
 
 	fmt.Println("Citadel service installed and started.")

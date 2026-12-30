@@ -271,10 +271,19 @@ func (r *containerRunner) healthy(allowPull bool) error {
 // the engine's: the pinned index may still be re-pulled for the right platform.
 var errImagePlatformMismatch = errors.New("browser-runtime image platform mismatch")
 
+// containerHostGOOS is runtime.GOOS, a variable so tests can take the macOS
+// podman machine path on any host.
+var containerHostGOOS = runtime.GOOS
+
 func (r *containerRunner) check(allowPull bool) error {
 	ctx := context.Background()
 	info, err := r.call(ctx, "info", "--format", "{{json .}}")
 	if err != nil {
+		if r.podman && containerHostGOOS == "darwin" {
+			// On macOS podman reaches its engine through a podman machine, and
+			// a stopped machine is the usual cause (citadel-cli#1905).
+			return fmt.Errorf("container engine unreachable (is the podman machine running? run `podman machine start`): %w", err)
+		}
 		return fmt.Errorf("container engine unreachable: %w", err)
 	}
 	target, err := engineImagePlatform(info, r.podman)
@@ -1183,6 +1192,7 @@ func (m *CobrowseSessionManager) recoverContainer(rec sessionRecord, dir, regDir
 	s.persistRecord()
 	// Tracking sessions get the watcher too: it follows the active page
 	// (citadel-cli#1738 S3).
+	s.console.dropUntilNow() // see Recover
 	s.startChooserWatch(proc.debugPort)
 	log.Printf("[cobrowse] re-adopted container session %s (generation %d)", rec.ID, s.generation)
 	m.startEgressSweep()

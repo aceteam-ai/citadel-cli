@@ -296,6 +296,16 @@ func TestMemoryGitAuthorizedExportAndContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The runner's fixed argv needs Git 2.44+ (--no-lazy-fetch). Skip on an
+	// older local Git, but never under CI, where a skip would hide coverage.
+	probe := exec.Command(git, "--no-lazy-fetch", "version")
+	probe.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+	if out, err := probe.CombinedOutput(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("installed Git lacks --no-lazy-fetch (needs 2.44 or newer): %v %s", err, out)
+		}
+		t.Skip("installed Git lacks --no-lazy-fetch (needs 2.44 or newer)")
+	}
 	run := func(args ...string) {
 		t.Helper()
 		// Keep maintenance from racing the fixture metadata-permission walk.

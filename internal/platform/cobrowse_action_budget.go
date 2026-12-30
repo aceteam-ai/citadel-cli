@@ -519,6 +519,8 @@ type actionRun struct {
 	frameID        string
 	frameContext   int
 	checkEffectGap bool
+	// site, when set, is the expected_site the page must be on (siteFence).
+	site string
 	// pressed is true between a mousePressed being sent and its mouseReleased
 	// being acknowledged; px, py are where.
 	pressed bool

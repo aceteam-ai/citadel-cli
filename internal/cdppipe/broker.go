@@ -75,6 +75,9 @@ type Broker struct {
 	// created orders pages newest first, like the browser's own /json list.
 	created map[string]int64
 	seq     int64
+	// discovered closes when the first target discovery has ended. The browser
+	// announces every open page before it answers, so created is filled by then.
+	discovered chan struct{}
 }
 
 type pendingCall struct {
@@ -103,6 +106,8 @@ func New(in, out net.Conn) *Broker {
 		pending:   map[int64]*pendingCall{},
 		sessions:  map[string]*client{},
 		created:   map[string]int64{},
+
+		discovered: make(chan struct{}),
 	}
 	b.srv = &http.Server{Handler: b.routes(), ReadHeaderTimeout: callTimeout}
 	brokers.Store(b.handle, b)
@@ -145,8 +150,10 @@ func (b *Broker) readLoop() {
 		}
 		return 0, nil, nil
 	})
-	// Ask for target events first, so pages are ordered from the start.
+	// Ask for target events first. This runs beside the loop that reads the
+	// answer, so a client can get ahead of it: pages waits for discovered.
 	go func() {
+		defer close(b.discovered)
 		_, _ = b.call(context.Background(), "Target.setDiscoverTargets", map[string]any{"discover": true}, nil)
 	}()
 	for sc.Scan() {
@@ -345,6 +352,15 @@ type targetInfo struct {
 
 // pages lists the open pages, newest first.
 func (b *Broker) pages(ctx context.Context) ([]targetInfo, error) {
+	// Without the creation events the order would be the browser's own. A
+	// discovery that failed also ends the wait: the pages are still listed.
+	select {
+	case <-b.discovered:
+	case <-b.done:
+		return nil, ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	raw, err := b.call(ctx, "Target.getTargets", nil, nil)
 	if err != nil {
 		return nil, err

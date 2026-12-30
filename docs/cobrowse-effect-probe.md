@@ -14,18 +14,39 @@ without a body pass whatever their site, so data placed in a subresource URL
 not a same-site rule. Status reports an opaque effect id, method, resource
 type and origin, without a URL path, headers or body.
 
-Only the attached viewer releases a held request: an `effect_decision` input
-on the viewer stream (`HumanDecideEffect`, reached only from the stream
-adapter). It needs an attached viewer, not control, and refuses with
-`no_viewer` otherwise. No job type, MCP tool or session action can decide an
-effect, so knowing an effect id grants nothing. Denial, expiry, handoff and
-session stop fail the request.
+A held request is released in one of two ways. The attached viewer sends an
+`effect_decision` input on the viewer stream (`HumanDecideEffect`, reached only
+from the stream adapter); it needs an attached viewer, not control, and refuses
+with `no_viewer` otherwise. The server sends an `effect_decision` session
+action (`ServerDecideEffect`), accepted only from the bound node stream, and
+success means Chrome acknowledged the decision. The node checks the stream but
+cannot check that a person approved, so the server must authenticate the
+approval and keep `effect_decision` and `arm_effect_guard` away from agent
+tools. The same action from any other source is refused, so knowing an effect id
+grants nothing. Denial, expiry, handoff and session stop fail the request.
 
 The attached viewer's `held_effect` frame includes the site, method and up to
 16 bounded form field names when a small URL-encoded or multipart body can be
 parsed. It carries no path, query, field values, filename or raw body. Unknown
 or oversized bodies show no names. Status and audit retain the origin-only
 summary; names disappear when the held request is decided or removed.
+
+The attached viewer, and only it, also receives a `held_effects` text frame
+that shows what each held request would send, so the human approves the
+request itself (D6). `effectguard.BuildApproval` owns that presentation:
+origin, the path and its query parameters, and the body fields of a form,
+JSON or multipart body, with credential values masked (by field name, and by
+value shape, including tokens in a path segment and credential-named pairs
+nested inside a value; a value with no name is hidden, and so is every value
+beside one that itself names a credential, as in `name=password&value=...`), file parts named without their
+file name or contents, and every part bounded. Other or malformed bodies, and
+bodies over 64 KiB, show only their size. The presentation lives in the held
+table entry and is dropped when the request is decided, expires or the
+watcher stops. `withViewerHeldTable` is the one gate for this frame and
+`held_effect`: an attached viewer, no handoff, a running browser of the same
+generation, and an armed guard with no gap. Its only reader is the stream adapter
+(`TestOnlyTheViewerStreamReadsEffectApprovals`), and it never reaches status,
+audit lines, logs or job results.
 
 Dedicated workers are left paused where Fetch is unavailable and report
 `effect_guard_gap`; while it is set every input action (click, type, key,

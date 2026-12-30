@@ -52,3 +52,29 @@ type testErr string
 func (e testErr) Error() string { return string(e) }
 
 const errNoEncoderForTest = testErr("no encoder")
+
+// TestGatewayOnlyServerCountsSeparately pins citadel-cli#501: a work-mode
+// server reached only through the gateway route must light GatewayServing and
+// never Serving, which tells clients a raw mesh listener exists.
+func TestGatewayOnlyServerCountsSeparately(t *testing.T) {
+	if Serving() || GatewayServing() {
+		t.Fatal("a server counted as live before any started")
+	}
+	s := NewServer(Config{Host: "127.0.0.1", GatewayOnly: true})
+	s.SetSilent()
+	s.encoderOnce.Do(func() { s.selectedEncoder = EncoderSoftware })
+	s.port = 0
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !GatewayServing() {
+		t.Fatal("GatewayServing() false while a gateway-only server runs")
+	}
+	if Serving() {
+		t.Fatal("Serving() true for a gateway-only server")
+	}
+	s.Stop()
+	if GatewayServing() || Serving() {
+		t.Fatal("a server counted as live after Stop")
+	}
+}

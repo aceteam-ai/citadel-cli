@@ -101,7 +101,9 @@ type nodeJobHandlerOpts struct {
 	DesktopDisabled bool
 	// DesktopEnabled reloads the persisted desktop permission for each routing
 	// decision so configuration pushes take effect without a restart.
-	DesktopEnabled      func() bool
+	DesktopEnabled func() bool
+	// BrowserEnabled gates isolated co-browse jobs independently of Desktop.
+	BrowserEnabled      func() bool
 	SetupPostureEnabled func() bool
 	// DesktopPasscodeState gates desktop jobs on the node passcode, like
 	// SHELL_COMMAND. Required whenever desktop is enabled; nil refuses.
@@ -167,6 +169,7 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 		ShellVerifyPasscode:       opts.ShellVerifyPasscode,
 		DesktopDisabled:           opts.DesktopDisabled,
 		DesktopEnabled:            opts.DesktopEnabled,
+		BrowserEnabled:            opts.BrowserEnabled,
 		SetupPostureEnabled:       opts.SetupPostureEnabled,
 		DesktopPasscodeState:      opts.DesktopPasscodeState,
 		ShellPasscodeState:        opts.ShellPasscodeState,
@@ -371,6 +374,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 			OutputRoot:  filepath.Join(opts.ConfigDir, "finetune", "adapters"),
 			SafetyDir:   finetunesafety.Dir(opts.ConfigDir),
 			CacheDir:    fineTuneModelCacheDir(),
+			DatasetDir:  filepath.Join(opts.ConfigDir, "finetune", "datasets"),
 			Image:       "citadel-finetune:local",
 			Control:     control,
 			Reservation: &fineTuneServiceReservation{service: service},
@@ -400,6 +404,13 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 			return whatsapp.RotateAdminKey(ctx, whatsappRotateDeps(opts.HandlerLog))
 		},
 		Log: opts.HandlerLog,
+	}))
+
+	// INTEGRATION_REAUTH_ARTIFACT (integration-hosts H6b): return a declared
+	// bridge's pending reauth artifact (the pairing QR image) from memory.
+	runner.RegisterHandler(worker.NewIntegrationReauthHandler(worker.IntegrationReauthConfig{
+		Fetch: fetchIntegrationReauth,
+		Log:   opts.HandlerLog,
 	}))
 
 	// MODULE_SET (aceteam#5280, interim): imperatively apply a single module's

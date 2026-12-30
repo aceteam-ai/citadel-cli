@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/services"
 )
 
 const gpuComposeYAML = `services:
@@ -167,5 +169,32 @@ func TestComposeDeclaresGPU_MalformedYAML(t *testing.T) {
 	}
 	if !strings.Contains("services: [this is not a map", "services") {
 		t.Fatal("sanity check on test fixture failed")
+	}
+}
+
+// TestConditionalMemLimitAgreesWithServices pins citadel-cli#2171: this
+// package's copy of the memory-cap interpolation shape matches every service
+// that honors memory_limit, and the RAM-isolation override still applies to an
+// embedded engine whose template carries only that interpolation.
+func TestConditionalMemLimitAgreesWithServices(t *testing.T) {
+	for _, svc := range services.MemoryLimitServices() {
+		v, _ := services.MemoryLimitComposeValue(svc)
+		if !isConditionalMemLimit(v) {
+			t.Errorf("%s: %q not recognized as the conditional cap", svc, v)
+		}
+	}
+	if isConditionalMemLimit("8g") || isConditionalMemLimit("${CITADEL_LLAMACPP_MEM_LIMIT:-8g}") {
+		t.Error("a real limit must not be treated as conditional")
+	}
+	out, err := GenerateGPUMemoryOverride(services.ServiceMap["llamacpp"], 8<<30, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "llamacpp:") || !strings.Contains(out, "mem_limit: 8589934592b") {
+		t.Fatalf("llamacpp template must still get the derived ceiling:\n%s", out)
+	}
+	out, err = GenerateGPUMemoryOverride(strings.Replace(gpuComposeYAML, "    image:", "    mem_limit: 4g\n    image:", 1), 8<<30, true)
+	if err != nil || out != "" {
+		t.Fatalf("an explicit literal mem_limit must still be left alone: %q, %v", out, err)
 	}
 }

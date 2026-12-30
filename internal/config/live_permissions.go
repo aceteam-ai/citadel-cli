@@ -16,6 +16,8 @@ func CapabilityEnabled(p *Permissions, category string) bool {
 	switch category {
 	case "console":
 		return p.Console
+	case "browser":
+		return p.Browser
 	case "desktop":
 		return p.Desktop
 	case "files":
@@ -29,7 +31,7 @@ func CapabilityEnabled(p *Permissions, category string) bool {
 	case "shell":
 		return p.Shell
 	default:
-		return true
+		return false
 	}
 }
 

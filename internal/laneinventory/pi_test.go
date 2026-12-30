@@ -50,6 +50,19 @@ func TestInventoryPiThreadFromArgv(t *testing.T) {
 		{[]string{"pi", "--session-dir", "/elsewhere", "--session", piThreadFixture}, ""},
 		{[]string{"pi", "--agent-dir", "/elsewhere", "--session", piThreadFixture}, ""},
 		{[]string{"pi", "--session", piThreadFixture, "--agent-dir", "/elsewhere"}, ""},
+		// pi strips --agent-dir before parsing, so --model below takes --session
+		// as its value and the id is a message; any spelling binds nothing.
+		{[]string{"pi", "--model", "--agent-dir", "/x", "--session", piThreadFixture}, ""},
+		{[]string{"pi", "--agent-dir=/x", "--session", piThreadFixture}, ""},
+		{[]string{"pi", "--session", piThreadFixture, "--", "--agent-dir", "/x"}, ""},
+		// A subcommand opens no session, and a leading bare word is not told
+		// apart from one.
+		{[]string{"pi", "install", "--session", piThreadFixture}, ""},
+		{[]string{"pi", "remove", "--session-id", piThreadFixture}, ""},
+		{[]string{"pi", "fix it", "--session", piThreadFixture}, ""},
+		{[]string{"node", "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js", "install", "--session", piThreadFixture}, ""},
+		// A file argument first is not a subcommand.
+		{[]string{"pi", "@notes.md", "--session", piThreadFixture}, piThreadFixture},
 		// A value that happens to read like an option is a value, and so is anything after "--".
 		{[]string{"pi", "--system-prompt", "--session", piThreadFixture}, ""},
 		{[]string{"pi", "--append-system-prompt", "--session-id", piThreadFixture}, ""},
@@ -97,6 +110,38 @@ func TestInventoryPiThreadFromArgv(t *testing.T) {
 	}
 	if h, id := Detect([]string{"opencode", "--session", piThreadFixture}); h != "opencode" || id != "" {
 		t.Fatalf("opencode got %q/%q", h, id)
+	}
+}
+
+// TestArgvSecretsPiSessionExemptionIsPiOnly pins the scrub exemption for a pi
+// session id: only when the detected harness is pi, and only in the separate
+// argument form pi actually parses.
+func TestArgvSecretsPiSessionExemptionIsPiOnly(t *testing.T) {
+	for _, argv := range [][]string{
+		{"pi", "--session", piThreadFixture},
+		{"node", "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js", "--model", "m", "--session", piThreadFixture},
+	} {
+		if got := argvSecrets(argv); len(got) != 0 {
+			t.Fatalf("%v: pi session id treated as a secret: %v", argv, got)
+		}
+	}
+	for _, argv := range [][]string{
+		// The "=" form is not pi's, so its value is scrubbed.
+		{"pi", "--session=" + piThreadFixture},
+		// Another program's --session value is scrubbed even when it is a UUID.
+		{"tool", "--session", piThreadFixture},
+		{"codex", "--session", piThreadFixture},
+		{"node", "/home/u/project/bin/pi", "--session", piThreadFixture},
+		{"bash", "-c", "true", "--session", piThreadFixture},
+	} {
+		got := argvSecrets(argv)
+		if len(got) != 1 || got[0] != piThreadFixture {
+			t.Fatalf("%v: value not scrubbed: %v", argv, got)
+		}
+	}
+	// A non-UUID pi --session value stays a secret.
+	if got := argvSecrets([]string{"pi", "--session", "planted-opaque-secret"}); len(got) != 1 {
+		t.Fatalf("opaque pi session value not scrubbed: %v", got)
 	}
 }
 

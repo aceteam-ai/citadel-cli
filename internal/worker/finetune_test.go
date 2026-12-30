@@ -110,7 +110,11 @@ func TestFineTuneRejectsMissingPathAndOffAllowlistModel(t *testing.T) {
 	}{
 		{"missing dataset", func(j *Job) { delete(j.Payload, "dataset_node_path") }},
 		{"off allowlist", func(j *Job) { j.Payload["model"] = "other/model" }},
-		{"URL source", func(j *Job) { j.Payload["dataset_url"] = "https://example.com/train.jsonl" }},
+		{"URL and path together", func(j *Job) { j.Payload["dataset_url"] = "https://example.com/train.jsonl" }},
+		{"http URL", func(j *Job) {
+			delete(j.Payload, "dataset_node_path")
+			j.Payload["dataset_url"] = "http://example.com/train.jsonl"
+		}},
 		{"wrong node", func(j *Job) { j.Payload["dataset_node_id"] = "peer" }},
 	} {
 		t.Run(mutate.name, func(t *testing.T) {

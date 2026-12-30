@@ -164,7 +164,7 @@ func newHarnessSeatRootWithTerminal(resolveOwner seatCLIOwnerResolver, terminal 
 // Terminal presence is a local interaction guard, not remote authorization or
 // proof of native credential isolation. No vendor process is ever executed.
 func newHarnessSeatCommandWithTerminal(resolveOwner seatCLIOwnerResolver, terminal func(*cobra.Command) bool) *cobra.Command {
-	seat := &cobra.Command{Use: "seat", Short: "Manage an explicit private local seat registry", Long: "Owner-only local registry metadata. Add and enable require a human terminal. Login instructions are printed only, never executed. No credential-file reader, status probe, job, remote enable or process launch is used. Probe and default-home adoption remain incomplete."}
+	seat := &cobra.Command{Use: "seat", Short: "Manage an explicit private local seat registry", Long: "Owner-only local registry metadata. Add and enable require a human terminal. Login instructions are printed only, never executed. No credential-file reader, status probe, job, remote enable or process launch is used. Only explicit Codex default-home adoption is available; probes remain incomplete."}
 	seat.Args = func(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
 			return errSeatCLICommand
@@ -224,8 +224,9 @@ func newHarnessSeatCommandWithTerminal(resolveOwner seatCLIOwnerResolver, termin
 	list.Flags().BoolVar(&asJSON, "json", false, "Output local metadata without paths or account digests")
 	seat.AddCommand(initialize, list)
 	var harnessName, label, configDir, entitlement, ceiling string
+	var adoptDefault bool
 	var roots []string
-	add := &cobra.Command{Use: "add <id>", Short: "Create a disabled local declaration and print human login instructions", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	add := &cobra.Command{Use: "add <id>", Short: "Create or adopt a disabled local declaration", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if !terminal(cmd) {
 			return errSeatCLITerminal
 		}
@@ -236,18 +237,40 @@ func newHarnessSeatCommandWithTerminal(resolveOwner seatCLIOwnerResolver, termin
 			return owner, err
 		}
 		return withSeatCLIRegistry(cmd, dir, boundOwner, func(store *harnessseat.SaltStore, resolve func(string) (string, error)) error {
-			identity := harnessseat.Identity{ID: args[0], Harness: harnessseat.Harness(harnessName), Owner: owner.Name, HomeDir: owner.Home, ConfigDir: configDir}
-			instruction, err := seatHumanLoginInstruction(identity, entitlement, os.Getenv("PATH"))
-			if err != nil {
-				return err
+			seatConfigDir := configDir
+			if adoptDefault {
+				if args[0] != "codex-default" || harnessName != string(harnessseat.Codex) || configDir != "" {
+					return harnessseat.ErrInvalidIdentity
+				}
+				seatConfigDir = filepath.Join(owner.Home, ".codex")
+			}
+			identity := harnessseat.Identity{ID: args[0], Harness: harnessseat.Harness(harnessName), Owner: owner.Name, HomeDir: owner.Home, ConfigDir: seatConfigDir}
+			var instruction string
+			if !adoptDefault {
+				var err error
+				instruction, err = seatHumanLoginInstruction(identity, entitlement, os.Getenv("PATH"))
+				if err != nil {
+					return err
+				}
 			}
 			snapshot, err := store.LoadRegistry(cmd.Context(), resolve)
 			if err != nil {
 				return err
 			}
-			_, err = store.AddLocalSeat(cmd.Context(), snapshot, harnessseat.LocalSeatDeclaration{ID: identity.ID, Harness: identity.Harness, Owner: identity.Owner, ConfigDir: identity.ConfigDir, Label: label, Entitlement: entitlement, Roots: roots, DataCeiling: ceiling})
+			declaration := harnessseat.LocalSeatDeclaration{ID: identity.ID, Harness: identity.Harness, Owner: identity.Owner, ConfigDir: identity.ConfigDir, Label: label, Entitlement: entitlement, Roots: roots, DataCeiling: ceiling}
+			if adoptDefault {
+				_, err = store.AdoptDefaultSeat(cmd.Context(), snapshot, declaration)
+			} else {
+				_, err = store.AddLocalSeat(cmd.Context(), snapshot, declaration)
+			}
 			if err != nil {
 				return err
+			}
+			if adoptDefault {
+				if _, err := fmt.Fprintln(cmd.OutOrStdout(), "Existing default directory bound to a disabled seat with unknown auth. Vendor files untouched; probe and launch remain held."); err != nil {
+					return errSeatCLIOutput
+				}
+				return nil
 			}
 			// Paths appear only on this local human terminal, never a server projection.
 			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Seat saved disabled with unknown auth. Native isolation is NOT verified.\nPrinted only, not executed; choose the declared login method in the vendor tool:\n%s\nNo credential or login output is collected. Local enable does not authorize launch.\n", instruction); err != nil {
@@ -258,7 +281,8 @@ func newHarnessSeatCommandWithTerminal(resolveOwner seatCLIOwnerResolver, termin
 	}}
 	add.Flags().StringVar(&harnessName, "harness", "", "Required: claude, codex, copilot or muse")
 	add.Flags().StringVar(&label, "label", "", "Required human-readable label")
-	add.Flags().StringVar(&configDir, "config-dir", "", "Required fresh absolute configuration directory under the resolved owner's home")
+	add.Flags().StringVar(&configDir, "config-dir", "", "Fresh absolute configuration directory under the resolved owner's home; omit for default adoption")
+	add.Flags().BoolVar(&adoptDefault, "adopt-default", false, "Bind the existing private Codex default directory without reading vendor files")
 	add.Flags().StringVar(&entitlement, "entitlement", "consumer", "Declared entitlement, not observed authentication or permission")
 	add.Flags().StringVar(&ceiling, "data-ceiling", "public", "Declared policy selector; Muse permits public only")
 	add.Flags().StringArrayVar(&roots, "root", nil, "Declared absolute workspace root; repeat for multiple roots")

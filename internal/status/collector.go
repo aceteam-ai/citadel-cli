@@ -59,6 +59,7 @@ type Collector struct {
 	appPods          func() []AppInfo                  // live hosted-app pod entries (CRAM A1, aceteam#9672), optional
 	sandboxedModules func() *SandboxedModuleCapability // generic sandboxed-module runtime availability (citadel-cli#1288), optional
 	nvrHealth        func() *NVRHealth                 // nvr module per-camera self-heal state (citadel-cli#1295), optional
+	radiologyHealth  func() *RadiologyHealth           // radiology module Orthanc health (citadel-cli#1304), optional
 	integrations     func() []IntegrationHealth        // declared integration health (citadel-cli#1598), optional
 	ciStatus         func() *CIStatus                  // CI runner role (citadel-cli#1536), optional
 	storageWorkspace string                            // storage profile: only workspace disk and file jobs
@@ -66,6 +67,10 @@ type Collector struct {
 	memoryCgroups    *memoryCgroupSampler
 
 	documentParseDefault func() (engine, model string) // node default document-parse engine (citadel-cli#2298), optional
+
+	// browserRuntime feeds the browser_runtime block and the `browser` tag
+	// (citadel-cli#1766), optional.
+	browserRuntime func() platform.BrowserRuntimeStatus
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -159,6 +164,9 @@ type CollectorConfig struct {
 	JobTypes func() []string
 	// CobrowseJobRecovery reads the live configured recovery adapter.
 	CobrowseJobRecovery func() bool
+	// BrowserRuntime, when set, reads the node's browser runtime for the
+	// heartbeat browser_runtime block and the `browser` tag (citadel-cli#1766).
+	BrowserRuntime func() platform.BrowserRuntimeStatus
 	// VisibleGPUs, when non-nil, limits GPU metrics to these device indexes
 	// (CUDA_VISIBLE_DEVICES entries). A batch allocation reports only the GPUs
 	// its scheduler gave it; an empty non-nil slice reports none. nil (every
@@ -189,6 +197,10 @@ type CollectorConfig struct {
 	// Optional: nil on any node without the nvr module installed, with
 	// self-heal disabled, or a legacy build leaves NodeStatus.NVR omitted.
 	NVRHealth func() *NVRHealth
+	// RadiologyHealth, when set, returns the cached authenticated Orthanc probe
+	// (citadel-cli#1304), attached to NodeStatus.Radiology. It must not probe:
+	// RadiologyMonitor.Snapshot is a memory read. Nil leaves the field omitted.
+	RadiologyHealth func() *RadiologyHealth
 	// Integrations, when set, returns the declared integration health block
 	// (citadel-cli#1598), attached to NodeStatus.Integrations. Injected from cmd
 	// (projected from status.IntegrationMonitor.Snapshot) so internal/status stays
@@ -247,12 +259,14 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		cacheReport:      cfg.CacheReport,
 		jobTypes:         cfg.JobTypes,
 		browseRecovery:   cfg.CobrowseJobRecovery,
+		browserRuntime:   cfg.BrowserRuntime,
 		storageWorkspace: cfg.StorageWorkspace,
 		permissions:      cfg.PermissionsProvider,
 		visibleGPUs:      cfg.VisibleGPUs,
 		appPods:          cfg.AppPods,
 		sandboxedModules: cfg.SandboxedModules,
 		nvrHealth:        cfg.NVRHealth,
+		radiologyHealth:  cfg.RadiologyHealth,
 		integrations:     cfg.Integrations,
 		ciStatus:         cfg.CIStatus,
 		memoryCgroups:    memoryCgroups,
@@ -661,6 +675,14 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 		status.Capabilities.CobrowseJobRecovery = &enabled
 	}
 
+	// The browser runtime block and the `browser` tag come from one read, so
+	// the tag is never advertised without a ready block (citadel-cli#1766).
+	if c.browserRuntime != nil {
+		status.BrowserRuntime = browserRuntimeFrom(c.browserRuntime())
+		status.Capabilities.Tags = withTag(status.Capabilities.Tags, BrowserTag,
+			status.BrowserRuntime.State == platform.BrowserRuntimeReady)
+	}
+
 	// Advertise the generic sandboxed-module runtime availability (citadel-cli
 	// #1288) so a dispatcher routes untrusted-input helper work only to capable
 	// nodes. The provider is the single probe shared with the dispatch guard, so
@@ -732,6 +754,12 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	// NodeStatus.NVR omitted exactly as before this change.
 	if c.nvrHealth != nil {
 		status.NVR = c.nvrHealth()
+	}
+
+	// Attach the radiology module's cached Orthanc health (citadel-cli#1304).
+	// Additive: a nil provider leaves NodeStatus.Radiology omitted.
+	if c.radiologyHealth != nil {
+		status.Radiology = c.radiologyHealth()
 	}
 
 	// Attach declared integration health (citadel-cli#1598). Additive: a nil

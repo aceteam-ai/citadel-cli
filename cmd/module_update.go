@@ -350,6 +350,9 @@ func composeUpDetachedUnchecked(name, composePath string) error {
 	args := composeFileArgs(composePath, composePath)
 	args = append(args, "up", "-d")
 	rt := catalog.SelectContainerRuntime()
+	if err := rt.PreflightNetworkNone(composePath); err != nil {
+		return fmt.Errorf("compose up for %s failed: %w", name, err)
+	}
 	// Preflight (citadel #767 follow-up, #781): this module-restart-on-update
 	// path execs the engine directly with no prior check. Refuse ONLY when the
 	// CLI is missing (that exec would fail immediately anyway) and report a

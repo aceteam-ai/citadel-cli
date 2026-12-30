@@ -219,6 +219,49 @@ func TestBuildPSRows_SystemIncludesNonManagedExcludesManaged(t *testing.T) {
 	}
 }
 
+// The motivating incident's RAM holders (an agent CLI, a build) hold no VRAM,
+// so only the top-RSS scan surfaces them. They must appear only under --system,
+// sort by RAM, carry VRAM 0 on a GPU node and "-" without a GPU signal.
+func TestBuildPSRows_SystemIncludesTopRSSHolders(t *testing.T) {
+	st := &status.NodeStatus{}
+	rssTop := []resmon.Consumer{
+		{PID: 700, Owner: "host:codex", Kind: resmon.OwnerHost, RSSBytes: 9 * gib, CPUPercent: -1},
+		{PID: 800, Owner: "host:node", Kind: resmon.OwnerHost, RSSBytes: 12 * gib, CPUPercent: -1},
+		{PID: 900, Owner: "citadel-managed", Kind: resmon.OwnerCitadelManaged, RSSBytes: 30 * gib, CPUPercent: -1},
+	}
+
+	off := buildPSRows(st, nil, "docker", psOptions{system: false, sortBy: "ram", rssTop: rssTop})
+	if len(off) != 0 {
+		t.Fatalf("top-RSS rows must not appear without --system: %+v", off)
+	}
+
+	snap := &resmon.Snapshot{HasGPU: true}
+	rows := buildPSRows(st, snap, "docker", psOptions{system: true, sortBy: "ram", rssTop: rssTop})
+	if len(rows) != 2 {
+		t.Fatalf("want 2 rows (managed excluded), got %d: %+v", len(rows), rows)
+	}
+	if rows[0].Name != "host:node" || rows[1].Name != "host:codex" {
+		t.Fatalf("unexpected RAM-desc order: %s, %s", rows[0].Name, rows[1].Name)
+	}
+	r := rows[1]
+	if r.Kind != "system" || r.Runtime != "host" || r.PID != 700 {
+		t.Errorf("unexpected row identity: %+v", r)
+	}
+	if r.RAMBytes == nil || *r.RAMBytes != 9*gib {
+		t.Errorf("RAM = %v, want %d", r.RAMBytes, 9*gib)
+	}
+	if r.VRAMBytes == nil || *r.VRAMBytes != 0 {
+		t.Errorf("VRAM on a GPU node should be a real 0, got %v", r.VRAMBytes)
+	}
+
+	noGPU := buildPSRows(st, &resmon.Snapshot{}, "docker", psOptions{system: true, sortBy: "ram", rssTop: rssTop})
+	for _, r := range noGPU {
+		if r.VRAMBytes != nil {
+			t.Errorf("VRAM without a GPU signal should be unknown, got %v for %s", *r.VRAMBytes, r.Name)
+		}
+	}
+}
+
 func TestPSSortRows(t *testing.T) {
 	mk := func(name string, cpu *float64, ram, vram *uint64) psRow {
 		return psRow{Name: name, CPUPercent: cpu, RAMBytes: ram, VRAMBytes: vram}

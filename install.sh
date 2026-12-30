@@ -323,12 +323,18 @@ install_nvidia_drivers() {
 # ---------------------------------------------------------------------------
 # Rootless Podman
 # ---------------------------------------------------------------------------
+# Runs from the service home, never the caller's working directory: the
+# service user usually cannot enter the invoking user's home, and Podman
+# (among others) aborts when it cannot chdir to its inherited cwd.
 as_service_user() {
     local uid
     uid=$(id -u "$SERVICE_USER") || return 1
-    runuser -u "$SERVICE_USER" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID HOME="$SERVICE_HOME" \
-        XDG_RUNTIME_DIR="/run/user/${uid}" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" "$@"
+    (
+        cd "$SERVICE_HOME" || exit 1
+        runuser -u "$SERVICE_USER" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID HOME="$SERVICE_HOME" \
+            XDG_RUNTIME_DIR="/run/user/${uid}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" "$@"
+    )
 }
 
 verify_service_account() {
@@ -716,7 +722,9 @@ install_citadel_binary() {
     msg "Fetching latest release..."
     local latest_url="https://api.github.com/repos/${REPO}/releases/latest"
     local version
-    version=$(curl -sSL "$latest_url" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    # -f keeps an HTTP error page from ever being parsed as a version.
+    version=$(curl -fsSL --max-time 60 --max-filesize 1048576 "$latest_url" |
+        grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/') || version=""
 
     if [ -z "$version" ]; then
         die "Could not determine latest version. Check https://github.com/${REPO}/releases"
@@ -951,7 +959,10 @@ start_worker() {
     if as_service_user systemctl --user is-active --quiet "$SERVICE_NAME"; then
         ok "Worker is running"
     else
-        warn "Worker may not have started cleanly. Check: journalctl --user -u ${SERVICE_NAME} -f"
+        # A worker that is not running is a failed install, not a warning:
+        # most often the node joined the mesh but was never initialized.
+        err "Worker is not running. Logs: sudo -u ${SERVICE_USER} -i journalctl --user -u ${SERVICE_NAME}"
+        die "If it reports the node is not initialized, run: sudo -u ${SERVICE_USER} -i ${INSTALL_DIR}/${BINARY_NAME} init"
     fi
 }
 

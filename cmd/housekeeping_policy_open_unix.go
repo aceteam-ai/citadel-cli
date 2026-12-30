@@ -22,3 +22,12 @@ func openHousekeepingPolicy(path string) (*os.File, error) {
 	}
 	return file, nil
 }
+
+// housekeepingPolicyTrusted holds the policy file to the journal's owner rule:
+// it decides which directories are walked and where Git runs, so only a
+// regular file owned by this user that no group or other user can write counts.
+func housekeepingPolicyTrusted(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode().IsRegular() && info.Mode().Perm()&0022 == 0 &&
+		stat.Uid == uint32(os.Geteuid())
+}
