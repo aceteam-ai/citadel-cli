@@ -6539,7 +6539,10 @@ node config dir (the single place the location is chosen; the profile and sessio
 dirs stay in the temp base). A restart re-adopts a live record under the same id
 only if owner, browser and Xvfb start times, role, CDP identity and dir all
 verify, BEFORE the orphan sweep (which treats a dir owned by our own PID as
-stale). A live record that fails becomes `expired` with its `ended_reason`, never
+stale). Chrome's download routing ends with the old worker's CDP connection, so
+`platform.adoptDownloadRouting` re-arms it on every adoption (host and
+container) and a failure stops the browser and expires the record instead of
+adopting it. A live record that fails becomes `expired` with its `ended_reason`, never
 a silent delete; suspended records are never touched. Adoption is Linux only
 (`adoptionSupported`); elsewhere it stops sessions cleanly.
 Only the node-wide manager adopts, and only a record whose owner is this very
