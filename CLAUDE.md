@@ -418,7 +418,9 @@ that was dispatched and then failed resolves as `unconfirmed`, not failed.
 the start and single-session status results (aceteam#13773): an isolated-world
 read with the live driver fence re-checked after every await, node-wide sessions
 only (which have no page policy, so `pageActiveErr` is a no-op there), omitted on
-handoff or any failure, and never logged or put in the registry record.
+handoff or any failure, and never logged or put in the registry record. Its
+isolated world is cached per session (`cobrowseSession.signalsWorld`, keyed by
+target, root frame and loaderId); a failed evaluate drops it and omits the fields.
 `TypeWith` and `KeyWith` (#1730) own the targeted replace and key modifiers, each still one
 `runAction`: resolve the selector (or the focused field) to an element and bind to it, select the whole
 content (refused unless the selection spans it), then insert (or a real Backspace for an empty clear, read
