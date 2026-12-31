@@ -82,14 +82,30 @@ func Classify(f RequestFacts) Decision {
 	if !f.TopLevel {
 		return Allow
 	}
-	domain := browserurl.RegistrableDomain(f.URL)
-	if domain == browserurl.UnknownDomain {
+	if browserurl.RegistrableDomain(f.URL) == browserurl.UnknownDomain {
 		return Refuse
 	}
-	if _, ok := f.GrantedSites[strings.ToLower(u.Scheme)+"://"+domain]; !ok {
+	if !GrantedSite(f.URL, f.GrantedSites) {
 		return Hold
 	}
 	return Allow
+}
+
+// GrantedSite reports whether rawURL is an http or https URL whose schemeful
+// registrable domain is one of sites. Classify applies it to a top-level
+// navigation, and a guarded session start applies it to the start URL, so a
+// guarded session never opens on a page outside its grant.
+func GrantedSite(rawURL string, sites map[string]struct{}) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return false
+	}
+	domain := browserurl.RegistrableDomain(rawURL)
+	if domain == browserurl.UnknownDomain {
+		return false
+	}
+	_, ok := sites[strings.ToLower(u.Scheme)+"://"+domain]
+	return ok
 }
 
 // Fingerprint binds one held request to the session, browser generation and
