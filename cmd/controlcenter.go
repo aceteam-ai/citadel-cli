@@ -162,7 +162,8 @@ func (l *vpnListener) isDead() bool { return l.dead.Load() }
 // serializes attach attempts so the supervisor and the startup/login paths
 // never race.
 var (
-	ccVPNMu sync.Mutex
+	ccVPNMu              sync.Mutex
+	ccDesktopLifecycleMu sync.Mutex
 
 	ccVNCVPNListener *vpnListener // nil when no VNC VPN listener is attached
 	ccVNCVPNIP       string       // tailnet IP the current VNC VPN listener is bound to
@@ -178,10 +179,45 @@ var (
 // network layer so the VPN-listener supervisor can be unit-tested without a
 // live tailnet. Production wiring uses the real network package functions.
 var (
-	listenVPNFn    = network.ListenVPN
-	isConnectedFn  = network.IsGlobalConnected
-	currentVPNIPFn = network.GetGlobalIPv4
+	listenVPNFn        = network.ListenVPN
+	isConnectedFn      = network.IsGlobalConnected
+	currentVPNIPFn     = network.GetGlobalIPv4
+	ccDesktopAllowedFn = nodeDesktopAllowed
 )
+
+// revokeDesktopVPNListeners closes both direct desktop listeners on a live
+// permission loss. The local servers stay up so a later grant can reattach.
+func revokeDesktopVPNListeners() {
+	ccVPNMu.Lock()
+	defer ccVPNMu.Unlock()
+	revokeDesktopVPNListenersLocked()
+}
+
+func stopDesktopServersForPermissionLoss() {
+	stopH264Server()
+	stopVNCServer()
+	revokeDesktopVPNListeners()
+}
+
+func revokeDesktopVPNListenersLocked() {
+	if ccVNCVPNListener != nil {
+		_ = ccVNCVPNListener.Close()
+		if srv := ccVNCServer.Load(); srv != nil {
+			srv.RemoveListener(ccVNCVPNListener)
+		}
+		ccVNCVPNListener = nil
+		ccVNCVPNIP = ""
+	}
+	if ccH264VPNListener != nil {
+		_ = ccH264VPNListener.Close()
+		if srv := ccH264Server.Load(); srv != nil {
+			srv.RemoveListener(ccH264VPNListener)
+		}
+		ccH264VPNListener = nil
+		ccH264VPNIP = ""
+	}
+	platform.ClearEmbeddedVNCPort()
+}
 
 // controlCenterAPIPublisherConfig builds the heartbeat.APIPublisherConfig the
 // control center uses when IT is this node's heartbeat publisher (workerHeld
@@ -309,6 +345,9 @@ func runControlCenter() {
 			},
 			Save: func(p *config.Permissions) error {
 				return saveNodePermissions(p)
+			},
+			SavePasscode: func(hash string) (*config.Permissions, error) {
+				return updateNodePasscodeHash(nodePermissionsDir(), hash)
 			},
 			SaveToggle: func(name string, enabled bool) error {
 				return toggleNodePermission(nodePermissionsDir(), name, enabled)
@@ -894,6 +933,8 @@ func stopTerminalServer() {
 // It retries transient failures (e.g. screen capture init racing with display
 // server startup) up to 3 times with exponential backoff.
 func startVNCServer() error {
+	ccDesktopLifecycleMu.Lock()
+	defer ccDesktopLifecycleMu.Unlock()
 	if ccVNCRunning.Load() {
 		return nil
 	}
@@ -901,9 +942,10 @@ func startVNCServer() error {
 	// Operate on a local until the server is fully started, then publish the
 	// pointer atomically so the supervisor never observes a half-built server.
 	srv := desktop.NewVNCServer(desktop.VNCServerConfig{
-		Host: "127.0.0.1",
-		Port: ccVNCPort,
-		FPS:  10,
+		Host:             "127.0.0.1",
+		Port:             ccVNCPort,
+		FPS:              10,
+		PermissionSource: loadNodePermissionsStrict,
 	})
 
 	srv.SetSilent()
@@ -927,9 +969,10 @@ func startVNCServer() error {
 				interval *= 2
 				// Re-create server for retry since Start() sets running=false on failure
 				srv = desktop.NewVNCServer(desktop.VNCServerConfig{
-					Host: "127.0.0.1",
-					Port: ccVNCPort,
-					FPS:  10,
+					Host:             "127.0.0.1",
+					Port:             ccVNCPort,
+					FPS:              10,
+					PermissionSource: loadNodePermissionsStrict,
 				})
 				srv.SetSilent()
 				continue
@@ -952,6 +995,8 @@ func startVNCServer() error {
 
 // stopVNCServer stops the embedded VNC server
 func stopVNCServer() {
+	ccDesktopLifecycleMu.Lock()
+	defer ccDesktopLifecycleMu.Unlock()
 	if !ccVNCRunning.Load() {
 		return
 	}
@@ -977,14 +1022,17 @@ func stopVNCServer() {
 // not mark itself running) when the node cannot encode H.264 (no ffmpeg or X),
 // so the caller leaves the node on VNC only and clients fall back to noVNC.
 func startH264Server() error {
+	ccDesktopLifecycleMu.Lock()
+	defer ccDesktopLifecycleMu.Unlock()
 	if ccH264Running.Load() {
 		return nil
 	}
 
 	srv := deskstream.NewServer(deskstream.Config{
-		Host: "127.0.0.1",
-		Port: ccH264Port,
-		FPS:  15,
+		Host:             "127.0.0.1",
+		Port:             ccH264Port,
+		FPS:              15,
+		PermissionSource: loadNodePermissionsStrict,
 	})
 	srv.SetSilent()
 
@@ -1003,6 +1051,8 @@ func startH264Server() error {
 
 // stopH264Server stops the embedded H.264 stream server.
 func stopH264Server() {
+	ccDesktopLifecycleMu.Lock()
+	defer ccDesktopLifecycleMu.Unlock()
 	if !ccH264Running.Load() {
 		return
 	}
@@ -1033,6 +1083,10 @@ func h264VPNHealthyLocked() bool {
 func attachH264VPNListener() {
 	ccVPNMu.Lock()
 	defer ccVPNMu.Unlock()
+	if !ccDesktopAllowedFn() {
+		revokeDesktopVPNListenersLocked()
+		return
+	}
 
 	srv := ccH264Server.Load()
 	if !ccH264Running.Load() || srv == nil {
@@ -1093,6 +1147,10 @@ func terminalVPNHealthyLocked() bool {
 func attachVNCVPNListener() {
 	ccVPNMu.Lock()
 	defer ccVPNMu.Unlock()
+	if !ccDesktopAllowedFn() {
+		revokeDesktopVPNListenersLocked()
+		return
+	}
 
 	// Load the server pointer once and use the local for every method call: a
 	// concurrent stopVNCServer could otherwise swap it between the nil-check and
@@ -1225,6 +1283,7 @@ func ccSuperviseVPNListeners(ctx context.Context, activityFn func(level, msg str
 	defer ticker.Stop()
 
 	wasConnected := isConnectedFn()
+	wasDesktopAllowed := ccDesktopAllowedFn()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1233,12 +1292,26 @@ func ccSuperviseVPNListeners(ctx context.Context, activityFn func(level, msg str
 		}
 
 		connected := isConnectedFn()
+		desktopAllowed := ccDesktopAllowedFn()
+		if !desktopAllowed {
+			stopDesktopServersForPermissionLoss()
+			wasDesktopAllowed = false
+		}
 
 		// Nothing to manage while disconnected. Listeners bound to the old IP
 		// are already dead; we re-attach on the transition back to connected.
 		if !connected {
 			wasConnected = false
 			continue
+		}
+		if desktopAllowed && !wasDesktopAllowed {
+			if err := startVNCServer(); err != nil {
+				Log("Desktop server unavailable after permission grant: %v", err)
+			}
+			if err := startH264Server(); err != nil {
+				Log("H.264 stream unavailable after permission grant: %v", err)
+			}
+			wasDesktopAllowed = true
 		}
 
 		// React to a transition into connected (startup reconnect or a
@@ -1249,14 +1322,14 @@ func ccSuperviseVPNListeners(ctx context.Context, activityFn func(level, msg str
 			if ccTerminalRunning.Load() {
 				attachTerminalVPNListener()
 			}
-			if ccVNCRunning.Load() {
+			if desktopAllowed && ccVNCRunning.Load() {
 				before := platform.EmbeddedVNCPort()
 				attachVNCVPNListener()
 				if activityFn != nil && before == 0 && platform.EmbeddedVNCPort() != 0 {
 					activityFn("info", "Desktop VPN listener re-established after network reconnect")
 				}
 			}
-			if ccH264Running.Load() {
+			if desktopAllowed && ccH264Running.Load() {
 				attachH264VPNListener()
 			}
 		}
@@ -2409,6 +2482,8 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	// Construction-time gates use this immutable snapshot. Heartbeats compare
 	// it with current persisted intent so restart-bound changes remain pending
 	// until a new worker confirms them after startup.
+	stopPermissionExpiryMonitor := startPermissionExpiryMonitor(ctx, nodePermissionsDir())
+	defer stopPermissionExpiryMonitor()
 	ccAppliedPermissions := loadNodePermissions()
 	deviceConfig := getDeviceConfigFromFile()
 	// ccWorkerState carries this worker's platform-health observations to the
@@ -2869,6 +2944,7 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !ccPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		BrowserEnabled:            nodeBrowserEnabled,
 		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
@@ -2917,24 +2993,19 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	var ccUsageStore *usage.Store
 	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
 		activity("warning", fmt.Sprintf("usage tracking disabled (no node dir): %v", err))
-	} else if store, err := usage.OpenStore(filepath.Join(nodeDir, "usage.db")); err != nil {
-		activity("warning", fmt.Sprintf("usage tracking disabled: %v", err))
 	} else {
-		ccUsageStore = store
-		defer ccUsageStore.Close()
+		var publishFn usage.PublishFunc
 		if apiSource, ok := source.(*worker.APISource); ok && apiSource != nil {
-			if publishFn := createUsagePublishFn(true, apiSource, "", ""); publishFn != nil {
-				syncer := usage.NewSyncer(usage.SyncerConfig{
-					Store:     ccUsageStore,
-					PublishFn: publishFn,
-					LogFn:     func(level, msg string) { activity(level, msg) },
-				})
-				go func() {
-					if err := syncer.Start(ctx); err != nil && err != context.Canceled {
-						activity("warning", fmt.Sprintf("usage syncer error: %v", err))
-					}
-				}()
-			}
+			publishFn = createUsagePublishFn(true, apiSource, "", "")
+		}
+		// The syncer runs on a child context; Close stops it and waits for its
+		// final drain before closing the store (citadel-cli#2130).
+		tracking, err := openControlCenterUsage(ctx, filepath.Join(nodeDir, "usage.db"), publishFn, func(level, msg string) { activity(level, msg) })
+		if err != nil {
+			activity("warning", fmt.Sprintf("usage tracking disabled: %v", err))
+		} else {
+			ccUsageStore = tracking.store
+			defer tracking.Close()
 		}
 	}
 

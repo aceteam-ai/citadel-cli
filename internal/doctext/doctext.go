@@ -114,6 +114,9 @@ type Limits struct {
 	MaxTextBytes int
 	MaxPages     int
 	Timeout      time.Duration
+
+	// pageStats selects the child's page-statistics mode (PDFPageChars).
+	pageStats bool
 }
 
 func (l Limits) withDefaults() Limits {

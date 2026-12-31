@@ -439,6 +439,63 @@ func (r *Runner) Sleep(ctx context.Context, d declaredsession.Declaration) error
 	return nil
 }
 
+// Destroy ends a session for good, so its name can be declared again with
+// nothing inherited: it stops and removes the session container, wipes the run
+// dir, erases the sealed credential compartment, removes the volume, the sleep
+// intent and the holder's view dir. Rotated tokens are not re-sealed: they are
+// discarded with the rest. The caller refuses a name that is still declared.
+// A container carrying the name but no session record is never touched, and
+// nothing else is removed then. Every other step runs even if an earlier one
+// failed, and a repeated Destroy finishes what a failed one left.
+func (r *Runner) Destroy(ctx context.Context, name string) error {
+	if declaredsession.ValidateName(name) != nil {
+		return ErrSpec
+	}
+	runDir, err := r.RunDir(name)
+	if err != nil {
+		return err
+	}
+	release, err := r.sessionLock(runDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	obs, err := r.Observe(ctx, name)
+	if err != nil {
+		return err
+	}
+	if obs.Exists && !obs.HasRecord {
+		return fmt.Errorf("%w: %s%s is not a session container", ErrSpec, ContainerPrefix, name)
+	}
+	var errs []error
+	if obs.Exists {
+		if obs.State == "running" {
+			if out, stopErr := r.engine(ctx, "stop", "-t", strconv.Itoa(StopGraceSeconds), ContainerPrefix+name); stopErr != nil && !isNotFound(out) {
+				errs = append(errs, fmt.Errorf("%w: stop: %s", ErrEngine, trim(out, stopErr)))
+			}
+		}
+		if out, rmErr := r.engine(ctx, "rm", "-f", ContainerPrefix+name); rmErr != nil && !isNotFound(out) {
+			errs = append(errs, fmt.Errorf("%w: remove: %s", ErrEngine, trim(out, rmErr)))
+		}
+	}
+	if err := Wipe(runDir); err != nil {
+		errs = append(errs, ErrRunDir)
+	}
+	if err := r.Creds.Erase(name); err != nil {
+		errs = append(errs, fmt.Errorf("%w: erase: %v", ErrCredential, err))
+	}
+	if out, rmErr := r.engine(ctx, "volume", "rm", ContainerPrefix+name+VolumeSuffix); rmErr != nil && !isNotFound(out) {
+		errs = append(errs, fmt.Errorf("%w: volume remove: %s", ErrEngine, trim(out, rmErr)))
+	}
+	if err := r.setSleepIntent(name, false); err != nil {
+		errs = append(errs, ErrRunDir)
+	}
+	if err := os.RemoveAll(r.ViewDir(name)); err != nil {
+		errs = append(errs, ErrRunDir)
+	}
+	return errors.Join(errs...)
+}
+
 // ResealOnce captures a token the awake harness rotated into the sealed bundle,
 // without waiting for sleep. This is what makes rotation survive a reboot: tmpfs
 // does not. It skips (nil) when another wake/sleep holds the session, and never

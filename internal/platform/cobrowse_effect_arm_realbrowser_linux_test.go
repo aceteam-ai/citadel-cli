@@ -52,14 +52,17 @@ func TestCobrowseRealBrowserMidSessionEffectArmPreservesPage(t *testing.T) {
 		})
 	}
 	t.Cleanup(func() { startSessionEgressGuard = previous })
+	previousProof := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previousProof })
 	m := newRealEnv(t).manager()
 	m.SetEgressRequired(func() bool { return true })
-	st, err := m.StartSession("http://allowed.test/")
+	st, err := m.StartSessionWithEffectStandby("http://allowed.test/", nil, false, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Stop(st.ID) }()
-	if st.EffectGuard != "" {
+	if st.EffectGuard != "standby_v1" {
 		t.Fatalf("unarmed status = %q", st.EffectGuard)
 	}
 	if !waitEffectProbe(10*time.Second, func() bool {

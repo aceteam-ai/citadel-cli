@@ -69,6 +69,9 @@ PINNED_FILES = (
     'scripts/release_version.py',
     'scripts/stage_a_agent.py',
     'scripts/stage-a-preflight.sh',
+    'scripts/stage-a-agent.sh',
+    'scripts/stage-a-agent.plist.in',
+    'scripts/stage_a_setup.py',
     'scripts/windows_sign.py',
 )
 PINNED_DIRS = ('scripts/releasesign', 'internal/releasesig')
@@ -266,6 +269,11 @@ def scrubbed_env():
         'GOTOOLCHAIN': 'local',
         'GIT_TERMINAL_PROMPT': '0',
         'GH_PROMPT_DISABLED': '1',
+        # Git's credential protocol asks gh for the stored token. No token is
+        # copied into this environment or into the clone command arguments.
+        'GIT_CONFIG_COUNT': '1',
+        'GIT_CONFIG_KEY_0': 'credential.https://github.com.helper',
+        'GIT_CONFIG_VALUE_0': '!gh auth git-credential',
     })
     return env
 
@@ -369,6 +377,9 @@ def run_stage(state, host, release, ledger, pin):
         require(code == 0, 'fresh clone of the release branch failed')
         require(pin_digest(checkout) == pin,
                 'release scripts differ from the pinned set; review and re-pin')
+        code, _ = host.execute(['bash', 'scripts/stage-a-agent.sh', 'unlock'],
+                               cwd=checkout, log=log, timeout=PREFLIGHT_TIMEOUT)
+        require(code == 0, 'signing keychain unlock failed')
         code, _ = host.execute(['bash', 'scripts/stage-a-preflight.sh'], cwd=checkout,
                                log=log, timeout=PREFLIGHT_TIMEOUT)
         require(code == 0, 'stage A preflight failed')

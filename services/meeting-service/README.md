@@ -144,6 +144,24 @@ CI publishes it on pushes to `main` that touch this dir
 (`.github/workflows/build-meeting-service.yml`). v1 is **amd64-only**; the
 `service.yaml` declares `arch: [amd64]` to match. arm64 is a follow-up.
 
+Before any platform's image is published or advertised, validate it with
+`scripts/browser_runtime_canary.py` (citadel-cli#1768). Load one image per
+platform under its own reference, then:
+
+```sh
+docker buildx build --platform linux/arm64 --load -t browser-runtime:arm64 services/meeting-service
+scripts/browser_runtime_canary.py linux/amd64=browser-runtime:amd64 linux/arm64=browser-runtime:arm64
+```
+
+For each platform it checks that the local image really is for that platform,
+starts it under the per-session run contract (non-root, no capabilities,
+read-only root, the pinned seccomp profile) and requires meetingd's `/health`
+audio canary to capture the tone above the silence floor. It also requires the
+recorded Chromium major to match the image label and to be the same on every
+platform, since one release pins one profile format. Run it on native hardware
+for the arch under test; an emulated run proves only that the image starts.
+`arch: [amd64]` stays until an arm64 image has passed and is published.
+
 ## Install as a module
 
 Publish `service.yaml` + `compose.yml` from this dir as

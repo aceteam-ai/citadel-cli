@@ -50,8 +50,9 @@ user's automatic-update preference.
 citadel appliance apply
 ```
 
-The command reuses the setup page's co-browse-only posture writer. Console,
-Desktop, Files, Shell, Services, SSH synchronization and provisioning are off;
+The command reuses the setup page's co-browse-only posture writer. Browser is
+explicitly enabled (`browser: true`). Console, Desktop, Files, Shell, Services,
+SSH synchronization and provisioning are off;
 the meeting capability is off because its browser has no public-only egress
 guard. Co-browse remains available, restricted to public addresses. The existing
 posture marker prevents remote configuration from granting surfaces again.
@@ -106,3 +107,11 @@ These are read-only preflights, not proof that a browser can successfully create
 its sandbox. In particular, a restrictive AppArmor policy needs operator
 validation for the installed Chromium profile. Doctor never starts a browser,
 namespace, display server, updater or container to make these checks.
+
+The Browser permission controls isolated `COBROWSE_SESSION`, `COBROWSE`, and
+`COBROWSE_TASK` jobs independently of Desktop. Use the Control Center Browser
+toggle or `citadel permission browser on|off` to change it locally. Disabling it
+also refuses new session jobs under the appliance posture. The posture still
+waives the session passcode check and enforces public-only egress; legacy and
+task jobs retain their passcode requirements and existing posture restrictions.
+Remote configuration may revoke Browser but cannot enable it under posture.

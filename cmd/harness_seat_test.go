@@ -449,7 +449,7 @@ func TestHarnessSeatCLIAddRefusalsDoNotCreateVendorDirectory(t *testing.T) {
 }
 
 func TestHarnessSeatCLIAddAndEnableRequireTerminalBeforeState(t *testing.T) {
-	for _, args := range [][]string{{"seat", "add", "fixture-seat"}, {"seat", "enable", "fixture-seat"}} {
+	for _, args := range [][]string{{"seat", "add", "fixture-seat"}, {"seat", "add", "codex-default", "--adopt-default"}, {"seat", "enable", "fixture-seat"}} {
 		command := newHarnessSeatRoot(func() (seatCLIOwner, error) {
 			t.Fatal("nonterminal mutation reached owner resolution")
 			return seatCLIOwner{}, nil
@@ -461,6 +461,45 @@ func TestHarnessSeatCLIAddAndEnableRequireTerminalBeforeState(t *testing.T) {
 		if err := command.Execute(); !errors.Is(err, errSeatCLITerminal) {
 			t.Fatal("nonterminal mutation accepted")
 		}
+	}
+}
+
+func TestHarnessSeatCLIAdoptsOnlyPrivateCodexDefaultWithoutProbing(t *testing.T) {
+	registry, owner := seatCLIState(t)
+	defaultDir := filepath.Join(owner.Home, ".codex")
+	if err := os.Mkdir(defaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(defaultDir, "vendor.fixture")
+	if err := os.WriteFile(marker, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seatCLIForTest(t, owner, "seat", "init", "--registry-dir", registry); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"seat", "add", "codex-default", "--harness", "codex", "--label", "Default", "--adopt-default", "--registry-dir", registry}
+	for _, extra := range [][]string{{"--config-dir", defaultDir}, {"--harness", "claude"}, {"--label", ""}} {
+		if _, err := seatCLIForTest(t, owner, append(append([]string{}, args...), extra...)...); err == nil {
+			t.Fatal("invalid default adoption accepted")
+		}
+	}
+	out, err := seatCLIForTest(t, owner, args...)
+	if err != nil || !strings.Contains(out, "unknown auth") || strings.Contains(out, defaultDir) || strings.Contains(out, "env -i") {
+		t.Fatal("adoption did not stay metadata-only")
+	}
+	listed, err := seatCLIForTest(t, owner, "seat", "list", "--json", "--registry-dir", registry)
+	var result struct {
+		Seats []seatCLIListRow `json:"seats"`
+	}
+	if err != nil || json.Unmarshal([]byte(listed), &result) != nil || len(result.Seats) != 1 {
+		t.Fatal("default declaration missing")
+	}
+	seat := result.Seats[0]
+	if seat.ID != "codex-default" || seat.Enabled || seat.Auth != harnessseat.AuthUnknown || seat.ProbeHold != "vendor_identity_unknown" || seat.AdmissionHold != "vendor_identity_unknown" || strings.Contains(listed, owner.Home) {
+		t.Fatal("default declaration gained authority or leaked its path")
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "unchanged" {
+		t.Fatal("CLI changed vendor state")
 	}
 }
 

@@ -83,7 +83,7 @@ func applyApplianceProfile(nodeDir, meetingDir string, o applianceOptions, enabl
 		if err != nil {
 			return fmt.Errorf("permissions are unreadable; refusing appliance changes: %w", err)
 		}
-		postureChanged := !before.CobrowsePublicOnly || before.SetupPosture != config.SetupPostureCobrowseOnly || before.Console || before.Desktop || before.Files || before.Shell || before.Services || before.SSH || before.Provision || config.LoadMeeting(meetingDir).MeetingEnabled
+		postureChanged := !before.Browser || !before.CobrowsePublicOnly || before.SetupPosture != config.SetupPostureCobrowseOnly || before.Console || before.Desktop || before.Files || before.Shell || before.Services || before.SSH || before.Provision || config.LoadMeeting(meetingDir).MeetingEnabled
 		if err := writeSetupPosture(nodeDir, meetingDir, "appliance"); err != nil {
 			return err
 		}
