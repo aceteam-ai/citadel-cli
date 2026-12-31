@@ -69,7 +69,7 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	dir := t.TempDir()
 	h := darwinProtocolHandler{
 		scheme:   "citadelprobe" + suffix,
-		bundleID: "com.example.citadel-test.protocol-probe." + suffix,
+		bundleID: "com.example.citadelprobe.probe" + suffix,
 		app:      filepath.Join(dir, "CitadelProtocolProbe"+suffix+".app"),
 		marker:   filepath.Join(dir, "launched"),
 	}
@@ -90,7 +90,7 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	<array>
 		<dict>
 			<key>CFBundleURLName</key><string>%s</string>
-			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>CFBundleTypeRole</key><string>Editor</string>
 			<key>CFBundleURLSchemes</key><array><string>%s</string></array>
 		</dict>
 	</array>
@@ -129,7 +129,9 @@ var appURL = $.NSURL.fileURLWithPath(ObjC.wrap(%q));
 var status = $.LSRegisterURL(appURL, true);
 if (status !== 0) throw new Error("register app URL: " + status);
 status = $.LSSetDefaultHandlerForURLScheme(ObjC.wrap(%q), ObjC.wrap(%q));
-if (status !== 0) throw new Error("set default handler: " + status);`, h.app, h.scheme, h.bundleID)
+if (status !== 0) throw new Error("set default handler: " + status);
+var actual = $.LSCopyDefaultHandlerForURLScheme(ObjC.wrap(%q));
+if (ObjC.unwrap(actual) !== %q) throw new Error("default handler: " + ObjC.unwrap(actual));`, h.app, h.scheme, h.bundleID, h.scheme, h.bundleID)
 	if out, err := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", setDefault).CombinedOutput(); err != nil {
 		t.Fatalf("select protocol probe handler: %v: %s", err, out)
 	}
