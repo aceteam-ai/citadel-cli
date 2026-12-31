@@ -29,15 +29,21 @@ func managedXvfbPaths(display string) (string, string, error) {
 	return fmt.Sprintf("/tmp/.X%d-lock", n), fmt.Sprintf("/tmp/.X11-unix/X%d", n), nil
 }
 
-func captureManagedXvfbFiles(display string) {
+func captureManagedXvfbFiles(display string, expectedPID int) error {
 	lock, socket, err := managedXvfbPaths(display)
 	if err != nil {
-		return
+		return err
 	}
 	rec, err := captureXvfbFiles(lock, socket)
-	if err == nil {
-		managedXvfbOwned.Store(display, rec)
+	if err != nil {
+		return err
 	}
+	if rec.pid != expectedPID {
+		_ = rec.lockFile.Close()
+		return fmt.Errorf("X display lock belongs to another process")
+	}
+	managedXvfbOwned.Store(display, rec)
+	return nil
 }
 
 func captureXvfbFiles(lock, socket string) (managedXvfbFiles, error) {

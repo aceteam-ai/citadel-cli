@@ -540,12 +540,15 @@ func startManagedXvfbWrapped(resolution string, wrap func([]string) []string) (*
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		if fileExists(sock) && fileExists(lock) {
-			captureManagedXvfbFiles(display)
+			if err := captureManagedXvfbFiles(display, cmd.Process.Pid); err != nil {
+				stopManagedXvfbBeforeReaper(cmd, display)
+				return nil, "", fmt.Errorf("Xvfb display ownership: %w", err)
+			}
 			return cmd, display, nil
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	captureManagedXvfbFiles(display)
+	_ = captureManagedXvfbFiles(display, cmd.Process.Pid)
 	stopManagedXvfbBeforeReaper(cmd, display)
 	return nil, "", fmt.Errorf("Xvfb on %s did not become ready within 8s", display)
 }
