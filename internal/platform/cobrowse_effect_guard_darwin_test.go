@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,14 +89,14 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
-			<key>CFBundleURLName</key><string>Citadel protocol probe</string>
-			<key>CFBundleTypeRole</key><string>Shell</string>
+			<key>CFBundleURLName</key><string>%s</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
 			<key>CFBundleURLSchemes</key><array><string>%s</string></array>
 		</dict>
 	</array>
 </dict>
 </plist>
-`, h.bundleID, h.scheme)
+`, h.bundleID, h.bundleID, h.scheme)
 	if err := os.WriteFile(filepath.Join(h.app, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -131,6 +132,11 @@ status = $.LSSetDefaultHandlerForURLScheme(ObjC.wrap(%q), ObjC.wrap(%q));
 if (status !== 0) throw new Error("set default handler: " + status);`, h.app, h.scheme, h.bundleID)
 	if out, err := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", setDefault).CombinedOutput(); err != nil {
 		t.Fatalf("select protocol probe handler: %v: %s", err, out)
+	}
+	if out, err := exec.Command(lsregisterPath, "-dump").CombinedOutput(); err != nil {
+		t.Fatalf("inspect protocol probe registration: %v: %s", err, out)
+	} else if !strings.Contains(string(out), h.scheme) {
+		t.Fatalf("Launch Services did not list the registered protocol probe scheme %s", h.scheme)
 	}
 	return h
 }
