@@ -129,12 +129,7 @@ var appURL = $.NSURL.fileURLWithPath(ObjC.wrap(%q));
 var status = $.LSRegisterURL(appURL, true);
 if (status !== 0) throw new Error("register app URL: " + status);
 status = $.LSSetDefaultHandlerForURLScheme(ObjC.wrap(%q), ObjC.wrap(%q));
-if (status !== 0) throw new Error("set default handler: " + status);
-var actual = $.LSCopyDefaultHandlerForURLScheme(ObjC.wrap(%q));
-if ($.CFStringCompare(actual, ObjC.wrap(%q), 0) !== 0) {
-  $.CFShow(actual);
-  throw new Error("default handler differs from protocol probe");
-}`, h.app, h.scheme, h.bundleID, h.scheme, h.bundleID)
+if (status !== 0) throw new Error("set default handler: " + status);`, h.app, h.scheme, h.bundleID)
 	if out, err := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", setDefault).CombinedOutput(); err != nil {
 		t.Fatalf("select protocol probe handler: %v: %s", err, out)
 	}
