@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
 
@@ -106,6 +108,15 @@ func (h *frameHolder) peek() []byte {
 // detaches the session, so a takeover preserves explicit driver state.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
+	var admittedHash string
+	if source := s.cfg.PermissionSource; source != nil {
+		p, err := source()
+		if err != nil || !config.CapabilityEnabled(p, "browser") {
+			http.Error(w, "browser access disabled", http.StatusForbidden)
+			return
+		}
+		admittedHash = p.PasscodeHash
+	}
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -113,6 +124,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if source := s.cfg.PermissionSource; source != nil {
+		watchCtx, stopWatch := context.WithCancel(r.Context())
+		defer stopWatch()
+		go source.Watch(watchCtx, "browser", admittedHash, func() { _ = conn.Close() })
+	}
 
 	if id == "" {
 		s.rejectViewer(conn, "missing session id")
@@ -235,6 +251,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	uiMessages := make(chan map[string]any, 4)
+	type selectionReply struct {
+		message map[string]any
+		page    *cdpClient
+	}
+	selectionReplies := make(chan selectionReply, 2)
 	resync := make(chan struct{}, 1)
 	// Reader goroutine: viewer input -> CDP. Also detects viewer disconnect and
 	// keeps the read deadline fresh via pong, so a dead viewer flips the session
@@ -255,6 +276,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				if m, ok := parseInputMessage(data); ok {
 					if !s.withViewer(vc, func() {}) {
 						return
+					}
+					if recorder, ok := s.session.(RecordingInputSession); ok {
+						recorder.PauseRecordingForInput(id)
 					}
 					// Any recognized input marks the viewer ACTIVE for the pacing
 					// window, whether or not it has control (observing counts).
@@ -331,6 +355,33 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 					switch m.Type {
+					case InputTypeSelectionRead:
+						c := current.Load()
+						if c == nil {
+							continue
+						}
+						var text, reason string
+						stillControlled := false
+						if !s.withViewer(vc, func() {
+							if !s.session.ViewerHasControl(id) {
+								return
+							}
+							text, reason = c.readSelection()
+							stillControlled = s.session.ViewerHasControl(id) && current.Load() == c
+						}) || !stillControlled {
+							continue
+						}
+						msg := map[string]any{"type": SelectionResultType, "request_id": m.RequestID}
+						if reason == "" {
+							msg["ok"], msg["text"] = true, text
+						} else {
+							msg["error"] = reason
+						}
+						select {
+						case selectionReplies <- selectionReply{message: msg, page: c}:
+						case <-ctx.Done():
+							return
+						}
 					case InputTypeSelectProbe, InputTypeSelect:
 						c := current.Load()
 						if c == nil {
@@ -574,6 +625,39 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if !sendDialog() {
 		return
 	}
+	// sendApprovals shows the viewer what each held request would send. It
+	// stays quiet until the first request is held, then sends each change
+	// (including the empty list once the last one is decided or expires). The
+	// presentation is written to this connection only and never logged.
+	asess, hasApprovals := s.session.(EffectApprovalSession)
+	var lastHeld []byte
+	sendApprovals := func() bool {
+		if !hasApprovals {
+			return true
+		}
+		var effects []effectguard.Approval
+		var ok bool
+		// A replaced viewer gets nothing more, even before its stream ends.
+		if !s.withViewer(vc, func() { effects, ok = asess.HeldEffectApprovals(id) }) {
+			return false
+		}
+		if !ok || effects == nil {
+			effects = []effectguard.Approval{}
+		}
+		if len(effects) == 0 && len(lastHeld) == 0 {
+			return true
+		}
+		b, merr := json.Marshal(HeldEffectsMessage{Type: HeldEffectsType, Effects: effects})
+		if merr != nil || bytes.Equal(b, lastHeld) {
+			return true
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+			return false
+		}
+		lastHeld = b
+		return true
+	}
 	dialogTick := time.NewTicker(200 * time.Millisecond)
 	defer dialogTick.Stop()
 	lastCaptureAvailable := true
@@ -664,12 +748,24 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-dialogTick.C:
-			if !sendDialog() {
+			if !sendDialog() || !sendApprovals() {
 				return
 			}
 		case msg := <-uiMessages:
 			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := conn.WriteJSON(msg); err != nil {
+				return
+			}
+		case reply := <-selectionReplies:
+			controlled := false
+			if current.Load() != reply.page ||
+				reply.page.unsafeCapture.Load() || reply.page.captureUnavailable.Load() ||
+				!s.withViewer(vc, func() { controlled = s.session.ViewerHasControl(id) }) ||
+				!controlled {
+				continue
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := conn.WriteJSON(reply.message); err != nil {
 				return
 			}
 		case <-ctx.Done():

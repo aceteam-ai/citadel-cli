@@ -23,7 +23,8 @@ import (
 // ExtractResult is the outcome of a session `extract` action: the matched
 // element's text content plus any requested attribute values.
 type ExtractResult struct {
-	Text string `json:"text"`
+	Text         string `json:"text"`
+	DroppedNodes int    `json:"dropped_nodes,omitempty"`
 	// Attrs holds only the attribute names the caller asked for (issue #978's
 	// "extract (selector -> text/attrs)"), keyed by name. An attribute the
 	// element does not have decodes as an empty string (matching
@@ -272,10 +273,15 @@ type pin struct {
 }
 
 func (p pin) cdp(method string, params map[string]any) (map[string]any, error) {
+	return p.cdpCtx(context.Background(), method, params)
+}
+
+// cdpCtx is cdp under the caller's context.
+func (p pin) cdpCtx(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
 	if p.ws == "" {
-		return cdpCommand(p.port, method, params)
+		return cdpCommandContext(ctx, p.port, method, params)
 	}
-	return cdpDialAndSend(p.ws, method, params)
+	return cdpDialAndSendContext(ctx, p.ws, method, params)
 }
 
 // Call makes pin a cdpCaller that connects per call; budgeted actions use
@@ -452,7 +458,7 @@ func (m *CobrowseSessionManager) sessionForEffectAction(id string) (*cobrowseSes
 func (s *cobrowseSession) effectGapRefusal() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.effectWanted && s.effectGap {
+	if s.effectWanted && (s.effectGap || s.effectWatcher == nil) {
 		if s.effectGapReason != "" {
 			return fmt.Errorf("%w: %s", ErrEffectGuardGap, s.effectGapReason)
 		}
@@ -691,11 +697,16 @@ func (m *CobrowseSessionManager) ClickGuarded(id, selector string, x, y *float64
 	return m.click(id, "", selector, x, y, expected, true)
 }
 
+// ClickFrameGuarded is ClickGuarded for a target in an iframe.
+func (m *CobrowseSessionManager) ClickFrameGuarded(id, frame, selector, expected string) (CobrowseSessionStatus, error) {
+	return m.click(id, frame, selector, nil, nil, expected, true)
+}
+
 func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64, expected string, guarded bool) (CobrowseSessionStatus, error) {
 	if err := validateActionFrame(frame); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
-	if frame != "" && (selector == "" || x != nil || y != nil || guarded) {
+	if frame != "" && (selector == "" || x != nil || y != nil) {
 		return CobrowseSessionStatus{}, ErrTargetChanged
 	}
 	if guarded {
@@ -722,14 +733,17 @@ func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64
 	st, err := s.runAction(b, p, "click", func(r *actionRun) error {
 		var cx, cy float64
 		var selectedFrame actionFrame
+		if frame != "" {
+			var err error
+			if selectedFrame, err = prepareActionFrame(r.conn, frame); err != nil {
+				return err
+			}
+		}
 		if selector != "" {
 			if !guarded {
 				var err error
 				if frame != "" {
-					selectedFrame, err = prepareActionFrame(r.conn, frame)
-					if err == nil {
-						cx, cy, err = frameClickPoint(r.conn, selectedFrame, selector)
-					}
+					cx, cy, err = frameClickPoint(r.conn, selectedFrame, selector)
 				} else {
 					cx, cy, err = resolveSelectorCenterOn(r.conn, selector)
 				}
@@ -742,21 +756,28 @@ func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64
 		}
 		probe := TargetProbe{Kind: "click", Selector: selector, X: x, Y: y}
 		targetKey := fmt.Sprintf("%d/%s/%s", p.port, p.id, p.ws)
-		checkTarget := func() (TargetInfo, error) {
+		checkTarget := func() (float64, float64, error) {
 			info, probeErr := inspectTargetCachedOn(r.conn, TargetProbe{
-				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y,
+				// The frame id, not the caller's selector: the probe must read
+				// the frame the point is mapped through.
+				Kind: probe.Kind, Selector: probe.Selector, X: probe.X, Y: probe.Y, Frame: selectedFrame.id,
 			}, r.fence, &s.formWorld, targetKey)
 			if probeErr != nil || !info.Resolved || !info.GuardPoint || info.GuardToken != expected {
-				return TargetInfo{}, ErrTargetChanged
+				return 0, 0, ErrTargetChanged
 			}
-			return info, nil
+			return info.GuardX, info.GuardY, nil
+		}
+		if guarded && frame != "" {
+			inFrame := checkTarget
+			checkTarget = func() (float64, float64, error) {
+				return framePagePoint(r.conn, selectedFrame, inFrame)
+			}
 		}
 		if guarded {
-			info, err := checkTarget()
-			if err != nil {
+			var err error
+			if cx, cy, err = checkTarget(); err != nil {
 				return err
 			}
-			cx, cy = info.GuardX, info.GuardY
 		}
 		// Selector settling awaits page JavaScript, during which a human can
 		// take control or the active page can change. The final fence checks
@@ -768,10 +789,7 @@ func (m *CobrowseSessionManager) click(id, frame, selector string, x, y *float64
 		r.eff.Dispatched = true
 		var beforePress func() (float64, float64, error)
 		if guarded {
-			beforePress = func() (float64, float64, error) {
-				info, err := checkTarget()
-				return info.GuardX, info.GuardY, err
-			}
+			beforePress = checkTarget
 		} else if frame != "" {
 			beforePress = func() (float64, float64, error) {
 				return frameClickPoint(r.conn, selectedFrame, selector)
@@ -892,6 +910,11 @@ func browserKey(key string) (string, int, string, bool) {
 }
 
 func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, dy float64) (CobrowseSessionStatus, error) {
+	return m.ScrollOnSite(id, selector, x, y, dx, dy, "")
+}
+
+// ScrollOnSite is Scroll with an expected site; an empty site is no fence.
+func (m *CobrowseSessionManager) ScrollOnSite(id, selector string, x, y *float64, dx, dy float64, site string) (CobrowseSessionStatus, error) {
 	if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
 		return CobrowseSessionStatus{}, fmt.Errorf("scroll deltas must be finite")
 	}
@@ -910,6 +933,12 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 	}
 	var before, after scrollPosition
 	st, err := s.runAction(b, p, "scroll", func(r *actionRun) error {
+		r.site = site
+		// A target that cannot scroll sends no input but is still refused on
+		// another site, so the site is checked before the target is resolved.
+		if err := r.siteFence(); err != nil {
+			return err
+		}
 		var err error
 		before, err = scrollPositionOn(r.conn, selector, x, y, false)
 		if err != nil {
@@ -920,6 +949,9 @@ func (m *CobrowseSessionManager) Scroll(id, selector string, x, y *float64, dx, 
 			return nil
 		}
 		if err := r.fence(); err != nil {
+			return err
+		}
+		if err := r.siteFence(); err != nil {
 			return err
 		}
 		r.eff.Dispatched = true
@@ -1063,6 +1095,10 @@ func (m *CobrowseSessionManager) Handoff(id string) (CobrowseSessionStatus, erro
 		return CobrowseSessionStatus{}, ErrNotStarted
 	}
 	s.explicitHandoff = true
+	if l := s.recordingDriver; l != nil {
+		s.recordingDriver = nil
+		l.revokeLocked()
+	}
 	w := s.effectWatcher
 	s.mu.Unlock()
 	if w != nil {
@@ -1083,6 +1119,9 @@ func (m *CobrowseSessionManager) Resume(id string) (CobrowseSessionStatus, error
 	if s.proc == nil {
 		s.mu.Unlock()
 		return CobrowseSessionStatus{}, ErrNotStarted
+	}
+	if s.explicitHandoff {
+		s.console.dropUntilNow() // the human's turn stays out of the console capture
 	}
 	s.explicitHandoff = false
 	s.mu.Unlock()
@@ -1206,6 +1245,7 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 		return ExtractResult{}, err
 	}
 	expr := fmt.Sprintf(`(function(){
+		%s
 		var el = document.querySelector(%s);
 		if (!el) return null;
 		var names = %s;
@@ -1213,11 +1253,11 @@ func extractElement(p pin, selector string, attrNames []string) (ExtractResult, 
 		for (var i = 0; i < names.length; i++) {
 			attrs[names[i]] = el.getAttribute(names[i]) || "";
 		}
-		var text = (el.innerText !== undefined ? el.innerText : el.textContent) || "";
-		return {text: text, attrs: attrs};
-	})()`, jsStringLiteral(selector), string(attrsJSON))
+		var visible = visibleText(el, 32768);
+		return {text: visible.text, attrs: attrs, dropped_nodes: visible.dropped, truncated: visible.truncated};
+	})()`, visibleTextScript, jsStringLiteral(selector), string(attrsJSON))
 
-	val, err := runtimeEvaluate(p, expr)
+	val, err := evaluateVisibleExtract(p, expr)
 	if err != nil {
 		return ExtractResult{}, err
 	}
@@ -1234,7 +1274,7 @@ func extractElementBounded(p pin, selector string, attrNames []string, maxChars 
 	if err != nil {
 		return ExtractResult{}, err
 	}
-	val, err := runtimeEvaluate(p, expr)
+	val, err := evaluateVisibleExtract(p, expr)
 	if err != nil {
 		return ExtractResult{}, err
 	}
@@ -1250,6 +1290,7 @@ func boundedExtractExpression(selector string, attrNames []string, maxChars int)
 		return "", err
 	}
 	expr := fmt.Sprintf(`(function(){
+		%s
 		var el = document.querySelector(%s);
 		if (!el) return null;
 		var names = %s;
@@ -1259,8 +1300,9 @@ func boundedExtractExpression(selector string, attrNames []string, maxChars int)
 		}
 		var max = %d;
 		var remaining = max > 0 ? max : -1;
-		var truncated = false;
-		var text = (el.innerText !== undefined ? el.innerText : el.textContent) || "";
+		var visible = visibleText(el, remaining >= 0 ? remaining+1 : 32768);
+		var truncated = visible.truncated;
+		var text = visible.text;
 		if (remaining >= 0 && text.length > remaining) {
 			text = text.slice(0, remaining);
 			truncated = true;
@@ -1280,8 +1322,8 @@ func boundedExtractExpression(selector string, attrNames []string, maxChars int)
 			}
 			attrs[names[j]] = v;
 		}
-		return {text: text, attrs: attrs, truncated: truncated};
-	})()`, jsStringLiteral(selector), string(attrsJSON), maxChars)
+		return {text: text, attrs: attrs, truncated: truncated, dropped_nodes: visible.dropped};
+	})()`, visibleTextScript, jsStringLiteral(selector), string(attrsJSON), maxChars)
 	return expr, nil
 }
 
@@ -1297,7 +1339,8 @@ func decodeExtractValue(selector string, val any) (ExtractResult, error) {
 	}
 	text, _ := obj["text"].(string)
 	truncated, _ := obj["truncated"].(bool)
-	result := ExtractResult{Text: text, Truncated: truncated}
+	dropped, _ := obj["dropped_nodes"].(float64)
+	result := ExtractResult{Text: stripInvisibleText(text), Truncated: truncated, DroppedNodes: int(dropped)}
 	if rawAttrs, ok := obj["attrs"].(map[string]any); ok && len(rawAttrs) > 0 {
 		result.Attrs = make(map[string]string, len(rawAttrs))
 		for k, v := range rawAttrs {

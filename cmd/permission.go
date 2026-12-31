@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"log"
 	"strings"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/localviewer"
@@ -38,6 +40,21 @@ next job; no worker restart is needed. Remote configuration can also change it.`
 	RunE: runPermissionFiles,
 }
 
+var permissionShareComputeCmd = &cobra.Command{
+	Use:   "share-compute <enable|disable>",
+	Short: "Allow or refuse AceTeam running embeddings and local inference on this setup-page PC",
+	Long: `On a PC connected to AceTeam from its setup page, allow or refuse sharing
+this PC's compute: AceTeam may run embeddings and local model inference here.
+That uses this PC's CPU and GPU and raises its power draw while a job runs.
+
+Takes effect on the next job; no worker restart is needed. Default off. Only a
+person at this PC (this command, the setup page or the local viewer) can turn
+it on; remote configuration cannot. On a node without the setup page's
+co-browse-only setting it changes nothing.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPermissionShareCompute,
+}
+
 var permissionSetupPostureCmd = &cobra.Command{
 	Use:   "setup-posture disable",
 	Short: "Remove the co-browse-only setting a setup-page connect wrote",
@@ -70,11 +87,19 @@ func init() {
 	rootCmd.AddCommand(permissionCmd)
 	permissionCmd.AddCommand(permissionShellCmd)
 	permissionCmd.AddCommand(permissionFilesCmd)
+	addPermissionExpiryFlag(permissionShellCmd)
+	addPermissionExpiryFlag(permissionFilesCmd)
+	permissionCmd.AddCommand(newPermissionBrowserCommand(nodePermissionsDir))
+	for _, surface := range []string{"desktop", "console", "container_host"} {
+		permissionCmd.AddCommand(newTimedPermissionCommand(surface, nodePermissionsDir))
+	}
+	permissionCmd.AddCommand(permissionShareComputeCmd)
 	permissionCmd.AddCommand(permissionSetupPostureCmd)
 	permissionCmd.AddCommand(permissionCobrowsePublicOnlyCmd)
 	permissionCmd.AddCommand(newPermissionHarnessCommand(nodePermissionsDir))
 	permissionCmd.AddCommand(newPermissionStreamsCommand(nodePermissionsDir))
 	permissionCmd.AddCommand(newPermissionComputerUseCommand(nodePermissionsDir))
+	permissionCmd.AddCommand(newPermissionWorkspaceUncappedDiskCommand(nodePermissionsDir))
 }
 
 func runPermissionStatus(cmd *cobra.Command, args []string) error {
@@ -83,8 +108,19 @@ func runPermissionStatus(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(cmd.OutOrStdout(), "Harness: %s (local setting; execution not wired)\n", enabledLabel(perms.Harness))
 	fmt.Fprintf(cmd.OutOrStdout(), "Streams: %s\n", enabledLabel(perms.Streams))
 	fmt.Fprintf(cmd.OutOrStdout(), "Computer use: %s (local setting)\n", enabledLabel(perms.ComputerUse))
+	fmt.Fprintf(cmd.OutOrStdout(), "Workspaces with no disk limit: %s (local setting)\n", enabledLabel(perms.WorkspaceUncappedDisk))
 	fmt.Fprintf(cmd.OutOrStdout(), "Files: %s\n", enabledLabel(perms.Files))
+	fmt.Fprintf(cmd.OutOrStdout(), "Browser: %s\n", enabledLabel(perms.Browser))
+	fmt.Fprintf(cmd.OutOrStdout(), "Desktop: %s\n", enabledLabel(perms.Desktop))
+	fmt.Fprintf(cmd.OutOrStdout(), "Console: %s\n", enabledLabel(perms.Console))
+	fmt.Fprintf(cmd.OutOrStdout(), "Container host: %s\n", enabledLabel(perms.ContainerHost))
+	for _, surface := range []string{"browser", "desktop", "console", "container_host", "files", "shell"} {
+		if deadline, ok := perms.ExpiresAt[surface]; ok {
+			fmt.Fprintf(cmd.OutOrStdout(), "%s expires at: %s (node clock)\n", surface, deadline.Format(time.RFC3339))
+		}
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Co-browse-only setup posture: %s\n", enabledLabel(config.SetupPostureActive(nodePermissionsDir())))
+	fmt.Fprintf(cmd.OutOrStdout(), "Share compute (setup posture only): %s\n", enabledLabel(perms.ShareCompute))
 	fmt.Fprintf(cmd.OutOrStdout(), "Passcode: %s\n", enabledLabel(perms.HasPasscode()))
 	fmt.Fprintf(cmd.OutOrStdout(), "Co-browse public-only: %s\n", enabledLabel(cobrowsePublicOnlyIn(nodePermissionsDir())))
 	return nil
@@ -112,17 +148,15 @@ func runPermissionCobrowsePublicOnly(cmd *cobra.Command, args []string) error {
 }
 
 func runPermissionShell(cmd *cobra.Command, args []string) error {
-	var enabled bool
-	switch strings.ToLower(strings.TrimSpace(args[0])) {
-	case "enable", "enabled":
-		enabled = true
-	case "disable", "disabled":
-		enabled = false
-	default:
-		return fmt.Errorf("shell permission must be 'enable' or 'disable'")
+	enabled, err := parseEnableDisable("shell", args[0])
+	if err != nil {
+		return err
 	}
-
-	perms, err := setShellPermission(nodePermissionsDir(), enabled)
+	deadline, err := permissionExpiry(cmd, enabled)
+	if err != nil {
+		return err
+	}
+	perms, err := setNodeSurface(nodePermissionsDir(), localviewer.SurfaceShell, enabled, "cli", deadline)
 	if err != nil {
 		return err
 	}
@@ -144,10 +178,26 @@ func runPermissionFiles(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := setNodeSurface(nodePermissionsDir(), localviewer.SurfaceFiles, enabled, "cli"); err != nil {
+	deadline, err := permissionExpiry(cmd, enabled)
+	if err != nil {
+		return err
+	}
+	if _, err := setNodeSurface(nodePermissionsDir(), localviewer.SurfaceFiles, enabled, "cli", deadline); err != nil {
 		return err
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Files access %s. Takes effect on the next job; no worker restart is needed.\n", enabledLabel(enabled))
+	return nil
+}
+
+func runPermissionShareCompute(cmd *cobra.Command, args []string) error {
+	enabled, err := parseEnableDisable("share-compute", args[0])
+	if err != nil {
+		return err
+	}
+	if _, err := setNodeSurface(nodePermissionsDir(), localviewer.SurfaceCompute, enabled, "cli"); err != nil {
+		return err
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Compute sharing %s. Takes effect on the next job; no worker restart is needed.\n", enabledLabel(enabled))
 	return nil
 }
 
@@ -164,10 +214,54 @@ func runPermissionSetupPosture(cmd *cobra.Command, args []string) error {
 
 func parseEnableDisable(what, arg string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "enable", "enabled":
+	case "enable", "enabled", "on":
 		return true, nil
-	case "disable", "disabled":
+	case "disable", "disabled", "off":
 		return false, nil
 	}
 	return false, fmt.Errorf("%s permission must be 'enable' or 'disable'", what)
+}
+
+func addPermissionExpiryFlag(cmd *cobra.Command) {
+	cmd.Flags().String("expires-at", "", "Optional RFC 3339 enable deadline, evaluated against this node's clock; omitted means permanent")
+}
+
+func permissionExpiry(cmd *cobra.Command, enabled bool) (*time.Time, error) {
+	value, _ := cmd.Flags().GetString("expires-at")
+	if !enabled || value == "" {
+		return nil, nil
+	}
+	deadline, err := time.Parse(time.RFC3339, value)
+	if err != nil || deadline.IsZero() {
+		return nil, fmt.Errorf("expires-at must be a nonzero RFC 3339 timestamp")
+	}
+	return &deadline, nil
+}
+
+func newTimedPermissionCommand(surface string, dir func() string) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   surface + " <on|off>",
+		Short: "Enable or disable this node's " + surface + " permission",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			enabled, err := parseEnableDisable(surface, args[0])
+			if err != nil {
+				return err
+			}
+			deadline, err := permissionExpiry(cmd, enabled)
+			if err != nil {
+				return err
+			}
+			if _, err := config.UpdatePermissions(dir(), func(p *config.Permissions) error {
+				return p.SetSurface(surface, enabled, deadline)
+			}); err != nil {
+				return err
+			}
+			log.Printf("[permission] audit %s=%s actor=human via=cli", surface, onOff(enabled))
+			fmt.Fprintf(cmd.OutOrStdout(), "%s access %s. Takes effect on the next gated job; no worker restart is needed.\n", surface, enabledLabel(enabled))
+			return nil
+		},
+	}
+	addPermissionExpiryFlag(cmd)
+	return cmd
 }

@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"crypto/des"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -12,6 +11,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/aceteam-ai/citadel-cli/internal/vncdes"
 )
 
 // DefaultVNCPort is the standard VNC port.
@@ -94,13 +95,9 @@ func encryptVNCPassword(password string) (string, error) {
 	pwBytes := make([]byte, 8)
 	copy(pwBytes, []byte(password))
 
-	// DES requires the key bits to be reversed per byte (VNC quirk)
-	reversedKey := make([]byte, 8)
-	for i, b := range vncDESKey {
-		reversedKey[i] = reverseBits(b)
-	}
-
-	block, err := des.NewCipher(reversedKey)
+	// DES requires the key bits to be reversed per byte (VNC quirk);
+	// vncdes owns that.
+	block, err := vncdes.NewCipher(vncDESKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to create DES cipher: %w", err)
 	}
@@ -113,14 +110,7 @@ func encryptVNCPassword(password string) (string, error) {
 
 // reverseBits reverses the bit order in a byte.
 // VNC's DES implementation uses reversed bit ordering for the key.
-func reverseBits(b byte) byte {
-	var result byte
-	for i := 0; i < 8; i++ {
-		result = (result << 1) | (b & 1)
-		b >>= 1
-	}
-	return result
-}
+func reverseBits(b byte) byte { return vncdes.ReverseBits(b) }
 
 // --- Windows implementation ---
 

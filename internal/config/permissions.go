@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
@@ -52,6 +53,7 @@ type Permissions struct {
 	ContainerMinFreeBytes   int64   `yaml:"container_min_free_bytes,omitempty" json:"container_min_free_bytes,omitempty"`
 
 	Console     bool `yaml:"console" json:"console"`                               // Terminal WebSocket access (default-deny, opt-in)
+	Browser     bool `yaml:"browser" json:"browser"`                               // Isolated co-browse sessions (default-deny, opt-in)
 	Desktop     bool `yaml:"desktop" json:"desktop"`                               // VNC, screenshots, actions (default-deny, opt-in)
 	Files       bool `yaml:"files" json:"files"`                                   // File browser API (default-deny, opt-in)
 	Services    bool `yaml:"services" json:"services"`                             // Service list/management (default-on, opt-out)
@@ -59,6 +61,13 @@ type Permissions struct {
 	Provision   bool `yaml:"provision" json:"provision"`                           // Container provisioning API (default-on, opt-out)
 	Shell       bool `yaml:"shell" json:"shell"`                                   // SHELL_COMMAND job execution (default-deny, opt-in)
 	HostNetwork bool `yaml:"host_network,omitempty" json:"host_network,omitempty"` // Service host networking (default-deny, local opt-in)
+
+	// ExpiresAt holds optional node-clock deadlines for enabled surfaces.
+	// Absence means permanent. Gates must use a freshly loaded policy.
+	ExpiresAt map[string]time.Time `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
+	// BrowserInherited keeps a legacy Desktop grant linked across saves until
+	// the owner explicitly sets Browser. It is local policy metadata only.
+	BrowserInherited bool `yaml:"browser_inherited,omitempty" json:"-"`
 
 	// Harness is the local saved setting for the future typed harness driver.
 	// Default off, independent of Shell and all other access surfaces. This
@@ -75,13 +84,29 @@ type Permissions struct {
 	// path sets it, and `citadel permission computer-use` is its only writer.
 	ComputerUse bool `yaml:"computer_use,omitempty" json:"computer_use,omitempty"`
 
+	// WorkspaceUncappedDisk is the owner's opt-in to run a GPU workspace with
+	// no disk limit when the container storage cannot enforce one
+	// (citadel-cli#2505). Default off and local only: no remote config path
+	// sets it, since a workspace tenant must not lift their own limit.
+	WorkspaceUncappedDisk bool `yaml:"workspace_uncapped_disk,omitempty" json:"workspace_uncapped_disk,omitempty"`
+
+	// ShareCompute lets a setup-page PC (SetupPosture set) run the compute
+	// job types, embeddings and local inference, for AceTeam
+	// (citadel-cli#1932). Default off. Only the human at the PC turns it on:
+	// the setup page, the local viewer or `citadel permission share-compute`.
+	// No remote config path sets it. On a node without the posture it changes
+	// nothing.
+	ShareCompute bool `yaml:"share_compute,omitempty" json:"share_compute,omitempty"`
+
 	// CobrowsePublicOnly runs every remote (node-wide) co-browse session behind
 	// an egress guard that refuses loopback, private, link-local and mesh
 	// addresses, so a remote agent cannot reach this machine's home network
 	// (citadel-cli#1867 C4b). Absent or false keeps the historical behavior,
 	// since server nodes may legitimately browse an intranet. Read live at
 	// every session start. Remote config may turn it on; only a local command
-	// turns it off.
+	// turns it off. HTTP_PROXY and WEB_FETCH honor it too, read at every job
+	// (citadel-cli#1881): they then reach public destinations only, whatever
+	// allow_private or the local port allowlist say.
 	CobrowsePublicOnly bool `yaml:"cobrowse_public_only,omitempty" json:"cobrowse_public_only,omitempty"`
 
 	// SetupPosture marks a PC connected to AceTeam from the local setup page
@@ -129,7 +154,7 @@ func SetupPostureActive(configDir string) bool {
 const bcryptPasscodeCost = bcrypt.DefaultCost
 
 // DefaultPermissions returns the default node posture: the sensitive
-// remote-access surfaces (Console, Desktop, Files, Shell) are DISABLED, and the
+// remote-access surfaces (Console, Desktop, Browser, Files, Shell) are DISABLED, and the
 // lower-stakes operational surfaces (Services, SSH, Provision) are enabled.
 //
 // Default-deny for console/desktop/files is intentional (aceteam#6524): joining
@@ -151,21 +176,12 @@ func DefaultPermissions() *Permissions {
 
 // LoadPermissions reads permissions from the config directory.
 // If the file doesn't exist, returns defaults (see DefaultPermissions:
-// console/desktop/files/shell disabled, services/ssh/provision enabled).
+// console/desktop/browser/files/shell disabled, services/ssh/provision enabled).
 // Partial files preserve defaults for absent keys (unmarshal into a
 // pre-initialized struct), so a config that predates a key keeps its default.
 func LoadPermissions(configDir string) *Permissions {
-	p := DefaultPermissions()
-
-	data, err := os.ReadFile(filepath.Join(configDir, permissionsFile))
+	p, err := LoadPermissionsStrict(configDir)
 	if err != nil {
-		return p
-	}
-
-	// yaml.Unmarshal only overwrites keys present in the file, so absent keys
-	// keep their default value. Discard the partially decoded value on any parse
-	// error: a malformed file that starts with "shell: true" must fail closed.
-	if err := yaml.Unmarshal(data, p); err != nil {
 		return DefaultPermissions()
 	}
 	return p
@@ -177,6 +193,14 @@ func LoadPermissions(configDir string) *Permissions {
 // outcome depends on a configured passcode must refuse on that error rather
 // than conclude that no passcode is set.
 func LoadPermissionsStrict(configDir string) (*Permissions, error) {
+	p, err := loadPermissionsRaw(configDir)
+	if err == nil {
+		p.applyExpiries(time.Now())
+	}
+	return p, err
+}
+
+func loadPermissionsRaw(configDir string) (*Permissions, error) {
 	p := DefaultPermissions()
 	data, err := os.ReadFile(filepath.Join(configDir, permissionsFile))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -185,10 +209,61 @@ func LoadPermissionsStrict(configDir string) (*Permissions, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read permissions: %w", err)
 	}
-	if err := yaml.Unmarshal(data, p); err != nil {
+	if err := decodePermissions(data, p); err != nil {
 		return nil, fmt.Errorf("parse permissions: %w", err)
 	}
+	// Preserve the legacy isolated-browser grant while the Browser surface is
+	// introduced separately. Its inherited deadline must follow Desktop too.
+	var presence map[string]yaml.Node
+	if err := yaml.Unmarshal(data, &presence); err != nil {
+		return nil, fmt.Errorf("parse browser permission: %w", err)
+	}
+	if _, present := presence["browser"]; !present {
+		p.BrowserInherited = p.Desktop && p.SetupPosture == ""
+		p.Browser = p.Desktop || p.SetupPosture != ""
+	}
+	p.syncInheritedBrowser()
 	return p, nil
+}
+
+func (p *Permissions) syncInheritedBrowser() {
+	if !p.BrowserInherited {
+		return
+	}
+	if p.SetupPosture != "" {
+		p.BrowserInherited = false
+		return
+	}
+	if !p.Desktop || !p.Browser {
+		p.Browser = false
+		p.BrowserInherited = false
+		return
+	}
+	if _, present := p.ExpiresAt["browser"]; !present {
+		if deadline, ok := p.ExpiresAt["desktop"]; ok {
+			p.ExpiresAt["browser"] = deadline
+		}
+	}
+}
+
+// decodePermissions preserves existing co-browse access when upgrading a file
+// that predates Browser. An explicit browser value always wins, including false.
+func decodePermissions(data []byte, p *Permissions) error {
+	if err := yaml.Unmarshal(data, p); err != nil {
+		return err
+	}
+	var legacy struct {
+		Browser *bool `yaml:"browser"`
+	}
+	if err := yaml.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	if legacy.Browser == nil {
+		// Existing setup-page and appliance nodes ran co-browse sessions
+		// without Desktop. Keep that access when upgrading their files.
+		p.Browser = p.Desktop || p.SetupPosture != ""
+	}
+	return nil
 }
 
 // SavePermissions writes permissions to the config directory. The file is
@@ -196,11 +271,29 @@ func LoadPermissionsStrict(configDir string) (*Permissions, error) {
 // even though bcrypt makes the hash non-reversible cheaply, there is no reason
 // to leave it group/world-readable.
 func SavePermissions(configDir string, p *Permissions) error {
+	lock, err := lockPermissions(configDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return savePermissions(configDir, p)
+}
+
+func savePermissions(configDir string, p *Permissions) error {
 	if err := os.MkdirAll(configDir, 0755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 
-	data, err := yaml.Marshal(p)
+	// Clear deadlines beside disabled flags even for older local UI writers.
+	next := *p
+	next.ExpiresAt = make(map[string]time.Time)
+	for surface, flag := range p.expiringSurfaces() {
+		if deadline, ok := p.ExpiresAt[surface]; ok && *flag {
+			next.ExpiresAt[surface] = deadline
+		}
+	}
+	next.syncInheritedBrowser()
+	data, err := yaml.Marshal(&next)
 	if err != nil {
 		return fmt.Errorf("marshal permissions: %w", err)
 	}
@@ -384,7 +477,7 @@ func (p *Permissions) CheckLegacyPasscode(pin string, lim PasscodeAttemptLimiter
 // sensitive" — must not disagree with that enforcement.
 func IsSensitiveCategory(category string) bool {
 	switch category {
-	case "console", "desktop", "files", "shell":
+	case "console", "desktop", "browser", "files", "shell":
 		return true
 	default:
 		return false

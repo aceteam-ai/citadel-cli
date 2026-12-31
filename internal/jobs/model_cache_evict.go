@@ -72,9 +72,11 @@ func (h *ModelCacheEvictHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		// llamacpp through evictHuggingFace always failed with "not found in
 		// HuggingFace cache" (safe, but confusing, and doesn't actually free
 		// any space).
-		return h.evictLlamaCppGGUF(ctx, job.ID, modelName, engine)
+		return h.evictModelFile(ctx, job.ID, modelName, engine)
+	case "basalt":
+		return h.evictModelFile(ctx, job.ID, modelName, engine)
 	default:
-		return nil, fmt.Errorf("unsupported engine %q: must be ollama, vllm, llamacpp, or llamampere", engine)
+		return nil, fmt.Errorf("unsupported engine %q: must be ollama, vllm, llamacpp, llamampere, or basalt", engine)
 	}
 }
 
@@ -126,9 +128,9 @@ func (h *ModelCacheEvictHandler) evictHuggingFace(ctx JobContext, jobID, modelNa
 	return json.Marshal(result)
 }
 
-// evictLlamaCppGGUF removes a raw GGUF file from the engine's resolved model
-// store (citadel #906 / #682 P1) -- the counterpart to evictHuggingFace for
-// the GGUF-layout engine family.
+// evictModelFile removes a raw model file (a llamacpp GGUF or a basalt pack)
+// from the engine's resolved model store (citadel #906 / #682 P1) -- the
+// counterpart to evictHuggingFace for the GGUF-layout engine family.
 //
 // The raw, flat directory carries no repo provenance (that's what the
 // durable cache index, #682 P2, would add), so this only supports the ONE
@@ -137,7 +139,7 @@ func (h *ModelCacheEvictHandler) evictHuggingFace(ctx JobContext, jobID, modelNa
 // compose mount expect. Anything else (an HF repo id with no matching bare
 // filename present) is a clear, honest error rather than a guess at which
 // file(s) to remove.
-func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelName, engine string) ([]byte, error) {
+func (h *ModelCacheEvictHandler) evictModelFile(ctx JobContext, jobID, modelName, engine string) ([]byte, error) {
 	// aceteam-ai/citadel-cli#2203: a configured model store is operator-managed.
 	// llamaCppCacheDir() would now point into it, so refuse before anything can
 	// be removed from a directory Citadel did not create.
@@ -167,19 +169,19 @@ func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelN
 		return nil, ErrUnsafeModelPath
 	}
 
-	ctx.Log("info", "     - [Job %s] Evicting GGUF file '%s' from %s cache", jobID, base, engine)
+	ctx.Log("info", "     - [Job %s] Evicting model file '%s' from %s cache", jobID, base, engine)
 
 	fi, err := os.Stat(candidate)
 	if err != nil || fi.IsDir() {
-		return nil, fmt.Errorf("model %q not found as a file in the %s GGUF cache (%s); "+
-			"eviction only supports removing an exact cached filename", modelName, engine, dir)
+		return nil, fmt.Errorf("model %q not found as a file in the %s model cache (%s); "+
+			"%s eviction only supports removing an exact cached filename", modelName, engine, dir, engine)
 	}
 
 	if err := os.Remove(candidate); err != nil {
-		return nil, fmt.Errorf("failed to remove GGUF file %s: %w", candidate, err)
+		return nil, fmt.Errorf("failed to remove model file %s: %w", candidate, err)
 	}
 
-	ctx.Log("info", "     - [Job %s] Removed GGUF file: %s", jobID, candidate)
+	ctx.Log("info", "     - [Job %s] Removed model file: %s", jobID, candidate)
 
 	// The cache index's Model key for a gguf-dir entry is the REPO id
 	// (pull-created) or the bare filename (backfill-created) -- not
@@ -189,8 +191,8 @@ func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelN
 	// list and remove just that file from it, dropping the entry entirely
 	// if it was the last file recorded for it (Store.RemoveFile's contract).
 	if store := cacheIndexFn(); store != nil {
-		if model, ok := findLlamaCppIndexEntryForFile(store, base); ok {
-			if err := store.RemoveFile(services.LlamaCppCacheDirName, model, base); err != nil {
+		if model, ok := findIndexEntryForFile(store, services.EngineCacheDirs[engine].Dir, base); ok {
+			if err := store.RemoveFile(services.EngineCacheDirs[engine].Dir, model, base); err != nil {
 				ctx.Log("warn", "     - [Job %s] cache index update failed removing %s: %v", jobID, base, err)
 			}
 		}
@@ -206,13 +208,13 @@ func (h *ModelCacheEvictHandler) evictLlamaCppGGUF(ctx JobContext, jobID, modelN
 	return json.Marshal(result)
 }
 
-// findLlamaCppIndexEntryForFile scans every llamacpp cache-index entry for
-// one whose Files list contains filename, returning its Model key. Needed
-// because evictLlamaCppGGUF's caller-supplied modelName is a bare filename,
+// findIndexEntryForFile scans every cache-index entry of cacheDir for one
+// whose Files list contains filename, returning its Model key. Needed
+// because evictModelFile's caller-supplied modelName is a bare filename,
 // while a pull-created entry is keyed by the REPO id (with filename as one
 // of possibly several entries in Files) -- see the call site's comment.
-func findLlamaCppIndexEntryForFile(store *cacheindex.Store, filename string) (string, bool) {
-	for _, e := range store.Snapshot().EntriesByDir()[services.LlamaCppCacheDirName] {
+func findIndexEntryForFile(store *cacheindex.Store, cacheDir, filename string) (string, bool) {
+	for _, e := range store.Snapshot().EntriesByDir()[cacheDir] {
 		for _, f := range e.Files {
 			if f == filename {
 				return e.Model, true

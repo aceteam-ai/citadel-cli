@@ -323,12 +323,18 @@ install_nvidia_drivers() {
 # ---------------------------------------------------------------------------
 # Rootless Podman
 # ---------------------------------------------------------------------------
+# Runs from the service home, never the caller's working directory: the
+# service user usually cannot enter the invoking user's home, and Podman
+# (among others) aborts when it cannot chdir to its inherited cwd.
 as_service_user() {
     local uid
     uid=$(id -u "$SERVICE_USER") || return 1
-    runuser -u "$SERVICE_USER" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID HOME="$SERVICE_HOME" \
-        XDG_RUNTIME_DIR="/run/user/${uid}" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" "$@"
+    (
+        cd "$SERVICE_HOME" || exit 1
+        runuser -u "$SERVICE_USER" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID HOME="$SERVICE_HOME" \
+            XDG_RUNTIME_DIR="/run/user/${uid}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" "$@"
+    )
 }
 
 verify_service_account() {
@@ -654,17 +660,25 @@ installed_citadel_version() {
         sed -n '1s/^Citadel CLI version[[:space:]]*//p'
 }
 
-# Keep this trust root in sync with internal/releasesig and scripts/install.sh.
+# BEGIN RELEASE KEYS: key id to Ed25519 SPKI. This set must equal trustedKeys
+# in internal/releasesig. A rotation lists both keys until the old one retires.
+release_public_key_spki() {
+    case "$1" in
+        acc280898c1b8791) printf '%s\n' 'MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=' ;;
+        *) return 1 ;;
+    esac
+}
+# END RELEASE KEYS
+
+# Prints the PEM public key for a trusted key id; any other id fails.
 release_public_key() {
-    cat <<'KEY'
------BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEArTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=
------END PUBLIC KEY-----
-KEY
+    local spki
+    spki=$(release_public_key_spki "$1") || return 1
+    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$spki"
 }
 
 verify_release_manifest() {
-    local dir="$1" version="$2" archive="$3" envelope signature_b64 expected
+    local dir="$1" version="$2" archive="$3" envelope key_id signature_b64 expected
     [ -s "$dir/checksums.txt" ] && [ -s "$dir/checksums.txt.sig" ] || {
         err "Release checksum manifest or signature is missing"; return 1;
     }
@@ -673,17 +687,20 @@ verify_release_manifest() {
         err "Release manifest or signature is too large"; return 1;
     }
     envelope=$(< "$dir/checksums.txt.sig")
-    if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"acc280898c1b8791\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
-        err "Release signature has an invalid format or key"; return 1
+    if [[ ! "$envelope" =~ ^\{\"v\":1,\"key_id\":\"([0-9a-f]{16})\",\"sig\":\"([A-Za-z0-9+/=]+)\"\}$ ]]; then
+        err "Release signature has an invalid format"; return 1
     fi
-    signature_b64="${BASH_REMATCH[1]}"
+    key_id="${BASH_REMATCH[1]}"
+    signature_b64="${BASH_REMATCH[2]}"
+    release_public_key "$key_id" > "$dir/release-public.pem" || {
+        err "Release signature key is not trusted"; return 1;
+    }
     printf '%s' "$signature_b64" | base64 -d > "$dir/signature.raw" || {
         err "Release signature is invalid"; return 1;
     }
     [ "$(wc -c < "$dir/signature.raw")" -eq 64 ] || {
         err "Release signature has an invalid length"; return 1;
     }
-    release_public_key > "$dir/release-public.pem"
     openssl pkeyutl -verify -pubin -inkey "$dir/release-public.pem" -rawin \
         -in "$dir/checksums.txt" -sigfile "$dir/signature.raw" >/dev/null 2>&1 || {
         err "Release signature verification failed or OpenSSL lacks Ed25519 support"; return 1;
@@ -716,7 +733,9 @@ install_citadel_binary() {
     msg "Fetching latest release..."
     local latest_url="https://api.github.com/repos/${REPO}/releases/latest"
     local version
-    version=$(curl -sSL "$latest_url" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    # -f keeps an HTTP error page from ever being parsed as a version.
+    version=$(curl -fsSL --max-time 60 --max-filesize 1048576 "$latest_url" |
+        grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/') || version=""
 
     if [ -z "$version" ]; then
         die "Could not determine latest version. Check https://github.com/${REPO}/releases"
@@ -951,7 +970,10 @@ start_worker() {
     if as_service_user systemctl --user is-active --quiet "$SERVICE_NAME"; then
         ok "Worker is running"
     else
-        warn "Worker may not have started cleanly. Check: journalctl --user -u ${SERVICE_NAME} -f"
+        # A worker that is not running is a failed install, not a warning:
+        # most often the node joined the mesh but was never initialized.
+        err "Worker is not running. Logs: sudo -u ${SERVICE_USER} -i journalctl --user -u ${SERVICE_NAME}"
+        die "If it reports the node is not initialized, run: sudo -u ${SERVICE_USER} -i ${INSTALL_DIR}/${BINARY_NAME} init"
     fi
 }
 

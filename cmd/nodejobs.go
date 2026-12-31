@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -102,6 +103,7 @@ type nodeJobHandlerOpts struct {
 	// DesktopEnabled reloads the persisted desktop permission for each routing
 	// decision so configuration pushes take effect without a restart.
 	DesktopEnabled      func() bool
+	BrowserEnabled      func() bool
 	SetupPostureEnabled func() bool
 	// DesktopPasscodeState gates desktop jobs on the node passcode, like
 	// SHELL_COMMAND. Required whenever desktop is enabled; nil refuses.
@@ -167,6 +169,7 @@ func buildNodeJobHandlers(opts nodeJobHandlerOpts) ([]worker.JobHandler, *worker
 		ShellVerifyPasscode:       opts.ShellVerifyPasscode,
 		DesktopDisabled:           opts.DesktopDisabled,
 		DesktopEnabled:            opts.DesktopEnabled,
+		BrowserEnabled:            opts.BrowserEnabled,
 		SetupPostureEnabled:       opts.SetupPostureEnabled,
 		DesktopPasscodeState:      opts.DesktopPasscodeState,
 		ShellPasscodeState:        opts.ShellPasscodeState,
@@ -291,7 +294,7 @@ func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
 			// Native search is scoped to the worker's Unix user. A root worker
 			// cannot establish that root's home belongs to the account owner.
 			if os.Geteuid() == 0 {
-				return sessionsearch.Report{}, sessionsearch.ErrUnavailable
+				return sessionsearch.Report{}, worker.ErrSessionSearchRootWorker
 			}
 			contentCtx, stop := context.WithTimeout(ctx, 8*time.Second)
 			defer stop()
@@ -306,33 +309,69 @@ func nodeSessionSearchHandler(opts nodeJobHandlerOpts) worker.JobHandler {
 			placementCtx, stopPlacement := context.WithTimeout(contentCtx, 4*time.Second)
 			placement, placementErr := collectNativeSessionPlacement(placementCtx, opts.PermissionsDir)
 			stopPlacement()
-			if placementErr == nil {
-				sessionsearch.Locate(&report, placement.Panes)
-				locationIncomplete := placement.Truncated
-				for _, source := range placement.Unavailable {
-					switch source {
-					case "processes", "pane_process", "argv", "thread_fds", "terminal_scope":
-						locationIncomplete = true
-					}
-				}
-				if locationIncomplete {
-					report.Unavailable = append(report.Unavailable, "location")
-				}
-			} else {
-				report.Unavailable = append(report.Unavailable, "location")
-			}
+			applySessionSearchPlacement(&report, placement, placementErr)
 			return report, nil
 		},
+		Audit: opts.HandlerLog,
 	})
 }
 
+// applySessionSearchPlacement locates hits in the observed panes and marks the
+// location coverage incomplete when the placement read failed, was truncated or
+// could not read a source that ties a pane to its session.
+func applySessionSearchPlacement(report *sessionsearch.Report, placement laneinventory.Report, placementErr error) {
+	if placementErr != nil {
+		report.Unavailable = append(report.Unavailable, "location")
+		return
+	}
+	sessionsearch.Locate(report, placement.Panes)
+	locationIncomplete := placement.Truncated
+	for _, source := range placement.Unavailable {
+		switch source {
+		case "processes", "pane_process", "argv", "thread_fds", "terminal_scope":
+			locationIncomplete = true
+		}
+	}
+	if locationIncomplete {
+		report.Unavailable = append(report.Unavailable, "location")
+	}
+}
+
+// sessionSearchPinMaxBytes bounds the config.yaml read for the owner pin.
+const sessionSearchPinMaxBytes = 1 << 20
+
+// loadSessionSearchOwnerPin reads the owner pin from the node's config.yaml.
+// The file is trusted only when it is a regular file (not a symlink) that
+// sessionSearchPinFileTrusted accepts: on POSIX, owned by this user or root
+// and not writable by group or others. Anything else is an error, which the
+// handler reports as owner_pin_missing.
 func loadSessionSearchOwnerPin(nodeDir, orgID string) (string, error) {
-	raw, err := os.ReadFile(filepath.Join(nodeDir, "config.yaml"))
+	path := filepath.Join(nodeDir, "config.yaml")
+	linfo, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
+	}
+	if !linfo.Mode().IsRegular() || !sessionSearchPinFileTrusted(linfo) {
+		return "", errors.New("untrusted device configuration for session search")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(linfo, info) || !sessionSearchPinFileTrusted(info) {
+		return "", errors.New("untrusted device configuration for session search")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, sessionSearchPinMaxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > sessionSearchPinMaxBytes {
+		return "", errors.New("device configuration too large for session search")
 	}
 	var dc DeviceConfig
 	if err := yaml.Unmarshal(raw, &dc); err != nil || dc.OrgID != orgID {
@@ -371,6 +410,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 			OutputRoot:  filepath.Join(opts.ConfigDir, "finetune", "adapters"),
 			SafetyDir:   finetunesafety.Dir(opts.ConfigDir),
 			CacheDir:    fineTuneModelCacheDir(),
+			DatasetDir:  filepath.Join(opts.ConfigDir, "finetune", "datasets"),
 			Image:       "citadel-finetune:local",
 			Control:     control,
 			Reservation: &fineTuneServiceReservation{service: service},
@@ -400,6 +440,13 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 			return whatsapp.RotateAdminKey(ctx, whatsappRotateDeps(opts.HandlerLog))
 		},
 		Log: opts.HandlerLog,
+	}))
+
+	// INTEGRATION_REAUTH_ARTIFACT (integration-hosts H6b): return a declared
+	// bridge's pending reauth artifact (the pairing QR image) from memory.
+	runner.RegisterHandler(worker.NewIntegrationReauthHandler(worker.IntegrationReauthConfig{
+		Fetch: fetchIntegrationReauth,
+		Log:   opts.HandlerLog,
 	}))
 
 	// MODULE_SET (aceteam#5280, interim): imperatively apply a single module's
@@ -456,17 +503,7 @@ func registerPrivilegedNodeJobHandlers(runner *worker.Runner, opts nodeJobHandle
 	// Same privilege posture as EXPOSE_SET (per-node stream only, fail closed).
 	// The live ops drive the container runtime seam, the shared expose funnel,
 	// and AEP receipt signing.
-	appOps := liveAppOps{}
-	templateOps := liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runner.NodeID()}
-	// Both receipts sign the serving node id (the same value this worker
-	// publishes through SetNodeMeta/heartbeat/usage records), not the fabric node
-	// id or the key fingerprint (citadel-cli#1645). Empty leaves the aep resolver
-	// fallback for a worker with no resolved serving identity.
-	if opts.ReceiptRoutingNodeID != "" {
-		servingNodeID := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
-		appOps.receiptNodeID = func() string { return servingNodeID }
-		templateOps.receiptNodeID = func() string { return servingNodeID }
-	}
+	appOps, templateOps := newReceiptSigningOps(opts, runner.NodeID())
 	runner.RegisterHandler(worker.NewAppHandler(worker.AppHandlerConfig{
 		Ops: appOps,
 		Log: opts.HandlerLog,
@@ -499,6 +536,23 @@ type fineTuneServiceReservation struct{ service *jobs.ServiceHandler }
 // fineTuneModelCacheDir is the same Hugging Face cache mounted by model
 // services and populated by MODEL_CACHE_PULL. A private config-dir cache would
 // make an offline trainer unable to see models Citadel already reports cached.
+// newReceiptSigningOps builds the APP_* and RUN_JOB_TEMPLATE live ops. Both
+// receipts sign the serving node id (the same value this worker publishes
+// through SetNodeMeta/heartbeat/usage records), not the fabric node id or the
+// key fingerprint (citadel-cli#1645). An empty routing id leaves both seams nil,
+// so aep.ResolveNodeID falls back to the key fingerprint for a worker with no
+// resolved serving identity.
+func newReceiptSigningOps(opts nodeJobHandlerOpts, runnerNodeID string) (liveAppOps, liveTemplateRunOps) {
+	appOps := liveAppOps{}
+	templateOps := liveTemplateRunOps{workspaceDir: opts.WorkspaceDir, nodeID: runnerNodeID}
+	if opts.ReceiptRoutingNodeID != "" {
+		servingNodeID := servingReceiptNodeID(opts.ReceiptRoutingNodeID)
+		appOps.receiptNodeID = func() string { return servingNodeID }
+		templateOps.receiptNodeID = func() string { return servingNodeID }
+	}
+	return appOps, templateOps
+}
+
 func fineTuneModelCacheDir() string {
 	return filepath.Join(cacheindex.DefaultCacheRoot(), services.HFHubCacheDirName)
 }

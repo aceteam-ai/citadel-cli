@@ -37,6 +37,8 @@ type fakeBrowser struct {
 	// startErr fails StartSession and StartSessionWithID; stopErr fails Stop.
 	startErr error
 	stopErr  error
+	// pageStateErr fails PageState for a live session.
+	pageStateErr error
 	// target, when set, is what InspectTarget reports (default: a plain
 	// element on the current page).
 	target *platform.TargetInfo
@@ -243,6 +245,9 @@ func (f *fakeBrowser) PageState(id string) (platform.PageState, error) {
 	s, err := f.drivable(id)
 	if err != nil {
 		return platform.PageState{}, err
+	}
+	if f.pageStateErr != nil {
+		return platform.PageState{}, f.pageStateErr
 	}
 	rs := "complete"
 	if f.notReady {

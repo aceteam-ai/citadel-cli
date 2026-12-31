@@ -309,6 +309,11 @@ const (
 	// dispatch to a compiled-in handler. See internal/worker/run_job_template.go.
 	JobTypeRunJobTemplate = "RUN_JOB_TEMPLATE" // Run one approved, content-hash-pinned platform job template
 
+	// Return a declared bridge's pending reauth artifact (the pairing QR image)
+	// from memory. Per-node stream only, fail closed. See
+	// internal/worker/integration_reauth.go.
+	JobTypeIntegrationReauthArtifact = "INTEGRATION_REAUTH_ARTIFACT"
+
 	// Fabric instance provisioning on a local hypervisor (aceteam#5963). These
 	// act on hypervisor VMs; JobTypeInstanceMessage above predates this family
 	// and addresses hosted agent instances, not VMs.
@@ -392,6 +397,7 @@ var allKnownJobTypes = []string{
 	JobTypeAgentUpdate,
 	JobTypeWorkerControl,
 	JobTypeWhatsAppProvision,
+	JobTypeIntegrationReauthArtifact,
 	JobTypeResourceSnapshot,
 	JobTypeInstanceMessage,
 	JobTypeModuleSet,

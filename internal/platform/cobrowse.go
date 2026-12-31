@@ -265,7 +265,11 @@ func buildChromeArgs(opts cobrowseLaunchOptions) []string {
 			// QUIC is UDP and never goes through an HTTP proxy. Chrome does
 			// not use it for proxied requests, and this keeps any QUIC-based
 			// API (HTTP/3, WebTransport) from opening its own UDP path.
-			"--disable-quic")
+			"--disable-quic",
+			// Nothing the browser resolves itself (DNS prefetch, a preconnect,
+			// any path that skips the proxy) gets an answer: the guard resolves
+			// every proxied name, and the proxy address is a loopback literal.
+			"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
 	}
 	if opts.quiet {
 		args = append(args, "--disable-background-networking", "--disable-component-update")

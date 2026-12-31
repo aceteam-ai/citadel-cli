@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cirunner"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
@@ -175,7 +176,47 @@ func TestCIStatusProjection(t *testing.T) {
 		t.Fatalf("unsupported S0 heartbeat state: %+v", got)
 	}
 	if got.PauseReasons != nil {
-		t.Fatal("pause_reasons is reserved for S2")
+		t.Fatal("pause_reasons set without a guard pause")
+	}
+}
+
+func TestCIStatusProjectionThermalPause(t *testing.T) {
+	since := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+	busy := since.Add(-time.Minute)
+	snap := &cirunner.Snapshot{
+		Role: "runner", Enabled: true, MaxJobs: 1, State: cirunner.StatePaused,
+		Provisioning: cirunner.ProvisionState{Status: cirunner.ProvisionReady},
+		Slots:        []cirunner.SlotStatus{{ID: "abcd1234", State: cirunner.SlotBusy, StartedAt: &busy}},
+		PauseReasons: []cirunner.PauseReason{{Guard: cirunner.GuardThermal, Reading: "cpu 88C", Since: since}},
+	}
+	got := ciStatusFrom(snap)
+	if got.State != "draining" || len(got.PauseReasons) != 1 || got.PauseReasons[0].Guard != "thermal" ||
+		got.PauseReasons[0].Reading != "cpu 88C" || !got.PauseReasons[0].Since.Equal(since) {
+		t.Fatalf("paused with a busy slot: %+v", got)
+	}
+	snap.Slots = nil
+	if got := ciStatusFrom(snap); got.State != "disabled" || len(got.PauseReasons) != 1 {
+		t.Fatalf("paused with no slot: %+v", got)
+	}
+	b, _ := json.Marshal(ciStatusFrom(snap))
+	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"thermal","reading":"cpu 88C","since":"2026-12-20T01:00:00Z"}]`) {
+		t.Fatalf("wire: %s", b)
+	}
+	// The idle guard reports only that the user is there: no time at all.
+	snap.PauseReasons = []cirunner.PauseReason{{Guard: cirunner.GuardOwnerActive, Reading: cirunner.OwnerReadingActive}}
+	b, _ = json.Marshal(ciStatusFrom(snap))
+	if !strings.Contains(string(b), `"pause_reasons":[{"guard":"owner_active","reading":"active"}]`) {
+		t.Fatalf("owner_active wire: %s", b)
+	}
+}
+
+func TestHottestGPUCelsius(t *testing.T) {
+	if hottestGPUCelsius(nil) != nil {
+		t.Fatal("no gpu must be no reading")
+	}
+	got := hottestGPUCelsius([]platform.GPUInfo{{Temperature: "71°C"}, {Temperature: "N/A"}, {Temperature: " 84 "}})
+	if got == nil || *got != 84 {
+		t.Fatalf("hottest: %v", got)
 	}
 }
 
@@ -216,5 +257,31 @@ func TestCIRunnerCommandSkipsStartupHooks(t *testing.T) {
 	other, _, _ := rootCmd.Find([]string{"status"})
 	if isCIRunnerCommand(other) {
 		t.Fatal("unrelated command exempted")
+	}
+}
+
+func TestCIRoleSupportedPlatforms(t *testing.T) {
+	for goos, want := range map[string]bool{"linux": true, "windows": true, "darwin": false, "freebsd": false} {
+		if got := ciRoleSupported(goos); got != want {
+			t.Errorf("ciRoleSupported(%q) = %v, want %v", goos, got, want)
+		}
+	}
+}
+
+// TestCIFirewallApplyHostOnLinkFlag: the flag the Windows host passes through
+// wsl.exe exists, is hidden, and a malformed or unprivileged set is refused
+// before anything is written.
+func TestCIFirewallApplyHostOnLinkFlag(t *testing.T) {
+	f := ciRunnerFirewallApplyCmd.Flags().Lookup("host-onlink")
+	if f == nil || !f.Hidden {
+		t.Fatalf("host-onlink flag = %+v", f)
+	}
+	if os.Geteuid() != 0 {
+		if err := setCIHostOnLink("203.0.113.0/24"); err == nil {
+			t.Fatal("a non-root caller persisted host prefixes")
+		}
+	}
+	if err := setCIHostOnLink("203.0.113.1/24"); err == nil {
+		t.Fatal("an unmasked prefix was accepted")
 	}
 }

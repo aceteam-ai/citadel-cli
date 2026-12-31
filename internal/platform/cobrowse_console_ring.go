@@ -58,7 +58,10 @@ func (r *consoleRing) dropUntilNow() {
 // add records e, printed at browser time at (ms).
 func (r *consoleRing) add(e ConsoleEntry, at float64) {
 	e.Text = clipUTF8(e.Text, MaxConsoleTextBytes)
-	e.URL = clipUTF8(e.URL, maxConsoleURLBytes)
+	if e.URL != "" {
+		// The same rule as the network capture: no secret-named query values.
+		e.URL = clipUTF8(redactCapturedURL(e.URL), maxConsoleURLBytes)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || at <= r.floor {

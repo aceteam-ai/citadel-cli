@@ -180,7 +180,7 @@ func TestDockerfileRecordsChromiumMajorLabel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range []string{ImageLabelChromiumMajor, ImageLabelContract, ChromiumMajorFileInImage, "supervisord-nonroot.conf"} {
+	for _, w := range []string{ImageLabelChromiumMajor, ImageLabelContract, ChromiumMajorFileInImage, "supervisord-nonroot.conf", ImageLabelFFmpeg + `="1"`, "ffmpeg -hide_banner -encoders | grep -q libvpx-vp9"} {
 		if !strings.Contains(string(b), w) {
 			t.Errorf("Dockerfile missing %s", w)
 		}

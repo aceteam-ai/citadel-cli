@@ -256,3 +256,11 @@ func holdsBatchedSlot(ctx context.Context) bool {
 	v, _ := ctx.Value(batchedSlotKey{}).(bool)
 	return v
 }
+
+// inferenceCancellable reports whether the platform's cancel flag stops this
+// job mid-execution: a batched-lane job, or any llm_inference job wherever it
+// runs (citadel-cli#1571), so a turn the platform cut off frees its slot
+// instead of generating on.
+func inferenceCancellable(ctx context.Context, job *Job) bool {
+	return holdsBatchedSlot(ctx) || job.Type == JobTypeLLMInference
+}

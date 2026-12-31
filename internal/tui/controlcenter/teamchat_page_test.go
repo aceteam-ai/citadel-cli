@@ -149,3 +149,54 @@ func TestNodeChatPageRetitled(t *testing.T) {
 		t.Errorf("Title = %q, want Node Chat", page.Title())
 	}
 }
+
+func TestFormatChannelListItem(t *testing.T) {
+	ch := teamchat.Channel{ID: "c1", Name: "general"}
+	tests := []struct {
+		name   string
+		unread int
+		active bool
+		want   string
+	}{
+		{"no unread", 0, false, "# general"},
+		{"negative is no unread", -3, false, "# general"},
+		{"unread shown", 3, false, "[yellow::b]# general (3)[-::-]"},
+		{"active hides count", 3, true, "# general"},
+		{"large count capped", 150, false, "[yellow::b]# general (99+)[-::-]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := formatChannelListItem(ch, tt.unread, tt.active); got != tt.want {
+				t.Errorf("formatChannelListItem() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	// Channel names are user-controlled and must not inject tview markup.
+	evil := teamchat.Channel{ID: "c2", Name: "ops[red]"}
+	if got := formatChannelListItem(evil, 0, false); strings.Contains(got, "[red]") {
+		t.Errorf("channel name markup not escaped: %q", got)
+	}
+}
+
+func TestSameUnreadCounts(t *testing.T) {
+	tests := []struct {
+		name string
+		a, b map[string]int
+		want bool
+	}{
+		{"both nil", nil, nil, true},
+		{"nil vs zeros", nil, map[string]int{"c1": 0}, true},
+		{"equal", map[string]int{"c1": 2}, map[string]int{"c1": 2}, true},
+		{"count changed", map[string]int{"c1": 2}, map[string]int{"c1": 3}, false},
+		{"new channel unread", map[string]int{"c1": 2}, map[string]int{"c1": 2, "c2": 1}, false},
+		{"channel cleared", map[string]int{"c1": 2}, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sameUnreadCounts(tt.a, tt.b); got != tt.want {
+				t.Errorf("sameUnreadCounts() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

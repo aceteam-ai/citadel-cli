@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
 
@@ -41,6 +43,12 @@ type Session interface {
 	// ViewerHasControl is true only after explicit handoff. It is checked on
 	// every input frame so resume can revoke control while the stream stays open.
 	ViewerHasControl(id string) bool
+}
+
+// RecordingInputSession is an optional fail-closed pause hook for any parsed
+// viewer input, including input from an observing viewer.
+type RecordingInputSession interface {
+	PauseRecordingForInput(id string)
 }
 
 // SessionActivity is an optional Session extension reporting when the agent
@@ -95,6 +103,14 @@ type EffectDecisionSession interface {
 	DecideHeldEffect(id, effectID string, allow bool) (reason string)
 }
 
+// EffectApprovalSession shows the attached viewer what each held request would
+// send (origin, path with query, field values with credentials masked), so the
+// human decides on the request itself. The presentation goes only to the
+// viewer connection: the stream never logs it.
+type EffectApprovalSession interface {
+	HeldEffectApprovals(id string) ([]effectguard.Approval, bool)
+}
+
 // HeldEffectSession reports the live, redacted browser holds to an attached
 // viewer. A missing or inactive guard returns an empty offer.
 type HeldEffectSession interface {
@@ -125,13 +141,14 @@ func (n *noOpLogger) Printf(format string, v ...interface{}) {}
 
 // Config configures the co-browse stream server.
 type Config struct {
-	Host         string      // bind host (default "127.0.0.1")
-	Port         int         // bind port (default services.CobrowseStreamPort, see cmd wiring)
-	FilesAllowed func() bool // live node Files permission; unset denies direct staging
-	Quality      int         // JPEG quality 1-100 (default 60)
-	MaxWidth     int         // screencast max width in px (default 1440)
-	MaxHeight    int         // screencast max height in px (default 900)
-	EveryNth     int         // capture every Nth frame at the source (default 1)
+	Host             string                  // bind host (default "127.0.0.1")
+	Port             int                     // bind port (default services.CobrowseStreamPort, see cmd wiring)
+	FilesAllowed     func() bool             // live node Files permission; unset denies direct staging
+	PermissionSource config.PermissionSource // live Browser policy for direct viewer streams
+	Quality          int                     // JPEG quality 1-100 (default 60)
+	MaxWidth         int                     // screencast max width in px (default 1440)
+	MaxHeight        int                     // screencast max height in px (default 900)
+	EveryNth         int                     // capture every Nth frame at the source (default 1)
 	// MaxFPS caps frames sent per second while the stream is ACTIVE (the viewer
 	// sent input in the last 30s, or an agent session action ran in the last
 	// 5s). Default 10. A stream start may cap it further with a max_fps hint.

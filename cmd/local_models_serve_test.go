@@ -25,7 +25,7 @@ func TestServeLocalModelHostPublishesStateAndServesWithKey(t *testing.T) {
 	}))
 	defer engine.Close()
 	done := make(chan struct{})
-	launch := func(context.Context) (*localmodels.RunningEngine, error) {
+	launch := func(context.Context, func(int)) (*localmodels.RunningEngine, error) {
 		return &localmodels.RunningEngine{Port: engine.Listener.Addr().(*net.TCPAddr).Port,
 			Key: "engine-key", Done: done, Stop: func() {}, Log: func() string { return "" }}, nil
 	}

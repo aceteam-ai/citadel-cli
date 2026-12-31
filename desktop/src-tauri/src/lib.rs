@@ -1,6 +1,10 @@
 mod auth;
 mod node;
 #[cfg(target_os = "windows")]
+mod tray;
+#[cfg(any(target_os = "windows", test))]
+mod tray_state;
+#[cfg(target_os = "windows")]
 mod windows;
 
 use auth::{AuthOutcome, AuthState, AuthView};

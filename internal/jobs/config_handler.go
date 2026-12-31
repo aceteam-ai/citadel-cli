@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
@@ -218,6 +219,10 @@ type DeviceConfig struct {
 	ConsoleEnabled *bool `json:"consoleEnabled,omitempty"`
 	DesktopEnabled *bool `json:"desktopEnabled,omitempty"`
 	FilesEnabled   *bool `json:"filesEnabled,omitempty"`
+	BrowserEnabled *bool `json:"browserEnabled,omitempty"`
+	// ExpiresAt supplies per-surface RFC 3339 deadlines for explicit enables.
+	// An omitted deadline makes a re-enable permanent. Revocation clears it.
+	ExpiresAt map[string]string `json:"expiresAt,omitempty"`
 
 	// ShellEnabled is the programmatic opt-IN for remote shell command execution
 	// (SHELL_COMMAND jobs), the surface behind the platform's node-management tabs
@@ -361,6 +366,10 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	if err := json.Unmarshal([]byte(configJSON), &config); err != nil {
 		return nil, fmt.Errorf("failed to parse config JSON: %w", err)
 	}
+	deadlines, err := config.permissionDeadlines()
+	if err != nil {
+		return nil, err
+	}
 	// Refuse a remote enable before path discovery or any unrelated config effect.
 	if config.ContainerHostEnabled != nil && *config.ContainerHostEnabled {
 		return nil, fmt.Errorf("container hosting can only be enabled locally by the node owner")
@@ -502,7 +511,7 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 	// platform.ConfigDir(): that path is invoker-scoped and can diverge between a
 	// system service and an interactive command. Only fields the platform set are
 	// touched; nil pointers leave the persisted value intact.
-	if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.NodePasscode != nil {
+	if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.BrowserEnabled != nil || config.NodePasscode != nil {
 		permissionsDir := h.PermissionsDir
 		if permissionsDir == "" {
 			permissionsDir = platform.ConfigDir()
@@ -510,21 +519,14 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 		// Strict: a lenient load reads a damaged file as the defaults, and the
 		// full save below would then rewrite every permission from defaults
 		// (including turning co-browse public-only off).
-		perms, perr := citadelconfig.LoadPermissionsStrict(permissionsDir)
-		if perr != nil {
-			result += fmt.Sprintf("\nWarning: permissions not changed, the node permissions file could not be read: %v", perr)
-		} else {
-			if config.ConsoleEnabled != nil {
-				perms.Console = *config.ConsoleEnabled
-			}
-			if config.DesktopEnabled != nil {
-				perms.Desktop = *config.DesktopEnabled
-			}
-			if config.FilesEnabled != nil {
-				perms.Files = *config.FilesEnabled
-			}
-			if config.ShellEnabled != nil {
-				perms.Shell = *config.ShellEnabled
+		perms, perr := citadelconfig.UpdatePermissions(permissionsDir, func(perms *citadelconfig.Permissions) error {
+			for surface, enabled := range config.permissionSurfaces() {
+				// Filters may have removed an enable since deadline validation.
+				if enabled != nil && surface != "container_host" {
+					if err := perms.SetSurface(surface, *enabled, deadlines[surface]); err != nil {
+						return err
+					}
+				}
 			}
 			if config.NodePasscode != nil {
 				// The master PIN (aceteam-ai/citadel-cli#796) is set LOCALLY only, so
@@ -540,34 +542,38 @@ func (h *ConfigHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) 
 					}
 				}
 			}
-			if err := citadelconfig.SavePermissions(permissionsDir, perms); err != nil {
-				result += fmt.Sprintf("\nWarning: failed to persist permissions: %v", err)
-			} else {
-				if config.ConsoleEnabled != nil {
-					result += fmt.Sprintf("\nConsole (terminal) access %s", enabledLabel(*config.ConsoleEnabled))
+			return nil
+		})
+		if perr != nil {
+			result += fmt.Sprintf("\nWarning: permissions not changed: %v", perr)
+		} else {
+			if config.BrowserEnabled != nil {
+				result += fmt.Sprintf("\nBrowser access %s", enabledLabel(*config.BrowserEnabled))
+			}
+			if config.ConsoleEnabled != nil {
+				result += fmt.Sprintf("\nConsole (terminal) access %s", enabledLabel(*config.ConsoleEnabled))
+			}
+			if config.DesktopEnabled != nil {
+				result += fmt.Sprintf("\nDesktop (screen/VNC) access %s", enabledLabel(*config.DesktopEnabled))
+			}
+			if config.FilesEnabled != nil {
+				result += fmt.Sprintf("\nFiles (browse/host) access %s", enabledLabel(*config.FilesEnabled))
+			}
+			if config.ShellEnabled != nil {
+				result += fmt.Sprintf("\nShell (remote command) access %s", enabledLabel(*config.ShellEnabled))
+			}
+			if config.NodePasscode != nil {
+				if perms.HasPasscode() {
+					result += "\nNode passcode set"
+				} else {
+					result += "\nNode passcode cleared (sensitive surfaces re-locked)"
 				}
-				if config.DesktopEnabled != nil {
-					result += fmt.Sprintf("\nDesktop (screen/VNC) access %s", enabledLabel(*config.DesktopEnabled))
-				}
-				if config.FilesEnabled != nil {
-					result += fmt.Sprintf("\nFiles (browse/host) access %s", enabledLabel(*config.FilesEnabled))
-				}
-				if config.ShellEnabled != nil {
-					result += fmt.Sprintf("\nShell (remote command) access %s", enabledLabel(*config.ShellEnabled))
-				}
-				if config.NodePasscode != nil {
-					if perms.HasPasscode() {
-						result += "\nNode passcode set"
-					} else {
-						result += "\nNode passcode cleared (sensitive surfaces re-locked)"
-					}
-				}
-				// Guardrail: an enabled surface with no passcode fails closed. Surface
-				// that in the job result so an operator who enabled without a passcode
-				// understands why access is still denied.
-				if (perms.Console || perms.Desktop || perms.Files || perms.Shell) && !perms.HasPasscode() {
-					result += "\nNote: a sensitive surface is enabled but no passcode is set — access stays denied until a passcode is set"
-				}
+			}
+			// Guardrail: an enabled surface with no passcode fails closed. Surface
+			// that in the job result so an operator who enabled without a passcode
+			// understands why access is still denied.
+			if (perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell) && !perms.HasPasscode() {
+				result += "\nNote: a sensitive surface is enabled but no passcode is set — access stays denied until a passcode is set"
 			}
 		}
 	}
@@ -764,6 +770,10 @@ type ManifestService struct {
 	// struct, so a field missing here is silently DROPPED on every
 	// APPLY_DEVICE_CONFIG.
 	ExtraArgs []string `yaml:"extra_args,omitempty"`
+	// MemoryLimit mirrors cmd/manifest.go Service.MemoryLimit
+	// (aceteam-ai/citadel-cli#2171). It MUST be modeled here for the same
+	// #528/#850 reason as ExtraArgs above.
+	MemoryLimit string `yaml:"memory_limit,omitempty"`
 	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service (GPU
 	// arbitration). Modeled here for the same reason: a config apply must not
 	// drop a service's gpu block, or the marker that lets a preempted service
@@ -910,6 +920,12 @@ func deviceConfigServiceManifestEnv(env []string, manifestPath, svcName string) 
 	// aceteam-ai/citadel-cli#2200: the manifest's validated llama-server
 	// extra_args (llamacpp/bonsai), or an explicit empty entry so an ambient
 	// value cannot reach the engine. A refused list degrades to the empty entry.
+	// aceteam-ai/citadel-cli#2171: the manifest memory cap (explicit empty
+	// entry otherwise). A refused value starts uncapped here, logged.
+	env, mlErr := memoryLimitComposeEnvFromManifest(env, manifestPath, svcName)
+	if mlErr != nil {
+		clilog.Writef("warning", "memory_limit for %s ignored: %v", svcName, mlErr)
+	}
 	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, svcName)
 	if eaErr != nil {
 		clilog.Writef("warning", "extra_args for %s ignored: %v", svcName, eaErr)
@@ -1017,6 +1033,9 @@ func (h *ConfigHandler) startServices(configDir string, serviceNames []string) e
 		if err := h.refuseEmptyWorkspaceForComposeUp(svcName); err != nil {
 			return err
 		}
+		if err := rt.PreflightNetworkNone(composeFile); err != nil {
+			return fmt.Errorf("cannot start %s: %w", svcName, err)
+		}
 		composeArgs := []string{"-f", composeFile}
 		composeArgs = append(composeArgs, compose.EnvFileArgs(composeFile)...)
 		composeArgs = append(composeArgs, "up", "-d")
@@ -1084,12 +1103,37 @@ func persistContainerHostPermission(dir string, enabled *bool) error {
 	if dir == "" {
 		return fmt.Errorf("container hosting requires a configured permission directory")
 	}
-	p, err := citadelconfig.LoadPermissionsStrict(dir)
-	if err != nil {
-		return fmt.Errorf("container hosting permission could not be read")
+	_, err := citadelconfig.UpdatePermissions(dir, func(p *citadelconfig.Permissions) error {
+		return p.SetSurface("container_host", false, nil)
+	})
+	return err
+}
+
+func (c *DeviceConfig) permissionSurfaces() map[string]*bool {
+	return map[string]*bool{
+		"browser": c.BrowserEnabled, "desktop": c.DesktopEnabled, "files": c.FilesEnabled,
+		"console": c.ConsoleEnabled, "shell": c.ShellEnabled, "container_host": c.ContainerHostEnabled,
 	}
-	p.ContainerHost = *enabled
-	return citadelconfig.SavePermissions(dir, p)
+}
+
+func (c *DeviceConfig) permissionDeadlines() (map[string]*time.Time, error) {
+	deadlines := make(map[string]*time.Time)
+	for surface, value := range c.ExpiresAt {
+		enabled, ok := c.permissionSurfaces()[surface]
+		if !ok || enabled == nil {
+			return nil, fmt.Errorf("expiresAt.%s requires an explicit permission change", surface)
+		}
+		// A disable wins even if its unused deadline is malformed.
+		if !*enabled {
+			continue
+		}
+		deadline, err := time.Parse(time.RFC3339, value)
+		if err != nil || deadline.IsZero() {
+			return nil, fmt.Errorf("expiresAt.%s must be a nonzero RFC 3339 timestamp", surface)
+		}
+		deadlines[surface] = &deadline
+	}
+	return deadlines, nil
 }
 
 func (h *ConfigHandler) materializeServiceCompose(configDir, name string) error {

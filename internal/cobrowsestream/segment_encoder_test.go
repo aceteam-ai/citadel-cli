@@ -3,6 +3,7 @@ package cobrowsestream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
 func requireVideoTools(t *testing.T) {
@@ -46,6 +49,16 @@ func segmentFile(t *testing.T) *os.File {
 	}
 	t.Cleanup(func() { _ = f.Close() })
 	return f
+}
+
+func TestSegmentEncoderReportsMissingFFmpeg(t *testing.T) {
+	for _, env := range []string{"PATH", "LOCALAPPDATA", "ProgramFiles"} {
+		t.Setenv(env, t.TempDir())
+	}
+	_, err := NewSegmentEncoder(context.Background(), segmentFile(t), time.Second, MaxSegmentBytes)
+	if !errors.Is(err, platform.ErrFFmpegNotFound) {
+		t.Fatalf("want ErrFFmpegNotFound, got %v", err)
+	}
 }
 
 func TestSegmentEncoderProducesBoundedVP9(t *testing.T) {

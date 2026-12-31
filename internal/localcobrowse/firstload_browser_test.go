@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,7 +79,7 @@ func TestRealBrowserFirstLoadThroughGuard(t *testing.T) {
 	pl.mark("guard listener ready")
 
 	m := platform.NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
-	m.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), Quiet: true})
+	m.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), EgressGuard: g, Quiet: true})
 	defer m.StopAll()
 
 	pl.mark("StartSession called")
@@ -104,5 +105,59 @@ func TestRealBrowserFirstLoadThroughGuard(t *testing.T) {
 	pl.report(t)
 	if el := pl.seen["first page readable"] - pl.seen["StartSession called"]; el > firstLoadBudget {
 		t.Errorf("first load took %s, budget %s", el, firstLoadBudget)
+	}
+}
+
+// TestRealBrowserSlowStartPageThroughGuard: a start page slower than the
+// navigate wait keeps its session, loads when the server answers, and is
+// requested exactly once.
+func TestRealBrowserSlowStartPageThroughGuard(t *testing.T) {
+	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
+		t.Skip("set CITADEL_COBROWSE_BROWSER_IT=1 (or CITADEL_REAL_BROWSER_TESTS=1) to run the slow start page test")
+	}
+	var hits atomic.Int64
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/start" {
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		time.Sleep(25 * time.Second)
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!doctype html><h1 id="t">slow load ok</h1>`)
+	}))
+	defer page.Close()
+	resolve := fixedResolver(map[string][]string{"allowed.test": {"203.0.113.10"}})
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, page.Listener.Addr().String())
+	}
+	g, err := StartEgressGuard(resolve, dial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	m := platform.NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
+	m.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), EgressGuard: g, Quiet: true})
+	defer m.StopAll()
+	st, err := m.StartSession("http://allowed.test/start")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if st.FirstLoad != platform.FirstLoadPending {
+		t.Fatalf("first_load = %q, want pending", st.FirstLoad)
+	}
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		res, err := m.ExtractBounded(st.ID, "#t", nil, 100)
+		if err == nil && res.Text == "slow load ok" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("page never loaded: %+v %v", res, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("start page requested %d times, want 1", n)
 	}
 }

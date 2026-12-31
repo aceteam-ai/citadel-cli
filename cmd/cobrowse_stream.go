@@ -28,7 +28,7 @@ func startCobrowseStreamServer() *cobrowsestream.Server {
 	// decides whether to offer attach.
 	platform.GetCobrowseSessionManager().SetFilesAllowed(nodeFilesEnabled)
 	srv := cobrowsestream.NewServer(
-		cobrowsestream.Config{Port: services.CobrowseStreamPort, FilesAllowed: nodeFilesEnabled},
+		cobrowsestream.Config{Port: services.CobrowseStreamPort, FilesAllowed: nodeFilesEnabled, PermissionSource: loadNodePermissionsStrict},
 		cobrowsestream.NewManagerSession(),
 	)
 

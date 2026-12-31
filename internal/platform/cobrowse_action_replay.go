@@ -8,6 +8,9 @@ import (
 
 const cobrowseActionResultLimit = 32
 
+// CobrowseActionReplayV1 advertises session-scoped replay for click and scripted writes.
+const CobrowseActionReplayV1 = "action_result_replay_v1"
+
 type cobrowseActionResult struct {
 	fingerprint [32]byte // Hash only; never retain typed text or file bytes.
 	done        chan struct{}

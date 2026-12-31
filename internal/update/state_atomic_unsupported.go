@@ -13,7 +13,8 @@ func openStateLock(string) (*os.File, error) {
 func tryStateLock(*os.File) (bool, error) {
 	return false, fmt.Errorf("update state locking unsupported on this platform")
 }
-func unlockStateFile(*os.File) {}
+func unlockStateFile(*os.File)                       {}
+func openStateForRead(path string) (*os.File, error) { return os.Open(path) }
 func replaceStateFile(string, string) error {
 	return fmt.Errorf("atomic update state unsupported on this platform")
 }

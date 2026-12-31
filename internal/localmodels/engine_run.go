@@ -44,7 +44,16 @@ func RunWindowsEngine(ctx context.Context, server, model, alias, keyFile string,
 	if err != nil {
 		return err
 	}
-	command := windowsEngineCommand(ctx, server, args...)
+	return runEngineCommand(ctx, windowsEngineCommand(ctx, server, args...), port, windowsEngineReadyTimeout, output, ready)
+}
+
+// windowsEngineReadyTimeout bounds how long llama-server may take to load.
+const windowsEngineReadyTimeout = 2 * time.Minute
+
+// runEngineCommand starts command, waits up to readyTimeout for /health on the
+// loopback port, calls ready, and then waits for the process to end.
+func runEngineCommand(ctx context.Context, command *exec.Cmd, port int, readyTimeout time.Duration,
+	output io.Writer, ready func() error) error {
 	command.Stdout = output
 	command.Stderr = output
 	if err := command.Start(); err != nil {
@@ -52,7 +61,7 @@ func RunWindowsEngine(ctx context.Context, server, model, alias, keyFile string,
 	}
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
-	if readyErr, exited := waitForWindowsEngine(ctx, port, done, 2*time.Minute); readyErr != nil {
+	if readyErr, exited := waitForWindowsEngine(ctx, port, done, readyTimeout); readyErr != nil {
 		if !exited {
 			_ = command.Process.Kill()
 			<-done
@@ -90,8 +99,8 @@ func windowsEngineCommand(ctx context.Context, server string, args ...string) *e
 	return command
 }
 
-func waitForWindowsEngine(ctx context.Context, port int, done <-chan error, limit time.Duration) (error, bool) {
-	deadline, cancel := context.WithTimeout(ctx, limit)
+func waitForWindowsEngine(ctx context.Context, port int, done <-chan error, timeout time.Duration) (error, bool) {
+	deadline, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	defer client.CloseIdleConnections()
