@@ -748,6 +748,9 @@ func shouldOfferDetachOnQuit(worker WorkerCallbacks) bool {
 type PermissionsCallbacks struct {
 	Load func() *config.Permissions        // Load current permissions
 	Save func(p *config.Permissions) error // Save updated permissions
+	// SavePasscode updates only the passcode hash against the current policy.
+	// It keeps a concurrent permission expiry from being restored by a stale UI snapshot.
+	SavePasscode func(hash string) (*config.Permissions, error)
 	// SaveToggle, when set, persists one Built-in Services toggle by name
 	// against the file as it is now, so a modal opened earlier cannot write
 	// back fields that changed on disk since (for example co-browse

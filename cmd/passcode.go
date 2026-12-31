@@ -126,29 +126,26 @@ func setNodePasscode(configDir, pin string) (*config.Permissions, error) {
 		return nil, fmt.Errorf("passcode must not be empty (use 'citadel passcode clear' to remove it)")
 	}
 
-	perms, err := config.LoadPermissionsStrict(configDir)
-	if err != nil {
-		return nil, fmt.Errorf("the node permissions file must be readable before the passcode can change: %w", err)
-	}
-	if err := perms.SetPasscode(pin); err != nil {
+	passcode := &config.Permissions{}
+	if err := passcode.SetPasscode(pin); err != nil {
 		return nil, fmt.Errorf("set passcode: %w", err)
 	}
-	if err := config.SavePermissions(configDir, perms); err != nil {
-		return nil, fmt.Errorf("save permissions: %w", err)
-	}
-	return perms, nil
+	return updateNodePasscodeHash(configDir, passcode.PasscodeHash)
 }
 
 // clearNodePasscode loads permissions from configDir, clears the passcode
 // hash, and persists the result.
 func clearNodePasscode(configDir string) (*config.Permissions, error) {
-	perms, err := config.LoadPermissionsStrict(configDir)
+	return updateNodePasscodeHash(configDir, "")
+}
+
+func updateNodePasscodeHash(configDir, hash string) (*config.Permissions, error) {
+	perms, err := config.UpdatePermissions(configDir, func(cur *config.Permissions) error {
+		cur.PasscodeHash = hash
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("the node permissions file must be readable before the passcode can change: %w", err)
-	}
-	_ = perms.SetPasscode("") // empty pin only clears; SetPasscode never errors on this path
-	if err := config.SavePermissions(configDir, perms); err != nil {
-		return nil, fmt.Errorf("save permissions: %w", err)
+		return nil, fmt.Errorf("save passcode: %w", err)
 	}
 	return perms, nil
 }

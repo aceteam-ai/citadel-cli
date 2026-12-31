@@ -4,9 +4,27 @@ package cmd
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 )
+
+func TestSetNodePasscodeDoesNotRestoreExpiredPermission(t *testing.T) {
+	dir := t.TempDir()
+	expired := time.Now().Add(-time.Second)
+	if _, err := config.UpdatePermissions(dir, func(p *config.Permissions) error {
+		return p.SetSurface("shell", true, &expired)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setNodePasscode(dir, "1234"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.LoadPermissionsStrict(dir)
+	if err != nil || p.Shell {
+		t.Fatalf("expired shell restored by passcode change: %+v, %v", p, err)
+	}
+}
 
 // TestSetNodePasscodePersists confirms 'citadel passcode set' actually
 // persists a passcode that VerifyPasscode subsequently accepts (citadel#753).

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
@@ -107,6 +108,15 @@ func (h *frameHolder) peek() []byte {
 // detaches the session, so a takeover preserves explicit driver state.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
+	var admittedHash string
+	if source := s.cfg.PermissionSource; source != nil {
+		p, err := source()
+		if err != nil || !config.CapabilityEnabled(p, "browser") {
+			http.Error(w, "browser access disabled", http.StatusForbidden)
+			return
+		}
+		admittedHash = p.PasscodeHash
+	}
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -114,6 +124,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if source := s.cfg.PermissionSource; source != nil {
+		watchCtx, stopWatch := context.WithCancel(r.Context())
+		defer stopWatch()
+		go source.Watch(watchCtx, "browser", admittedHash, func() { _ = conn.Close() })
+	}
 
 	if id == "" {
 		s.rejectViewer(conn, "missing session id")
