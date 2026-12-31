@@ -16,10 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/agentsprobe"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
@@ -38,12 +40,45 @@ var loadUpdateState = update.LoadState
 // uses, rather than reconstructing a path from the invoking user's HOME.
 var getAgentNodeConfigDir = network.GetNodeConfigDir
 
+// getResubscribeNodeID is replaceable so identity changes can be tested
+// without consulting the host's live network state.
+var getResubscribeNodeID = network.GetGlobalNodeID
+
+// agentIntakeFence permanently drains a runner after its startup identity is
+// superseded. The status endpoint may run before the runner is constructed, so
+// the fence also remembers a stop requested during that startup window.
+type agentIntakeFence struct {
+	mu      sync.Mutex
+	runner  *worker.Runner
+	stopped bool
+}
+
+func (f *agentIntakeFence) attach(runner *worker.Runner) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopped {
+		runner.Drain()
+	}
+	f.runner = runner
+}
+
+func (f *agentIntakeFence) stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = true
+	if f.runner != nil {
+		f.runner.Drain()
+	}
+}
+
 // agentProviderDeps carries everything buildAgentProviders needs from runWork.
 type agentProviderDeps struct {
 	state           *worker.WorkerState
 	source          worker.JobSource
+	intakeFence     *agentIntakeFence
 	nodeName        string
 	headscaleNodeID string
+	role            config.WorkerRole
 	baseURL         string
 	deviceConfig    *DeviceConfig
 	// Empty outside the node worker. Doctor observes existing private
@@ -223,10 +258,31 @@ func agentWorkerRestart() (any, error) {
 // live source without restarting the process, to recover from a startup race
 // where the Headscale node ID was unresolved (issue #236 / #3914).
 func agentResubscribe(ctx context.Context, d agentProviderDeps, orgID string) (any, error) {
+	// A control source is pinned to the node queue selected at startup. It
+	// cannot switch to a new identity in place, even if AddQueue is called.
+	if d.role == config.WorkerRoleControl {
+		currentID := getResubscribeNodeID(ctx)
+		if currentID == "" {
+			return map[string]any{"ok": false, "message": "node identity unavailable; cannot verify the control stream subscription"}, nil
+		}
+		if currentID != d.headscaleNodeID {
+			if d.intakeFence == nil {
+				return nil, fmt.Errorf("control worker intake fence unavailable")
+			}
+			d.intakeFence.stop()
+			d.state.SetPerNodeQueue("")
+			d.state.SetQueues(nil)
+			return map[string]any{
+				"ok":               false,
+				"restart_required": true,
+				"message":          "node identity changed; restart the worker to subscribe to its current stream",
+			}, nil
+		}
+	}
 	// Re-resolve the Headscale node ID in case it was empty at startup.
 	nodeID := d.headscaleNodeID
 	if nodeID == "" {
-		nodeID = network.GetGlobalNodeID(ctx)
+		nodeID = getResubscribeNodeID(ctx)
 	}
 	if nodeID == "" {
 		return map[string]any{

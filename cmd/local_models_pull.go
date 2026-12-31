@@ -33,7 +33,7 @@ var localModelsPullCmd = &cobra.Command{
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
-		result, err := localmodels.DownloadGGUF(ctx, root, ref, args[1], cachePaths...)
+		result, err := localmodels.DownloadGGUF(localmodels.WithExplicitNetworkRequest(ctx), root, ref, args[1], cachePaths...)
 		if err != nil {
 			return err
 		}

@@ -110,6 +110,97 @@ done:
 FunctionEnd
 
 !ifndef SIGNED_UNINSTALLER
+; Push the executable path, then the Run value; pops 1 when the value starts
+; that executable and 0 otherwise. Arguments are ignored. Comparison ignores
+; case and treats / as \, like Windows paths. A quoted path ends at its closing
+; quote, which must end the value or be followed by a space or tab. An unquoted
+; value matches when it starts with the path followed by the end, a space or a
+; tab, which also covers an unquoted path containing spaces. Any other value,
+; including a path that only shares a prefix, is not a match.
+Function un.RunValueStarts
+  Exch $R0 ; Run value
+  Exch
+  Exch $R1 ; executable path
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  Push $R6
+  StrCpy $R6 0
+  ; Turn / into \ in both strings.
+  StrCpy $R5 0
+  ${DoWhile} $R5 < 2
+    ${If} $R5 == 0
+      StrCpy $R2 $R0
+    ${Else}
+      StrCpy $R2 $R1
+    ${EndIf}
+    StrCpy $R3 ""
+    StrLen $R4 $R2
+    ${DoWhile} $R4 > 0
+      StrCpy $R6 $R2 1
+      StrCpy $R2 $R2 "" 1
+      ${If} $R6 == "/"
+        StrCpy $R6 "\"
+      ${EndIf}
+      StrCpy $R3 "$R3$R6"
+      IntOp $R4 $R4 - 1
+    ${Loop}
+    ${If} $R5 == 0
+      StrCpy $R0 $R3
+    ${Else}
+      StrCpy $R1 $R3
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+  ${Loop}
+  StrCpy $R6 0
+  ; Skip leading blanks.
+  ${Do}
+    StrCpy $R2 $R0 1
+    ${If} $R2 == " "
+    ${OrIf} $R2 == "$\t"
+      StrCpy $R0 $R0 "" 1
+    ${Else}
+      ${ExitDo}
+    ${EndIf}
+  ${Loop}
+  StrLen $R4 $R1
+  ${If} $R4 > 0
+    StrCpy $R2 $R0 1
+    ${If} $R2 == '"'
+      ; Quoted: the path is everything up to the next quote.
+      StrCpy $R0 $R0 "" 1
+      StrCpy $R2 $R0 $R4
+      StrCpy $R3 $R0 2 $R4
+      ${If} $R2 == $R1
+        ${If} $R3 == '"'
+        ${OrIf} $R3 == '" '
+        ${OrIf} $R3 == '"$\t'
+          StrCpy $R6 1
+        ${EndIf}
+      ${EndIf}
+    ${Else}
+      StrCpy $R2 $R0 $R4
+      StrCpy $R3 $R0 1 $R4
+      ${If} $R2 == $R1
+        ${If} $R3 == ""
+        ${OrIf} $R3 == " "
+        ${OrIf} $R3 == "$\t"
+          StrCpy $R6 1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  StrCpy $R0 $R6
+  Pop $R6
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
 Section "Uninstall"
   SetShellVarContext current
   !ifdef DESKTOP_EXE
@@ -124,9 +215,14 @@ Section "Uninstall"
       DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CitadelDesktop"
     ${EndIf}
   !endif
-  ; Only disable autostart if this installation owns the Run entry.
+  ; Only disable autostart if the Run entry starts this installation's binary,
+  ; whatever arguments it passes.
   ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CitadelWorker"
-  StrCmp $1 '"$INSTDIR\citadel.exe" work --background' uninstall_own_run remove_files_start
+  Push "$INSTDIR\citadel.exe"
+  Push $1
+  Call un.RunValueStarts
+  Pop $1
+  StrCmp $1 1 uninstall_own_run remove_files_start
 uninstall_own_run:
   IfFileExists "$INSTDIR\citadel.exe" 0 remove_own_run
     ClearErrors

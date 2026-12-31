@@ -52,6 +52,7 @@ type Permissions struct {
 	ContainerMinFreeBytes   int64   `yaml:"container_min_free_bytes,omitempty" json:"container_min_free_bytes,omitempty"`
 
 	Console     bool `yaml:"console" json:"console"`                               // Terminal WebSocket access (default-deny, opt-in)
+	Browser     bool `yaml:"browser" json:"browser"`                               // Isolated co-browse sessions (default-deny, opt-in)
 	Desktop     bool `yaml:"desktop" json:"desktop"`                               // VNC, screenshots, actions (default-deny, opt-in)
 	Files       bool `yaml:"files" json:"files"`                                   // File browser API (default-deny, opt-in)
 	Services    bool `yaml:"services" json:"services"`                             // Service list/management (default-on, opt-out)
@@ -81,13 +82,23 @@ type Permissions struct {
 	// sets it, since a workspace tenant must not lift their own limit.
 	WorkspaceUncappedDisk bool `yaml:"workspace_uncapped_disk,omitempty" json:"workspace_uncapped_disk,omitempty"`
 
+	// ShareCompute lets a setup-page PC (SetupPosture set) run the compute
+	// job types, embeddings and local inference, for AceTeam
+	// (citadel-cli#1932). Default off. Only the human at the PC turns it on:
+	// the setup page, the local viewer or `citadel permission share-compute`.
+	// No remote config path sets it. On a node without the posture it changes
+	// nothing.
+	ShareCompute bool `yaml:"share_compute,omitempty" json:"share_compute,omitempty"`
+
 	// CobrowsePublicOnly runs every remote (node-wide) co-browse session behind
 	// an egress guard that refuses loopback, private, link-local and mesh
 	// addresses, so a remote agent cannot reach this machine's home network
 	// (citadel-cli#1867 C4b). Absent or false keeps the historical behavior,
 	// since server nodes may legitimately browse an intranet. Read live at
 	// every session start. Remote config may turn it on; only a local command
-	// turns it off.
+	// turns it off. HTTP_PROXY and WEB_FETCH honor it too, read at every job
+	// (citadel-cli#1881): they then reach public destinations only, whatever
+	// allow_private or the local port allowlist say.
 	CobrowsePublicOnly bool `yaml:"cobrowse_public_only,omitempty" json:"cobrowse_public_only,omitempty"`
 
 	// SetupPosture marks a PC connected to AceTeam from the local setup page
@@ -135,7 +146,7 @@ func SetupPostureActive(configDir string) bool {
 const bcryptPasscodeCost = bcrypt.DefaultCost
 
 // DefaultPermissions returns the default node posture: the sensitive
-// remote-access surfaces (Console, Desktop, Files, Shell) are DISABLED, and the
+// remote-access surfaces (Console, Desktop, Browser, Files, Shell) are DISABLED, and the
 // lower-stakes operational surfaces (Services, SSH, Provision) are enabled.
 //
 // Default-deny for console/desktop/files is intentional (aceteam#6524): joining
@@ -157,7 +168,7 @@ func DefaultPermissions() *Permissions {
 
 // LoadPermissions reads permissions from the config directory.
 // If the file doesn't exist, returns defaults (see DefaultPermissions:
-// console/desktop/files/shell disabled, services/ssh/provision enabled).
+// console/desktop/browser/files/shell disabled, services/ssh/provision enabled).
 // Partial files preserve defaults for absent keys (unmarshal into a
 // pre-initialized struct), so a config that predates a key keeps its default.
 func LoadPermissions(configDir string) *Permissions {
@@ -171,7 +182,7 @@ func LoadPermissions(configDir string) *Permissions {
 	// yaml.Unmarshal only overwrites keys present in the file, so absent keys
 	// keep their default value. Discard the partially decoded value on any parse
 	// error: a malformed file that starts with "shell: true" must fail closed.
-	if err := yaml.Unmarshal(data, p); err != nil {
+	if err := decodePermissions(data, p); err != nil {
 		return DefaultPermissions()
 	}
 	return p
@@ -191,10 +202,30 @@ func LoadPermissionsStrict(configDir string) (*Permissions, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read permissions: %w", err)
 	}
-	if err := yaml.Unmarshal(data, p); err != nil {
+	if err := decodePermissions(data, p); err != nil {
 		return nil, fmt.Errorf("parse permissions: %w", err)
 	}
 	return p, nil
+}
+
+// decodePermissions preserves existing co-browse access when upgrading a file
+// that predates Browser. An explicit browser value always wins, including false.
+func decodePermissions(data []byte, p *Permissions) error {
+	if err := yaml.Unmarshal(data, p); err != nil {
+		return err
+	}
+	var legacy struct {
+		Browser *bool `yaml:"browser"`
+	}
+	if err := yaml.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	if legacy.Browser == nil {
+		// Existing setup-page and appliance nodes ran co-browse sessions
+		// without Desktop. Keep that access when upgrading their files.
+		p.Browser = p.Desktop || p.SetupPosture != ""
+	}
+	return nil
 }
 
 // SavePermissions writes permissions to the config directory. The file is
@@ -390,7 +421,7 @@ func (p *Permissions) CheckLegacyPasscode(pin string, lim PasscodeAttemptLimiter
 // sensitive" — must not disagree with that enforcement.
 func IsSensitiveCategory(category string) bool {
 	switch category {
-	case "console", "desktop", "files", "shell":
+	case "console", "desktop", "browser", "files", "shell":
 		return true
 	default:
 		return false

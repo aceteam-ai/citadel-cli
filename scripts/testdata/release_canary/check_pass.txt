@@ -1,0 +1,16 @@
+motd: this login shell prints to stdout
+CANARYfixture version Citadel CLI version 2.300.0
+CANARYfixture version Fabric protocol: v3
+CANARYfixture worker {"role":"full","worker":{"consuming":true,"in_flight":0,"processed":4,"failed":0}}
+CANARYfixture mainpid 4242
+CANARYfixture ss present
+CANARYfixture listen LISTEN 0      4096       127.0.0.1:8181       0.0.0.0:*    users:(("citadel",pid=4242,fd=9))
+CANARYfixture listen LISTEN 0      4096           [::1]:8443          [::]:*    users:(("citadel",pid=4242,fd=12))
+CANARYfixture listen LISTEN 0      4096   100.64.0.7%citadel0:8080  0.0.0.0:*    users:(("citadel",pid=4242,fd=14))
+CANARYfixture listen LISTEN 0      4096         0.0.0.0:22         0.0.0.0:*    users:(("sshd",pid=900,fd=3))
+CANARYfixture listen LISTEN 0      4096         0.0.0.0:7000       0.0.0.0:*    users:(("other",pid=42420,fd=3))
+CANARYfixture peers {"source":"worker","peers":[{"hostname":"peer-a","ip":"100.64.0.8","online":true,"protocol":"wg-v1-ts-pqh-v1"},{"hostname":"peer-b","ip":"100.64.0.9","online":true,"protocol":"wg-v1"},{"hostname":"peer-c","online":false}]}
+CANARYfixture log Starting worker
+CANARYfixture log Connected to job source
+CANARYfixture log Job abc123 completed in 1.2s
+CANARYfixture logread 3

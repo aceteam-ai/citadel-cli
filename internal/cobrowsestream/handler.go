@@ -236,6 +236,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	uiMessages := make(chan map[string]any, 4)
+	type selectionReply struct {
+		message map[string]any
+		page    *cdpClient
+	}
+	selectionReplies := make(chan selectionReply, 2)
 	resync := make(chan struct{}, 1)
 	// Reader goroutine: viewer input -> CDP. Also detects viewer disconnect and
 	// keeps the read deadline fresh via pong, so a dead viewer flips the session
@@ -332,6 +337,33 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 					switch m.Type {
+					case InputTypeSelectionRead:
+						c := current.Load()
+						if c == nil {
+							continue
+						}
+						var text, reason string
+						stillControlled := false
+						if !s.withViewer(vc, func() {
+							if !s.session.ViewerHasControl(id) {
+								return
+							}
+							text, reason = c.readSelection()
+							stillControlled = s.session.ViewerHasControl(id) && current.Load() == c
+						}) || !stillControlled {
+							continue
+						}
+						msg := map[string]any{"type": SelectionResultType, "request_id": m.RequestID}
+						if reason == "" {
+							msg["ok"], msg["text"] = true, text
+						} else {
+							msg["error"] = reason
+						}
+						select {
+						case selectionReplies <- selectionReply{message: msg, page: c}:
+						case <-ctx.Done():
+							return
+						}
 					case InputTypeSelectProbe, InputTypeSelect:
 						c := current.Load()
 						if c == nil {
@@ -704,6 +736,18 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case msg := <-uiMessages:
 			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := conn.WriteJSON(msg); err != nil {
+				return
+			}
+		case reply := <-selectionReplies:
+			controlled := false
+			if current.Load() != reply.page ||
+				reply.page.unsafeCapture.Load() || reply.page.captureUnavailable.Load() ||
+				!s.withViewer(vc, func() { controlled = s.session.ViewerHasControl(id) }) ||
+				!controlled {
+				continue
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := conn.WriteJSON(reply.message); err != nil {
 				return
 			}
 		case <-ctx.Done():

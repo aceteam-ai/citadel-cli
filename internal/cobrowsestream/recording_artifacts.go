@@ -27,24 +27,44 @@ const (
 // Frame capture and encoding are separate: callers must finish an open segment
 // before pausing or stopping, and must never publish these raw artifacts.
 type RecordingArtifacts struct {
-	mu       sync.Mutex
-	dir      string
-	relative string
-	timeline *os.File
-	segment  *os.File
-	next     int
-	state    recordingState
+	mu          sync.Mutex
+	root        *os.Root
+	relative    string
+	timeline    *os.File
+	segment     *os.File
+	segmentName string
+	next        int
+	state       recordingState
 }
 
-func privateDirectory(path string) error {
-	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
+// openPrivateDirectory pins a private, owned directory beneath parent. The
+// before and after checks refuse a replacement during the open.
+func openPrivateDirectory(parent *os.Root, name string) (*os.Root, error) {
+	before, err := parent.Lstat(name)
+	if err != nil || !before.IsDir() || before.Mode().Perm()&0077 != 0 {
+		return nil, fmt.Errorf("recording directory is not private")
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return fmt.Errorf("recording directory is not private")
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, fmt.Errorf("open recording directory: %w", err)
 	}
-	return nil
+	fail := func() (*os.Root, error) {
+		_ = child.Close()
+		return nil, fmt.Errorf("recording directory is not private")
+	}
+	pinnedFile, err := child.Open(".")
+	if err != nil {
+		return fail()
+	}
+	pinned, statErr := pinnedFile.Stat()
+	closeErr := pinnedFile.Close()
+	after, afterErr := parent.Lstat(name)
+	if statErr != nil || closeErr != nil || afterErr != nil || !after.IsDir() ||
+		!os.SameFile(before, pinned) || !os.SameFile(pinned, after) ||
+		pinned.Mode().Perm()&0077 != 0 || !ownedRecordingDirectory(pinned) {
+		return fail()
+	}
+	return child, nil
 }
 
 // NewRecordingArtifacts creates captures/<id> under a trusted workspace root.
@@ -53,24 +73,38 @@ func NewRecordingArtifacts(root, id string, now time.Time) (*RecordingArtifacts,
 	if runtime.GOOS == "windows" {
 		return nil, fmt.Errorf("private recording artifacts need Windows ACL support")
 	}
-	if root == "" || !recordingIDPattern.MatchString(id) || now.IsZero() {
+	if !filepath.IsAbs(root) || !recordingIDPattern.MatchString(id) || now.IsZero() {
 		return nil, fmt.Errorf("invalid recording identity")
 	}
-	captures := filepath.Join(root, "captures")
-	if err := privateDirectory(captures); err != nil {
+	workspace, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("open recording workspace: %w", err)
+	}
+	defer workspace.Close()
+	if err := workspace.Mkdir("captures", 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create captures directory: %w", err)
+	}
+	captures, err := openPrivateDirectory(workspace, "captures")
+	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(captures, id)
-	if err := os.Mkdir(dir, 0700); err != nil {
+	defer captures.Close()
+	if err := captures.Mkdir(id, 0700); err != nil {
 		return nil, fmt.Errorf("create recording: %w", err)
 	}
-	timeline, err := os.OpenFile(filepath.Join(dir, "timeline.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	recordRoot, err := openPrivateDirectory(captures, id)
 	if err != nil {
+		return nil, err
+	}
+	timeline, err := recordRoot.OpenFile("timeline.jsonl", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = recordRoot.Close()
 		return nil, fmt.Errorf("create recording timeline: %w", err)
 	}
-	r := &RecordingArtifacts{dir: dir, relative: filepath.Join("captures", id), timeline: timeline}
+	r := &RecordingArtifacts{root: recordRoot, relative: filepath.Join("captures", id), timeline: timeline}
 	if err := r.event("start", "", now); err != nil {
 		_ = timeline.Close()
+		_ = recordRoot.Close()
 		return nil, err
 	}
 	return r, nil
@@ -101,11 +135,12 @@ func (r *RecordingArtifacts) BeginSegment() (*os.File, string, error) {
 		return nil, "", fmt.Errorf("recording cannot begin a segment")
 	}
 	name := fmt.Sprintf("seg-%03d.webm", r.next+1)
-	f, err := os.OpenFile(filepath.Join(r.dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	f, err := r.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, "", fmt.Errorf("create segment: %w", err)
 	}
 	r.segment = f
+	r.segmentName = name
 	r.next++
 	return f, filepath.Join(r.relative, name), nil
 }
@@ -119,7 +154,9 @@ func (r *RecordingArtifacts) FinishSegment(discard bool) error {
 		return fmt.Errorf("no open segment")
 	}
 	f := r.segment
+	name := r.segmentName
 	r.segment = nil
+	r.segmentName = ""
 	var verifyErr error
 	if !discard {
 		info, err := f.Stat()
@@ -134,7 +171,7 @@ func (r *RecordingArtifacts) FinishSegment(discard bool) error {
 	}
 	err = errors.Join(verifyErr, err, f.Close())
 	if discard || err != nil {
-		err = errors.Join(err, os.Remove(f.Name()))
+		err = errors.Join(err, r.root.Remove(name))
 	}
 	return err
 }
@@ -142,16 +179,23 @@ func (r *RecordingArtifacts) FinishSegment(discard bool) error {
 func (r *RecordingArtifacts) transition(from, to recordingState, event, reason string, now time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.transitionLocked(from, to, event, reason, now)
+}
+
+func (r *RecordingArtifacts) transitionLocked(from, to recordingState, event, reason string, now time.Time) error {
 	if r.state != from || r.segment != nil || now.IsZero() ||
 		(reason != "" && !recordingReasonPattern.MatchString(reason)) {
 		return fmt.Errorf("invalid recording transition")
 	}
 	if err := r.event(event, reason, now); err != nil {
-		return err
+		// A failed timeline cannot authorize more recording, even when the
+		// requested transition was a pause or stop.
+		r.state = recordingStopped
+		return errors.Join(err, r.timeline.Close(), r.root.Close())
 	}
 	r.state = to
 	if to == recordingStopped {
-		return r.timeline.Close()
+		return errors.Join(r.timeline.Close(), r.root.Close())
 	}
 	return nil
 }
@@ -169,10 +213,9 @@ func (r *RecordingArtifacts) Resume(now time.Time) error {
 
 func (r *RecordingArtifacts) Stop(now time.Time) error {
 	r.mu.Lock()
-	state := r.state
-	r.mu.Unlock()
-	if state == recordingPaused {
-		return r.transition(recordingPaused, recordingStopped, "stop", "", now)
+	defer r.mu.Unlock()
+	if r.state == recordingPaused {
+		return r.transitionLocked(recordingPaused, recordingStopped, "stop", "", now)
 	}
-	return r.transition(recordingActive, recordingStopped, "stop", "", now)
+	return r.transitionLocked(recordingActive, recordingStopped, "stop", "", now)
 }

@@ -18,6 +18,20 @@ manifest. For the runner-signed `LLM_INFERENCE` path that value is a
 when it is absent the manifest is just `{"content":...}`. The digest is
 `"sha256:"` followed by lowercase hex SHA-256 of the manifest bytes.
 
+That is the `output_sha256` manifest. The `input_sha256` manifest on the same
+path is also a `map[string]any` (`attachRunnerWorkReceipt`, with the payload from
+`rawOrPayload`):
+
+```json
+{"job_id":"<job id>","payload":"<the job's original wire payload bytes>"}
+```
+
+`payload` is the job's original delivered payload bytes as a JSON **string**
+whenever the node kept them (the normal case for Redis and API delivery), not a
+re-encoded object, so the digest binds the exact bytes the node received. Only a
+job with no retained original bytes falls back to the decoded payload object,
+encoded by the same rules below. Both manifests are hashed the same way.
+
 ## Exact encoding rules
 
 Go's default `encoding/json` behavior is part of the contract:

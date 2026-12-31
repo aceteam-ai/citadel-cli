@@ -151,6 +151,7 @@ func redactTokenResponseMetadata(token *TokenResponse) {
 	token.APIBaseURL = redactDeviceAuthText(token.APIBaseURL)
 	token.UserEmail = redactDeviceAuthText(token.UserEmail)
 	token.UserName = redactDeviceAuthText(token.UserName)
+	token.OwnerUserID = redactDeviceAuthText(token.OwnerUserID)
 	token.FabricNodeID = redactDeviceAuthText(token.FabricNodeID)
 	token.LeafPem = redactDeviceAuthText(token.LeafPem)
 	token.ChainPem = redactDeviceAuthText(token.ChainPem)
@@ -201,6 +202,12 @@ type TokenResponse struct {
 	APIBaseURL     string `json:"api_base_url,omitempty"`     // Base URL for API calls
 	UserEmail      string `json:"user_email,omitempty"`       // User email for display
 	UserName       string `json:"user_name,omitempty"`        // User display name
+	// OwnerUserID is the authenticated account owner's user ID the auth
+	// service attests for this device grant (citadel-cli#2030). The node
+	// persists it beside org_id as the SESSION_SEARCH owner pin. Empty on a
+	// server that does not attest an owner yet; an empty value is not an
+	// error and existing configs remain readable.
+	OwnerUserID string `json:"owner_user_id,omitempty"`
 	// FabricNodeID is the numeric AceTeam fabric/platform node ID (aceteam
 	// #8139). NOT sent by the backend today -- this is the citadel-side hook
 	// for one of two candidate echo points the design doc leaves open (the
