@@ -487,7 +487,7 @@ func findFreeDisplay() int {
 			return n
 		}
 	}
-	return 99
+	return -1
 }
 
 // managedXvfbMu serializes display allocation across ALL managed-Xvfb launchers
@@ -521,6 +521,9 @@ func startManagedXvfbWrapped(resolution string, wrap func([]string) []string) (*
 	managedXvfbMu.Lock()
 	defer managedXvfbMu.Unlock()
 	n := findFreeDisplay()
+	if n < 0 {
+		return nil, "", fmt.Errorf("no free X display")
+	}
 	display := fmt.Sprintf(":%d", n)
 	argv := []string{"Xvfb", display, "-screen", "0", resolution, "-nolisten", "tcp"}
 	if wrap != nil {
@@ -533,14 +536,17 @@ func startManagedXvfbWrapped(resolution string, wrap func([]string) []string) (*
 		return nil, "", fmt.Errorf("launch Xvfb on %s: %w", display, err)
 	}
 	sock := fmt.Sprintf("/tmp/.X11-unix/X%d", n)
+	lock := fmt.Sprintf("/tmp/.X%d-lock", n)
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if fileExists(sock) {
+		if fileExists(sock) && fileExists(lock) {
+			captureManagedXvfbFiles(display)
 			return cmd, display, nil
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	_ = cmd.Process.Kill()
+	captureManagedXvfbFiles(display)
+	stopManagedXvfbBeforeReaper(cmd, display)
 	return nil, "", fmt.Errorf("Xvfb on %s did not become ready within 8s", display)
 }
 
@@ -686,9 +692,7 @@ func (m *CobrowseManager) Start(profileDir, startURL string, debugPort int) (Cob
 	if err := cmd.Start(); err != nil {
 		// Tear down the just-started Xvfb so a failed browser launch does not leak
 		// a virtual display.
-		if xvfb != nil && xvfb.Process != nil {
-			_ = xvfb.Process.Kill()
-		}
+		stopManagedXvfbBeforeReaper(xvfb, display)
 		return CobrowseStatus{}, fmt.Errorf("launch chromium: %w", err)
 	}
 
@@ -783,6 +787,7 @@ func (m *CobrowseManager) teardownXvfbLocked() {
 			}
 		}
 	}
+	cleanupManagedXvfbFiles(m.display)
 	m.xvfb = nil
 	m.xvfbExited = nil
 	m.display = ""

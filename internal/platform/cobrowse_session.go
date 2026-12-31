@@ -1848,7 +1848,7 @@ func removePartialDownloads(dir string) {
 // stopBrowserProc kills the browser first, then the Xvfb (so the browser is never
 // left without a display mid-shutdown), each with a bounded wait on its reaper so a
 // hung child cannot wedge shutdown. Safe to call once.
-func stopBrowserProc(cmd *exec.Cmd, exited <-chan struct{}, xvfb *exec.Cmd, xvfbExited <-chan struct{}) error {
+func stopBrowserProc(cmd *exec.Cmd, exited <-chan struct{}, xvfb *exec.Cmd, xvfbExited <-chan struct{}, display string) error {
 	var firstErr error
 	if cmd != nil && cmd.Process != nil {
 		if err := cmd.Process.Kill(); err != nil && !isProcessGoneErr(err) {
@@ -1862,6 +1862,7 @@ func stopBrowserProc(cmd *exec.Cmd, exited <-chan struct{}, xvfb *exec.Cmd, xvfb
 		}
 		waitBounded(xvfbExited)
 	}
+	cleanupManagedXvfbFiles(display)
 	return firstErr
 }
 

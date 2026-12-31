@@ -716,9 +716,7 @@ func (b *MeetingBrowser) Start() error {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
-		if xvfb.Process != nil {
-			_ = xvfb.Process.Kill()
-		}
+		stopManagedXvfbBeforeReaper(xvfb, display)
 		// profileDir is intentionally left in place: it is the persistent,
 		// signed-in bot profile, not a throwaway launch artifact.
 		return fmt.Errorf("launch meeting chromium: %w", err)
@@ -873,6 +871,7 @@ func (b *MeetingBrowser) closeLocked() error {
 			}
 		}
 	}
+	cleanupManagedXvfbFiles(b.display)
 	b.xvfb = nil
 	b.xvfbExited = nil
 	b.display = ""
