@@ -6,9 +6,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 )
 
 func TestFrameCaptureUsesDedicatedCDPAndHoldback(t *testing.T) {
@@ -92,6 +95,7 @@ func TestFrameCaptureRefusesInvalidTarget(t *testing.T) {
 		"ws://127.0.0.1:9222/devtools/page/1#fragment",
 		"ws://127.0.0.1/devtools/page/1",
 		"ws://127.0.0.1:65536/devtools/page/1",
+		"ws://127.0.0.1:" + strconv.Itoa(cdppipe.HandleBase-1) + "/devtools/page/1",
 		"ws://[2001:db8::1]:9222/devtools/page/1",
 	} {
 		if validCaptureTargetURL(target) {
@@ -101,6 +105,8 @@ func TestFrameCaptureRefusesInvalidTarget(t *testing.T) {
 	for _, target := range []string{
 		"ws://127.0.0.1:9222/devtools/page/1",
 		"ws://[::1]:9222/devtools/page/1",
+		"ws://127.0.0.1:" + strconv.Itoa(cdppipe.HandleBase) + "/devtools/page/1",
+		"ws://[::1]:" + strconv.Itoa(cdppipe.HandleBase+1) + "/devtools/page/1",
 	} {
 		if !validCaptureTargetURL(target) {
 			t.Errorf("refused loopback target %q", target)
