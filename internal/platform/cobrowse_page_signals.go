@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strings"
 	"unicode"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsepagesignals"
 )
 
 // MaxCobrowsePageTextRunes bounds the page_text a start or status result
@@ -15,20 +17,7 @@ const MaxCobrowsePageTextRunes = 2048
 // pageSignalsScript runs in an isolated world of the main frame. It reads the
 // visible text (cut to 32768 UTF-16 units in the page, so a huge body is never
 // shipped over CDP) and whether a visible password input exists, nothing else.
-const pageSignalsScript = `(function(){
-	// Recheck before touching the body: navigation can follow the frame snapshot.
-	if (location.protocol !== "http:" && location.protocol !== "https:") return null;
-	var b = document.body;
-	var t = b ? String(b.innerText || "") : "";
-	var pw = false;
-	var els = document.querySelectorAll('input[type=password]');
-	for (var i = 0; i < els.length && !pw; i++) {
-		var r = els[i].getBoundingClientRect();
-		var cs = getComputedStyle(els[i]);
-		if (r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none") pw = true;
-	}
-	return {t: t.slice(0, 32768), p: pw};
-})()`
+const pageSignalsScript = cobrowsepagesignals.Script
 
 // PageSignals are the two content signals the platform uses to tell a login
 // wall served in place from an authenticated page.

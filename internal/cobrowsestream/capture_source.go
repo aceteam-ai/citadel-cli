@@ -44,14 +44,7 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 	source := &FrameCapture{recorder: recorder, allowedOrigin: allowedOrigin, cancel: cancel, done: make(chan struct{})}
 	frameFailure := make(chan error, 1)
 	cdp, err := dialCDPURL(targetURL, func(frame screencastFrame) {
-		if err := source.checkOrigin(ctx); err != nil {
-			select {
-			case frameFailure <- err:
-			default:
-			}
-			return
-		}
-		source.accept(frame, frameFailure)
+		source.onVerifiedFrame(ctx, frame, frameFailure)
 	}, maxCDPMessageBytes)
 	if err != nil {
 		source.detach()
@@ -71,7 +64,7 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		cdp.Close()
 		return nil, fmt.Errorf("enable recorder page: %w", err)
 	}
-	if err := source.checkOrigin(ctx); err != nil {
+	if err := source.checkGate(ctx); err != nil {
 		source.detach()
 		cancel()
 		cdp.Close()
@@ -83,7 +76,7 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		cdp.Close()
 		return nil, fmt.Errorf("start recorder screencast: %w", err)
 	}
-	if err := source.checkOrigin(ctx); err != nil {
+	if err := source.checkGate(ctx); err != nil {
 		source.detach()
 		cancel()
 		cdp.stopScreencast()
@@ -92,6 +85,19 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 	}
 	go source.run(ctx, frameFailure)
 	return source, nil
+}
+
+// onVerifiedFrame checks the live recording gate before the frame can enter
+// holdback. The ticker alone cannot guard frames while Flush is blocked.
+func (s *FrameCapture) onVerifiedFrame(ctx context.Context, frame screencastFrame, frameFailure chan<- error) {
+	if err := s.checkGate(ctx); err != nil {
+		select {
+		case frameFailure <- err:
+		default:
+		}
+		return
+	}
+	s.accept(frame, frameFailure)
 }
 
 func validCaptureTargetURL(raw string) bool {
@@ -180,16 +186,16 @@ func (s *FrameCapture) run(ctx context.Context, frameFailure <-chan error) {
 			s.fail(err, sourceFailureReason(err))
 			return
 		case now := <-ticker.C:
-			if err := s.checkOrigin(ctx); err != nil {
+			if err := s.checkGate(ctx); err != nil {
 				s.fail(err, sourceFailureReason(err))
 				return
 			}
-			s.mu.Lock()
-			var err error
-			if !s.stopped {
-				err = s.recorder.Flush(now)
+			if !s.captureAllowed() {
+				continue
 			}
-			s.mu.Unlock()
+			// Flush may wait for the encoder. Do not hold the source lock while
+			// a frame callback checks signals and requests an immediate pause.
+			err := s.recorder.Flush(now)
 			if err != nil && !errors.Is(err, errHoldbackPaused) {
 				s.fail(err, "capture_error")
 				return
@@ -229,12 +235,45 @@ func (s *FrameCapture) checkOrigin(ctx context.Context) error {
 	return s.err
 }
 
+func (s *FrameCapture) checkGate(ctx context.Context) error {
+	if err := s.checkOrigin(ctx); err != nil {
+		return err
+	}
+	if !s.captureAllowed() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.err
+	}
+	err := verifyRecordingSignals(s.cdp, s.allowedOrigin)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return s.err
+	}
+	if ctx.Err() != nil {
+		s.stopped = true
+		return nil
+	}
+	if err != nil {
+		s.stopped = true
+		pauseErr := s.recorder.Pause(sourceFailureReason(err), time.Now())
+		s.err = errors.Join(s.err, err, pauseErr)
+	}
+	return s.err
+}
+
 func sourceFailureReason(err error) string {
 	if errors.Is(err, errRecordingOffOrigin) {
 		return "off_origin"
 	}
 	if errors.Is(err, errRecordingOriginUnreadable) {
 		return "origin_unreadable"
+	}
+	if errors.Is(err, errRecordingCredentialField) {
+		return "credential_field"
+	}
+	if errors.Is(err, errRecordingSignalUnreadable) {
+		return "signal_unreadable"
 	}
 	return "capture_error"
 }

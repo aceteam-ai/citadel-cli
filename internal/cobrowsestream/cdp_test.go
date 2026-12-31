@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsepagesignals"
 	"github.com/gorilla/websocket"
 )
 
@@ -290,6 +291,9 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 			f.mu.Unlock()
 		case "Runtime.evaluate":
 			value := any(12.5)
+			if msg.Params["expression"] == cobrowsepagesignals.Script {
+				value = map[string]any{"t": "", "p": false}
+			}
 			f.mu.Lock()
 			f.evaluateParams = append(f.evaluateParams, msg.Params)
 			f.mu.Unlock()
