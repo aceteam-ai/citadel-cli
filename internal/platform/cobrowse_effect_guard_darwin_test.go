@@ -122,9 +122,13 @@ int main(void) {
 	t.Cleanup(func() { _ = exec.Command(lsregisterPath, "-u", h.app).Run() })
 	// Registration makes the app a candidate. Select it for this random scheme
 	// so open and the browser exercise a real Launch Services handler.
-	setDefault := fmt.Sprintf(`ObjC.import("LaunchServices");
-var status = $.LSSetDefaultHandlerForURLScheme(ObjC.wrap(%q), ObjC.wrap(%q));
-if (status !== 0) throw new Error("set default handler: " + status);`, h.scheme, h.bundleID)
+	setDefault := fmt.Sprintf(`ObjC.import("Foundation");
+ObjC.import("LaunchServices");
+var appURL = $.NSURL.fileURLWithPath(ObjC.wrap(%q));
+var status = $.LSRegisterURL(appURL, true);
+if (status !== 0) throw new Error("register app URL: " + status);
+status = $.LSSetDefaultHandlerForURLScheme(ObjC.wrap(%q), ObjC.wrap(%q));
+if (status !== 0) throw new Error("set default handler: " + status);`, h.app, h.scheme, h.bundleID)
 	if out, err := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", setDefault).CombinedOutput(); err != nil {
 		t.Fatalf("select protocol probe handler: %v: %s", err, out)
 	}
@@ -147,7 +151,8 @@ func proveHandlerLaunches(t *testing.T, h darwinProtocolHandler) {
 		return lastErr == nil
 	})
 	if !opened {
-		t.Fatalf("positive control: open %s: %v: %s", h.scheme, lastErr, lastOut)
+		appOut, appErr := exec.Command("/usr/bin/open", "-a", h.app).CombinedOutput()
+		t.Fatalf("positive control: open %s: %v: %s; direct app launch: %v: %s", h.scheme, lastErr, lastOut, appErr, appOut)
 	}
 	if !waitEffectProbe(20*time.Second, h.launched) {
 		t.Fatal("positive control: Launch Services did not run the test handler, so the blocked-launch check would prove nothing")
