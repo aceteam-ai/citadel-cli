@@ -2169,6 +2169,12 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 			enabled: &perms.Console,
 		},
 		{
+			name:    "Browser",
+			desc:    "Isolated co-browse sessions (default OFF)",
+			detail:  "Allows agents to use an isolated browser session. Requires the node passcode outside the co-browse-only setup posture. Does not grant real-screen access.",
+			enabled: &perms.Browser,
+		},
+		{
 			name:    "Desktop",
 			desc:    "VNC, screenshots, remote actions (default OFF)",
 			detail:  "Enables remote desktop access via VNC and screenshot capture.\nIncludes remote keyboard/mouse actions.\n\n[red]Default OFF (opt-in) + passcode-gated:[-] a fresh node\ndoes not expose its screen. When enabled it still requires the node\npasscode.\nGateway routes: /vnc, /api/screenshot, /api/actions",
@@ -2311,7 +2317,7 @@ func (cc *ControlCenter) showBuiltinServicesModal() {
 			// gates it on VerifyPasscode the same way Console/Desktop/Files are
 			// gated, so the warned set must match the actually-gated set.
 			name := services[row].name
-			if *services[row].enabled && (name == "Console" || name == "Desktop" || name == "Files" || name == "Shell") && !perms.HasPasscode() {
+			if *services[row].enabled && (name == "Console" || name == "Desktop" || name == "Browser" || name == "Files" || name == "Shell") && !perms.HasPasscode() {
 				cc.AddActivity("warning", fmt.Sprintf("%s enabled but no node passcode is set — access stays denied until you set a passcode", name))
 			}
 		}

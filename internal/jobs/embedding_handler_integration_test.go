@@ -14,6 +14,11 @@
 //
 //	CITADEL_TEI_URL=http://localhost:8085 \
 //	  go test -tags integration -run TestEmbeddingHandlerLiveTEI ./internal/jobs/ -v
+//
+// CITADEL_TEI_EXPECT_DIM overrides the expected dimensionality for another
+// model, and CITADEL_REQUIRE_LIVE_TEI turns the skip into a failure.
+// scripts/smoke-tei-embedding.sh sets all three after starting TEI itself with a
+// tiny model (citadel-cli#1933).
 package jobs
 
 import (
@@ -42,14 +47,18 @@ func liveTEIURL() string {
 func requireLiveTEI(t *testing.T) string {
 	t.Helper()
 	base := liveTEIURL()
+	unavailable := t.Skipf
+	if liveTEIRequired() {
+		unavailable = t.Fatalf
+	}
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get(base + "/health")
 	if err != nil {
-		t.Skipf("live TEI not reachable at %s (%v); skipping integration test", base, err)
+		unavailable("live TEI not reachable at %s (%v)", base, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Skipf("live TEI health at %s returned %d; skipping integration test", base, resp.StatusCode)
+		unavailable("live TEI health at %s returned %d", base, resp.StatusCode)
 	}
 	return base
 }
@@ -59,6 +68,10 @@ func requireLiveTEI(t *testing.T) string {
 // text) and the scalar-string fallback path.
 func TestEmbeddingHandlerLiveTEI(t *testing.T) {
 	base := requireLiveTEI(t)
+	wantDim, err := liveTEIExpectDim()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Point the handler at the live service. t.Setenv auto-restores on cleanup
 	// (and forbids t.Parallel, which we intentionally do not use).
@@ -89,8 +102,8 @@ func TestEmbeddingHandlerLiveTEI(t *testing.T) {
 		if len(res.Embeddings) != 2 {
 			t.Fatalf("got %d embeddings, want 2", len(res.Embeddings))
 		}
-		// gte-multilingual-base is 768-d; the task pins this dimensionality.
-		const wantDim = 768
+		// gte-multilingual-base is 768-d unless CITADEL_TEI_EXPECT_DIM names
+		// another model's size.
 		if res.Dimensions != wantDim {
 			t.Errorf("Dimensions = %d, want %d", res.Dimensions, wantDim)
 		}

@@ -39,6 +39,7 @@ var (
 	ciRunnerMaxSlots   int
 	ciRunnerSlotsRoot  string
 	ciRunnerCIUser     string
+	ciRunnerHostOnLink string
 	ciRunnerJSON       bool
 	ciRootfsPath       string
 	ciChecksumsPath    string
@@ -61,7 +62,9 @@ A Linux node needs a one-time root step before the role can run:
 
 On Windows, provision a dedicated WSL2 distribution from a release-signed
 rootfs tarball with --rootfs, --checksums, --signature and --release-tag.
-The Windows CI module is enabled in a later slice.
+The worker keeps those signed files and re-imports the distro from them at
+every supervisor start, after a failed reset and on disable; removing the
+module unregisters the distro. 'citadel ci-runner unprovision' removes both.
 
 Enabling and disabling afterwards need no root.`,
 }
@@ -101,6 +104,11 @@ var ciRunnerFirewallApplyCmd = &cobra.Command{
 	Short: "Apply the CI account's egress confinement (root; run by the supervisor unit before start)",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("host-onlink") {
+			if err := setCIHostOnLink(ciRunnerHostOnLink); err != nil {
+				return err
+			}
+		}
 		return applyCIFirewall(ciRunnerCIUser)
 	},
 }
@@ -168,6 +176,8 @@ func init() {
 	ciRunnerProvisionCmd.Flags().StringVar(&ciSignaturePath, "signature", "", "release checksums.txt.sig")
 	ciRunnerProvisionCmd.Flags().StringVar(&ciReleaseTag, "release-tag", "", "release tag bound to the signed checksum file")
 	ciRunnerFirewallApplyCmd.Flags().StringVar(&ciRunnerCIUser, "ci-user", ciRunnerAccount, "the CI account to confine")
+	ciRunnerFirewallApplyCmd.Flags().StringVar(&ciRunnerHostOnLink, "host-onlink", "", "comma separated host on-link prefixes to persist and block (set by a Windows host for its WSL2 distro)")
+	_ = ciRunnerFirewallApplyCmd.Flags().MarkHidden("host-onlink")
 	ciRunnerStatusCmd.Flags().BoolVar(&ciRunnerJSON, "json", false, "print the raw supervisor status")
 }
 
@@ -303,8 +313,14 @@ func ciStatusFrom(s *cirunner.Snapshot) *status.CIStatus {
 		out.RecentJobs = append(out.RecentJobs, ciJobFactsFrom(j))
 	}
 	for _, r := range s.PauseReasons {
-		since := r.Since.UTC()
-		out.PauseReasons = append(out.PauseReasons, status.CIPauseReason{Guard: r.Guard, Reading: r.Reading, Since: &since})
+		pr := status.CIPauseReason{Guard: r.Guard, Reading: r.Reading}
+		// The idle guard carries no time: when it paused would say when the
+		// person at the desktop came back.
+		if !r.Since.IsZero() {
+			since := r.Since.UTC()
+			pr.Since = &since
+		}
+		out.PauseReasons = append(out.PauseReasons, pr)
 	}
 	return out
 }

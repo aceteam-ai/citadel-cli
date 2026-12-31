@@ -3,6 +3,7 @@ package laneop
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -22,18 +23,26 @@ type fakeTmux struct {
 	ignoreEnter bool
 	// onPaste runs after a paste lands, for races such as a key press.
 	onPaste func(*fakeTmux)
+	// onEnter runs after an Enter lands, for a key press racing the submit.
+	onEnter func(*fakeTmux)
 }
 
 type fakePane struct {
-	session  string
-	draft    string
-	screen   string // when set, overrides the rendered input box
-	dialog   bool
-	busy     bool
-	inMode   bool
-	managed  bool
-	submits  []string
-	listedAs string
+	session string
+	draft   string
+	screen  string // when set, overrides the rendered input box
+	// extended, when set, is what a capture reading all history (-S -)
+	// returns: history lines above the screen, with a wrapped top line joined.
+	extended string
+	// shortExtended, when set, is returned for a capture asking for a fixed
+	// number of history lines (-S -N) instead of all history.
+	shortExtended string
+	dialog        bool
+	busy          bool
+	inMode        bool
+	managed       bool
+	submits       []string
+	listedAs      string
 }
 
 func newFakeTmux() *fakeTmux {
@@ -119,6 +128,18 @@ func (f *fakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte
 		if err != nil {
 			return nil, err
 		}
+		if p.extended != "" && slices.Contains(args, "-S") {
+			start := ""
+			for i, a := range args {
+				if a == "-S" && i+1 < len(args) {
+					start = args[i+1]
+				}
+			}
+			if start != "-" && p.shortExtended != "" {
+				return []byte(p.shortExtended), nil
+			}
+			return []byte(p.extended), nil
+		}
 		return []byte(p.render()), nil
 	case "list-clients":
 		var out []string
@@ -155,6 +176,9 @@ func (f *fakeTmux) exec(_ context.Context, stdin []byte, args ...string) ([]byte
 		if !f.ignoreEnter {
 			p.submits = append(p.submits, p.draft)
 			p.draft = ""
+		}
+		if f.onEnter != nil {
+			f.onEnter(f)
 		}
 		return nil, nil
 	}

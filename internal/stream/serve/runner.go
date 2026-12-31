@@ -289,7 +289,7 @@ func (r *runner) process(it item) {
 		return
 	}
 	pos.Seq++
-	ref := h.src.ID + ":" + it.ref
+	ref := rawRef(h.src.ID, it.ref)
 	if h.src.Type != "file" {
 		ref += ":" + strconv.FormatUint(pos.Seq, 10)
 	}
@@ -369,6 +369,11 @@ func (r *runner) accept(alerts []rules.Alert, ev *event.Event, readAt time.Time)
 		r.pending = append(r.pending, OutboxAlert{AlertID: a.AlertID, StreamID: r.def.StreamID, DefinitionDigest: r.def.Digest, Record: record, CreatedNS: wall})
 		r.readAt = append(r.readAt, readAt)
 	}
+}
+
+// rawRef qualifies a source's own line reference with the source id.
+func rawRef(sourceID, ref string) string {
+	return sourceID + ":" + ref
 }
 
 func containsRef(refs []string, ref string) bool {

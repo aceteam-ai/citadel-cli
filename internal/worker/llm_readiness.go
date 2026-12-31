@@ -45,6 +45,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/engine"
 )
 
 // Readiness probe budgets. vllm and sglang keep the 60s wait they already had
@@ -60,31 +62,12 @@ const (
 	engineProbeTimeout      = 2 * time.Second
 )
 
-// engineReadyPath maps a backend to the endpoint that answers 200 once its API
-// is serving. These are the SAME endpoints the heartbeat's model discovery
-// already uses (internal/status/models.go), so they are proven against every
-// engine this fleet actually runs rather than guessed.
-var engineReadyPath = map[string]string{
-	"vllm":            "/health",
-	"sglang":          "/health",
-	"unlimited-ocr":   "/v1/models",
-	"granite-docling": "/v1/models",
-	"llamacpp":        "/v1/models",
-	"llamampere":      "/v1/models",
-	"bonsai":          "/v1/models",
-	"basalt":          "/health", // 503 while loading (basalt.yml --health-loading)
-	"ollama":          "/api/tags",
-}
-
-// EngineReadyPath returns engineReadyPath[backend] and whether an entry is
-// present. Exported so internal/engine's registry equivalence test (citadel
-// #685 slice 1) can verify its own copy of this table against the real one --
-// internal/engine cannot import internal/worker in production code (it must
-// stay a leaf importable by internal/status without a cycle), so its
-// ReadyPath field is a literal translation of this map, checked here.
+// EngineReadyPath returns the endpoint that answers 200 once the backend's API
+// is serving, and whether the backend has one. The table is owned by
+// internal/engine (engine.ReadyPath, citadel #685 slice 3); these are the same
+// endpoints the heartbeat's model discovery uses (internal/status/models.go).
 func EngineReadyPath(backend string) (string, bool) {
-	v, ok := engineReadyPath[backend]
-	return v, ok
+	return engine.ReadyPath(backend)
 }
 
 // engineReadyBudgetOverride shortens the budget in tests. Nil in production.
@@ -175,7 +158,7 @@ func engineWarmETA(backend string) int {
 // A backend with no known readiness endpoint is treated as ready (fail-open), so
 // adding a backend can never silently make it unservable.
 func (h *LLMInferenceHandler) ensureEngineReady(ctx context.Context, backend string) error {
-	path, known := engineReadyPath[backend]
+	path, known := EngineReadyPath(backend)
 	if !known {
 		return nil
 	}

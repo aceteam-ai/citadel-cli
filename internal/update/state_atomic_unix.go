@@ -29,6 +29,10 @@ func tryStateLock(file *os.File) (bool, error) {
 
 func unlockStateFile(file *os.File) { _ = unix.Flock(int(file.Fd()), unix.LOCK_UN) }
 
+// openStateForRead is the lock-free reader; a rename never disturbs an open
+// descriptor here.
+func openStateForRead(path string) (*os.File, error) { return os.Open(path) }
+
 func replaceStateFile(from, to string) error { return os.Rename(from, to) }
 
 func syncStateDir(path string) error {

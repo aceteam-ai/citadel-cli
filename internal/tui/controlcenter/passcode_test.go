@@ -26,10 +26,41 @@ func newTestControlCenterWithPermissions() (*ControlCenter, *config.Permissions)
 				*store = *p
 				return nil
 			},
+			SavePasscode: func(hash string) (*config.Permissions, error) {
+				store.PasscodeHash = hash
+				copy := *store
+				return &copy, nil
+			},
 		},
 	}
 	cc := New(cfg)
 	return cc, store
+}
+
+func TestPasscodeUsesTargetedSave(t *testing.T) {
+	current := config.DefaultPermissions()
+	current.Desktop = false
+	cc := New(Config{Version: "1.0.0", Permissions: PermissionsCallbacks{
+		Load: func() *config.Permissions {
+			stale := *current
+			stale.Desktop = true
+			return &stale
+		},
+		Save: func(*config.Permissions) error {
+			t.Fatal("whole-policy save must not run for a passcode change")
+			return nil
+		},
+		SavePasscode: func(hash string) (*config.Permissions, error) {
+			current.PasscodeHash = hash
+			return current, nil
+		},
+	}})
+	if _, err := cc.setNodePasscode("123456"); err != nil {
+		t.Fatal(err)
+	}
+	if current.Desktop || !current.VerifyPasscode("123456") {
+		t.Fatal("passcode save restored a stale Desktop grant")
+	}
 }
 
 func TestSetNodePasscode_PersistsHashNotPlaintext(t *testing.T) {
@@ -125,8 +156,8 @@ func TestSetNodePasscode_SaveErrorPropagates(t *testing.T) {
 	cfg := Config{
 		Version: "1.0.0",
 		Permissions: PermissionsCallbacks{
-			Load: config.DefaultPermissions,
-			Save: func(*config.Permissions) error { return saveErr },
+			Load:         config.DefaultPermissions,
+			SavePasscode: func(string) (*config.Permissions, error) { return nil, saveErr },
 		},
 	}
 	cc := New(cfg)
@@ -175,6 +206,7 @@ func TestPasscodeClearNeedsWarning(t *testing.T) {
 		{"nothing sensitive enabled", &config.Permissions{}, false},
 		{"console enabled", &config.Permissions{Console: true}, true},
 		{"desktop enabled", &config.Permissions{Desktop: true}, true},
+		{"browser enabled", &config.Permissions{Browser: true}, true},
 		{"files enabled", &config.Permissions{Files: true}, true},
 		{"shell enabled (citadel#763)", &config.Permissions{Shell: true}, true},
 		{"non-sensitive surfaces only", &config.Permissions{Services: true, SSH: true, Provision: true}, false},

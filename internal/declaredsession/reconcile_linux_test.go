@@ -17,6 +17,22 @@ type reconcileFixture struct {
 	log   []string
 }
 
+// raceManager changes durable input after the reconciler's observation but
+// before its action. The Manager must recheck it under the operation guard.
+type raceManager struct {
+	*Manager
+	afterObserve func()
+}
+
+func (m *raceManager) Observe(ctx context.Context, d Declaration) (ManagedStatus, error) {
+	status, err := m.Manager.Observe(ctx, d)
+	if m.afterObserve != nil {
+		m.afterObserve()
+		m.afterObserve = nil
+	}
+	return status, err
+}
+
 func newReconcileFixture(t *testing.T, yaml string) *reconcileFixture {
 	f := &reconcileFixture{fakeHost: newFakeHost(t, yaml), clock: time.Now()}
 	f.r = NewReconciler(f.manager, func(format string, args ...any) { f.log = append(f.log, fmt.Sprintf(format, args...)) })
@@ -196,5 +212,39 @@ func TestReconcileRacesOperatorAndEdits(t *testing.T) {
 	f.pass(time.Hour)
 	if f.launches != 1 || f.state() != "running" {
 		t.Fatal(f.launches, f.state())
+	}
+}
+
+func TestReconcileMarkerAppearsAfterObservation(t *testing.T) {
+	h := newFakeHost(t, hostYAML)
+	if _, err := h.ensure(); err != nil {
+		t.Fatal(err)
+	}
+	h.end("stopped")
+	manager := &raceManager{Manager: h.manager, afterObserve: func() { h.marker("") }}
+	r := newReconciler(manager, h.manager.store.LoadConfig, h.manager.store.NodeDir(), func(string, ...any) {})
+	r.Pass(context.Background())
+	if h.launches != 1 {
+		t.Fatal("late stop marker did not veto unattended start")
+	}
+	if _, present, err := h.session.ReadStopMarker(); err != nil || !present {
+		t.Fatal("late stop marker was cleared", err)
+	}
+}
+
+func TestReconcileReenabledAfterObservation(t *testing.T) {
+	h := newFakeHost(t, hostYAML)
+	if _, err := h.ensure(); err != nil {
+		t.Fatal(err)
+	}
+	h.edit(hostYAML + "    enabled: false\n")
+	manager := &raceManager{Manager: h.manager, afterObserve: func() { h.edit(hostYAML) }}
+	r := newReconciler(manager, h.manager.store.LoadConfig, h.manager.store.NodeDir(), func(string, ...any) {})
+	r.Pass(context.Background())
+	if h.live == nil || h.stops != 0 {
+		t.Fatal("re-enabled session was stopped")
+	}
+	if _, present, err := h.session.ReadStopMarker(); err != nil || present {
+		t.Fatal("re-enabled session gained a stop marker", err)
 	}
 }

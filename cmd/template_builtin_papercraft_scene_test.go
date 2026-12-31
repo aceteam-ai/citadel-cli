@@ -30,6 +30,7 @@ import (
 // would report a host limitation as a render regression.
 func renderIsolationAvailable(t *testing.T) {
 	t.Helper()
+	requireCmdNativeOptIn(t, "render resource isolation probe")
 	if os.Geteuid() != 0 {
 		required := []string{"cpu", "memory", "pids"}
 		if health := platform.CheckRootlessCgroupDelegation(required); !health.OK {
@@ -46,6 +47,7 @@ func renderIsolationAvailable(t *testing.T) {
 // no real render child could run here either, so the caller skips.
 func renderScopeManagerUsable(t *testing.T) {
 	t.Helper()
+	requireCmdNativeOptIn(t, "render scope probe")
 	binary, err := exec.LookPath("true")
 	if err != nil {
 		t.Skip("render scope probe has no no-op binary to run")
@@ -274,6 +276,7 @@ func TestPapercraftSceneBuiltinRegistered(t *testing.T) {
 // work and does not touch any live worker; it calls the registered runner
 // function directly, the same way the node's RUN_JOB_TEMPLATE adapter does.
 func TestPapercraftSceneRenderBuiltinRealChromiumAndFFmpeg(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestPapercraftSceneRenderBuiltinRealChromiumAndFFmpeg")
 	if !platform.ChromiumAvailable() {
 		t.Skip("Chromium is not installed")
 	}
@@ -374,6 +377,7 @@ func TestPapercraftSceneRenderBuiltinRealChromiumAndFFmpeg(t *testing.T) {
 // above never exercises. This test builds that same long nesting shape and
 // asserts the render still completes, with both outputs landing in outDir.
 func TestPapercraftSceneRenderBuiltinRealChromiumUnderLongAttemptWorkspacePath(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestPapercraftSceneRenderBuiltinRealChromiumUnderLongAttemptWorkspacePath")
 	if !platform.ChromiumAvailable() {
 		t.Skip("Chromium is not installed")
 	}

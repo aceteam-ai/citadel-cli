@@ -3,6 +3,7 @@ package harnessseat
 import (
 	"context"
 	"errors"
+	"path/filepath"
 )
 
 var ErrSeatNotFound = errors.New("seat_not_found")
@@ -39,6 +40,24 @@ func (s *SaltStore) currentRegistry(ctx context.Context, previous RegistrySnapsh
 // from a directory. A losing concurrent writer can leave its new private
 // directory behind; it is not deleted or automatically adopted on retry.
 func (s *SaltStore) AddLocalSeat(ctx context.Context, previous RegistrySnapshot, request LocalSeatDeclaration) (RegistrySnapshot, error) {
+	if request.ID == "codex-default" {
+		return RegistrySnapshot{}, ErrInvalidIdentity
+	}
+	return s.addLocalSeat(ctx, previous, request, true)
+}
+
+// AdoptDefaultSeat binds only the owner's existing default Codex directory.
+// It opens directories for privacy checks, never vendor files, and starts with
+// the same disabled, unknown status as a new seat. Other default paths are not
+// yet supported.
+func (s *SaltStore) AdoptDefaultSeat(ctx context.Context, previous RegistrySnapshot, request LocalSeatDeclaration) (RegistrySnapshot, error) {
+	if request.ID != "codex-default" || request.Harness != Codex {
+		return RegistrySnapshot{}, ErrInvalidIdentity
+	}
+	return s.addLocalSeat(ctx, previous, request, false)
+}
+
+func (s *SaltStore) addLocalSeat(ctx context.Context, previous RegistrySnapshot, request LocalSeatDeclaration, create bool) (RegistrySnapshot, error) {
 	current, err := s.currentRegistry(ctx, previous)
 	if err != nil {
 		return RegistrySnapshot{}, err
@@ -54,10 +73,13 @@ func (s *SaltStore) AddLocalSeat(ctx context.Context, previous RegistrySnapshot,
 		return RegistrySnapshot{}, err
 	}
 	seats = doc.Seats()
+	if !create && seats[len(seats)-1].ConfigDir != filepath.Join(seats[len(seats)-1].HomeDir, ".codex") {
+		return RegistrySnapshot{}, ErrInvalidIdentity
+	}
 	if err := ctx.Err(); err != nil {
 		return RegistrySnapshot{}, err
 	}
-	dir, err := PrepareLocalSeatDirectory(seats[len(seats)-1].Identity, true)
+	dir, err := PrepareLocalSeatDirectory(seats[len(seats)-1].Identity, create)
 	if err != nil {
 		return RegistrySnapshot{}, err
 	}

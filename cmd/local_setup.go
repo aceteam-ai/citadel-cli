@@ -5,9 +5,8 @@
 // guard and every secret; this file owns what the page shows and does: the
 // doctor results, the agent apps (cmd.harnesses) and the Connect action, which
 // is mergeHarnessConfig, the same merge and backup as `local config --write`.
-// The consent is the click on the page. The only outbound call is the optional
-// "Connect this PC to AceTeam" enrollment (setupEnroller, local_setup_enroll.go),
-// and only after that button is clicked.
+// The setup owner may check for a signed release once a day when enabled.
+// Enrollment remains an explicit Connect action.
 package cmd
 
 import (
@@ -201,9 +200,10 @@ type localSetupDeps struct {
 	connection  func() localviewer.SetupConnection
 	workerState func() *localviewer.SetupWorker
 	// reveal is Show in folder; nil hides it.
-	reveal    *setupRevealDeps
-	appHosted bool
-	focusApp  func() error
+	reveal      *setupRevealDeps
+	appHosted   bool
+	focusApp    func() error
+	updateCheck func(context.Context)
 }
 
 // errDesktopAppUnavailable means no bundled desktop app binary is known (a
@@ -235,13 +235,14 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 		return localSetupDeps{}, fmt.Errorf("find the citadel executable: %w", err)
 	}
 	return localSetupDeps{
-		stateDir: localStateDir,
-		env:      systemHarnessEnv,
-		exe:      exe,
-		openURL:  platform.OpenURL,
-		focusApp: func() error { return focusInstalledDesktopApp(exe) },
-		now:      time.Now,
-		updates:  productionSetupUpdateDeps(),
+		stateDir:    localStateDir,
+		env:         systemHarnessEnv,
+		exe:         exe,
+		openURL:     platform.OpenURL,
+		focusApp:    func() error { return focusInstalledDesktopApp(exe) },
+		now:         time.Now,
+		updates:     productionSetupUpdateDeps(),
+		updateCheck: runLocalUpdateChecks,
 		// The node config dir (where the grant is saved) is resolved per
 		// click by productionEnrollOptions; the page's own token stays in
 		// stateDir's private SetupDirName.
@@ -267,7 +268,10 @@ func realLocalSetupDeps() (localSetupDeps, error) {
 			return productionSetupWorkerDeps(runtime.GOOS, exe, offered)
 		},
 		doctor: func(full bool) []localviewer.SetupCheck {
-			checks, _ := collectLocalDoctor(realLocalDoctorDeps(!full))
+			d := realLocalDoctorDeps(!full)
+			d.server = localSetupServer
+			d.setupPage = true
+			checks, _ := collectLocalDoctor(d)
 			out := make([]localviewer.SetupCheck, len(checks))
 			for i, c := range checks {
 				out[i] = setupCheck(c)
@@ -384,10 +388,26 @@ func newLocalSetupServer(d localSetupDeps) (*localviewer.Server, *setupEnroller)
 			return startSetupWorker(deps)
 		})
 	}
+	if d.worker != nil {
+		// Pause and Resume need no offer from this page session; resume's own
+		// checks decide (local_setup_worker_control.go).
+		noOffer := func() bool { return false }
+		setup.PauseWorker = exclusive(func() (localviewer.SetupActionResult, error) {
+			return pauseSetupWorker(d.worker(noOffer))
+		})
+		setup.ResumeWorker = exclusive(func() (localviewer.SetupActionResult, error) {
+			return resumeSetupWorker(d.worker(noOffer))
+		})
+	}
 	if d.updates != nil {
 		setup.UpdateState = d.updates.view
 		setup.DisableAutoUpdate = exclusive(d.updates.turnOff)
 		setup.EnableAutoUpdate = exclusive(d.updates.turnOn)
+		if d.updates.workerState != nil {
+			setup.WorkerUpdateState = d.updates.workerView
+			setup.DisableWorkerAutoUpdate = exclusive(d.updates.turnWorkerOff)
+			setup.EnableWorkerAutoUpdate = exclusive(d.updates.turnWorkerOn)
+		}
 	}
 	if d.reveal != nil {
 		setup.Reveal = func(target string) error {
@@ -448,6 +468,11 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 		return err
 	}
 	defer srv.Close()
+	if d.updateCheck != nil {
+		checkCtx, stopChecks := context.WithCancel(ctx)
+		defer stopChecks()
+		go d.updateCheck(checkCtx)
+	}
 	if enroller != nil {
 		defer enroller.Shutdown(setupEnrollShutdownWait)
 	}
@@ -459,6 +484,12 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 		}{URL: srv.MintURL(), Version: Version, PID: os.Getpid()}
 		if err := json.NewEncoder(out).Encode(handshake); err != nil {
 			return fmt.Errorf("write setup app handshake: %w", err)
+		}
+		if enroller != nil {
+			reportCtx, stopReport := context.WithCancel(ctx)
+			defer stopReport()
+			// Not waited for: a stalled app must not delay the shutdown below.
+			go reportSetupProgress(reportCtx, out, enroller.State, setupProgressPoll)
 		}
 		stdinDone := make(chan struct{})
 		go func() {
@@ -485,6 +516,38 @@ func serveLocalSetup(ctx context.Context, d localSetupDeps, out io.Writer, in io
 	fmt.Fprintln(out, "Setup is open in your browser. Close this window to stop.")
 	<-ctx.Done()
 	return nil
+}
+
+// setupProgressPoll is how often an app-hosted setup looks for a new stage.
+const setupProgressPoll = time.Second
+
+// setupProgress is one line on the app-hosted stdout pipe after the handshake.
+type setupProgress struct {
+	EnrollStage  string `json:"enroll_stage"`
+	PostureRetry bool   `json:"posture_retry"`
+}
+
+// reportSetupProgress tells the desktop app, over their private pipe, when the
+// page's enrollment stage changes, so the tray can show it. No code, link or
+// name is sent. It returns when ctx ends or the app stops reading.
+func reportSetupProgress(ctx context.Context, out io.Writer, state func() localviewer.SetupEnrollState, poll time.Duration) {
+	last := setupProgress{EnrollStage: setupEnrollIdle}
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	for {
+		st := state()
+		if now := (setupProgress{EnrollStage: st.Stage, PostureRetry: st.PostureRetry}); now != last && st.Stage != "" {
+			if err := json.NewEncoder(out).Encode(now); err != nil {
+				return
+			}
+			last = now
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 var localSetupCmd = &cobra.Command{

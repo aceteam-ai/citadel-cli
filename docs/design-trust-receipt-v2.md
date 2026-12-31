@@ -80,7 +80,7 @@ parsing the rest.
 | # | field | canonical rendering | source on the node |
 |---|---|---|---|
 | 1 | `receipt_version` | the literal `2` | constant |
-| 2 | `node_id` | string as-is | `aep.ResolveNodeID` (fabric node ID if echoed, else the signer's fingerprint — unchanged from v1) |
+| 2 | `node_id` | string as-is | `aep.ResolveNodeID` over the serving node id: the node name this worker publishes through its heartbeat and usage records (`servingReceiptNodeID`; the enrolled node id on the HPC profile), which the platform verifier compares against. A fabric node id is never preferred. Only a worker with no resolved serving id falls back to the signer's fingerprint (citadel-cli#1645) |
 | 3 | `job_id` | string as-is | `job.ID` |
 | 4 | `issued_at` | RFC3339 UTC, e.g. `2026-09-06T12:00:00Z` | `now.UTC().Format(time.RFC3339)` (unchanged) |
 | 5 | `engine` | string as-is | `payload.Backend` |
@@ -663,7 +663,7 @@ streaming agent turn on a dev node with both gates on producing an
 | `policy_bound` | `true` on the golden; `false` in production (no call site passes `expected_policy_hash`) | S4 (send + record) then S5 (node hashes received bytes) |
 | Real receipts on `citadel login` (device-auth) nodes | `unverified` — "no fabric CA leaf" | S8 (aceteam#9290): CSR on the device-auth token path, same CA, same table; same key by construction once §4 K-A lands |
 | Real receipts on QR-paired nodes | `unverified` — fingerprint never matches (§4) | §4 K-A |
-| `node_id` on the receipt | the signer's fingerprint (no fabric-ID echo yet, #8139) | backend echo point; not on S3's path |
+| `node_id` on the receipt | the serving node id (citadel-cli#1645); the signer's fingerprint only when none is resolved | done |
 
 **Deploy-order rule (the §2.3 hazard):** S4's *verifier-side* comparison
 (`expected_policy_hash=<real sent policy>`) must not be switched on until S5 is

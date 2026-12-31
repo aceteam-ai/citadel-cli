@@ -3,68 +3,67 @@
 package pairingdisplay
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
-// TestRequestPendingCode_WindowsIsHonestlyUnsupported pins the review-
-// mandated contract for citadel #659 P1's Windows posture: RequestPendingCode
-// must fail with a DISTINCT, non-nil error rather than silently returning
-// Pending:false. Conflating "this platform doesn't support the pull
-// command" with "nothing is pending" would tell an operator there is no
-// code to retrieve when in fact there might be one they simply can't reach
-// this way -- see socket_windows.go's doc comment.
-func TestRequestPendingCode_WindowsIsHonestlyUnsupported(t *testing.T) {
-	info, err := RequestPendingCode(t.TempDir(), 2*time.Second)
-	if err == nil {
-		t.Fatalf("expected a non-nil error on Windows, got nil (info=%+v)", info)
-	}
-	if !errors.Is(err, ErrUnsupportedPlatform) {
-		t.Fatalf("expected ErrUnsupportedPlatform, got %v", err)
-	}
-	if info.Pending {
-		t.Fatalf("expected Pending=false alongside the error, got %+v", info)
-	}
-}
-
-func TestRequestPendingCode_WindowsUnsupportedEvenWithEmptyStateDir(t *testing.T) {
-	// Unlike the POSIX implementation (which short-circuits an empty
-	// stateDir to Pending:false, nil), the Windows stub returns the SAME
-	// honest error regardless of stateDir -- there is no code path here
-	// that could ever succeed on this platform.
-	_, err := RequestPendingCode("", 2*time.Second)
-	if !errors.Is(err, ErrUnsupportedPlatform) {
-		t.Fatalf("expected ErrUnsupportedPlatform even for an empty stateDir, got %v", err)
-	}
-}
-
-// TestManager_SocketNoOpsOnWindows pins that Show/Clear/Shutdown never
-// attempt to open a socket on Windows: startSocketLocked/stopSocketLocked
-// are no-ops, so a pending code's cross-process-tracking lifecycle
-// (independent of console-render success, per manager.go's Show) still
-// works internally, it just has no pull-command surface -- no socket file
-// is ever created, and no permission model is exposed that Windows cannot
-// actually enforce (see socket_windows.go's doc comment for why).
-func TestManager_SocketNoOpsOnWindows(t *testing.T) {
+// TestManager_PipeDACLIsOwnerAndAdministratorsOnly reads the live pipe's
+// security descriptor back from the kernel and pins that its DACL is
+// protected and grants exactly the worker's account and Administrators.
+func TestManager_PipeDACLIsOwnerAndAdministratorsOnly(t *testing.T) {
 	dir := t.TempDir()
-	r := newFakeRenderer()
-	m := NewManager(r)
+	m := NewManager(newFakeRenderer())
 	m.stateDir = dir
 	t.Cleanup(m.Shutdown)
 
-	out := m.Show("12345678", time.Hour, "gr_1", "")
-	if !out.Delivered {
-		t.Fatalf("expected console delivery via the fake renderer to still succeed, got %+v", out)
-	}
-	if m.listener != nil {
-		t.Fatalf("expected no pull-command listener on Windows, got %+v", m.listener)
-	}
-	if _, err := os.Stat(filepath.Join(dir, socketFileName)); !os.IsNotExist(err) {
-		t.Fatalf("expected no socket file to be created on Windows, stat err=%v", err)
+	m.Show("12345678", time.Hour, "gr_1", "")
+	if m.listener == nil {
+		t.Fatalf("expected a pull-command pipe listener")
 	}
 
-	m.Clear("gr_1") // must not panic despite listener always being nil here
+	// Named pipes are file objects for the security APIs.
+	sd, err := windows.GetNamedSecurityInfo(pipePath(dir), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("read the pipe's security descriptor: %v", err)
+	}
+	sddl := sd.String()
+	self, err := currentUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sddl, "D:P") {
+		t.Fatalf("pipe DACL is not protected: %s", sddl)
+	}
+	selfSDDL := self.String()
+	if selfSDDL == localSystemSID {
+		selfSDDL = "SY"
+	}
+	if !strings.Contains(sddl, selfSDDL) || !strings.Contains(sddl, ";BA)") {
+		t.Fatalf("pipe DACL does not grant the owner and Administrators: %s", sddl)
+	}
+	for _, broad := range []string{";WD)", ";BU)", ";AU)", ";IU)"} {
+		if strings.Contains(sddl, broad) {
+			t.Fatalf("pipe DACL grants a broad group %s: %s", broad, sddl)
+		}
+	}
+}
+
+// TestManager_NoSocketFileOnWindows pins that nothing is written to the
+// state dir on Windows: the code lives only in the worker's memory and the
+// pipe, never on disk.
+func TestManager_NoSocketFileOnWindows(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(newFakeRenderer())
+	m.stateDir = dir
+	t.Cleanup(m.Shutdown)
+
+	m.Show("12345678", time.Hour, "gr_1", "")
+	if _, err := os.Stat(filepath.Join(dir, socketFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected no socket file on Windows, stat err=%v", err)
+	}
 }
