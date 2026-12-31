@@ -5,7 +5,106 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func TestRecordingDriverBulkRemovalRevokesBeforeStop(t *testing.T) {
+	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	var leases []*RecordingDriverLease
+	var pauses atomic.Int32
+	for _, id := range []string{"recording-one", "recording-two"} {
+		s := &cobrowseSession{id: id, state: SessionRunning}
+		s.proc = &cobrowseProc{exited: make(chan struct{}), stop: func() error {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		}}
+		m.sessions[id] = s
+		lease, err := m.BindRecordingDriver(id, DriverAI, func() {
+			if m.sessions[id] != s {
+				t.Errorf("recording lease revoked after session removal: %s", id)
+			}
+			pauses.Add(1)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leases = append(leases, lease)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.StopAll() }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session stop did not start")
+	}
+	if len(m.sessions) != 0 || pauses.Load() != int32(len(leases)) {
+		t.Fatalf("bulk removal left sessions or leases active: sessions=%d pauses=%d", len(m.sessions), pauses.Load())
+	}
+	for _, lease := range leases {
+		select {
+		case <-lease.Context().Done():
+		default:
+			t.Fatal("bulk removal left a recording context live")
+		}
+		if _, err := m.BindRecordingDriver(lease.session.id, DriverAI, func() {}); err == nil {
+			t.Fatal("bound a recorder after bulk removal")
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecordingDriverSingleRemovalRevokesBeforeDelete(t *testing.T) {
+	for _, mode := range []string{"stop", "unguarded"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+			id := "recording-single"
+			s := &cobrowseSession{id: id, state: SessionRunning}
+			s.proc = &cobrowseProc{exited: make(chan struct{}), stop: func() error { return nil }}
+			m.sessions[id] = s
+			var pauses atomic.Int32
+			lease, err := m.BindRecordingDriver(id, DriverAI, func() {
+				if m.sessions[id] != s {
+					t.Error("recording lease revoked after session removal")
+				}
+				pauses.Add(1)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "stop" {
+				if err := m.Stop(id); err != nil {
+					t.Fatal(err)
+				}
+			} else if !m.stopUnguarded(id) {
+				t.Fatal("unguarded stop did not remove the session")
+			}
+			if pauses.Load() != 1 || !s.recordingClosed {
+				t.Fatalf("session removal left recorder active: pauses=%d closed=%v", pauses.Load(), s.recordingClosed)
+			}
+			select {
+			case <-lease.Context().Done():
+			default:
+				t.Fatal("session removal left the recording context live")
+			}
+		})
+	}
+}
 
 func TestRecordingDriverLeaseHandoffAndViewerInput(t *testing.T) {
 	f := &fakeLauncher{}

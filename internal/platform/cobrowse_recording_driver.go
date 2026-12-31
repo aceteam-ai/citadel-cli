@@ -22,6 +22,16 @@ func (l *RecordingDriverLease) revokeLocked() {
 	l.cancel()
 }
 
+// closeRecordingDriverLocked prevents a new lease and revokes the current one.
+// The caller holds the session lock, including when removing it from a manager.
+func (s *cobrowseSession) closeRecordingDriverLocked() {
+	s.recordingClosed = true
+	if l := s.recordingDriver; l != nil {
+		s.recordingDriver = nil
+		l.revokeLocked()
+	}
+}
+
 // Release removes this exact lease. It is safe after handoff or viewer input.
 func (l *RecordingDriverLease) Release() {
 	if l == nil {
