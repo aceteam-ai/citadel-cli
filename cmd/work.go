@@ -2030,30 +2030,16 @@ func runWork(cmd *cobra.Command, args []string) {
 
 		statusReadValidator, statusReadOrgID = serverCfg.TokenValidator, serverCfg.OrgID
 
-		// Register desktop endpoints when permissions allow and auth is available.
-		// The handlers perform per-request readiness checks, so VNC does not need
-		// to be running at startup -- a VNC server started later will be picked up
-		// automatically without restarting citadel work.
-		permsForDesktop := workAppliedPermissions
-		if permsForDesktop.Desktop {
-			if serverCfg.TokenValidator != nil {
-				serverCfg.EnableDesktop = true
-				// Per-node passcode gate for the direct-mesh desktop endpoints
-				// (aceteam#6524). Loaded fresh per request so a rotated passcode is
-				// honored without a worker restart; fails closed when unset.
-				serverCfg.PasscodeVerifier = func(pin string) bool {
-					return loadNodePermissions().VerifyPasscode(pin)
-				}
-				Debug("desktop API enabled (per-request VNC readiness checks)")
-				// Bundle VNC startup so the shared desktop works with zero
-				// manual `citadel vnc enable` (#483). Idempotent, headless-safe,
-				// loopback-bound; non-fatal so a missing x11vnc never blocks the worker.
-				if verr := platform.EnsureGatewayVNC(platform.DefaultVNCPort); verr != nil {
-					fmt.Fprintf(os.Stderr, "   - desktop VNC not auto-started: %v\n", verr)
-				}
-			} else {
-				fmt.Fprintln(os.Stderr, "   - desktop permission granted but API disabled (no org ID for auth)")
+		// Keep authenticated desktop routes registered across permission changes.
+		// DesktopAllowed strictly checks the live policy on every request.
+		if serverCfg.TokenValidator != nil {
+			serverCfg.EnableDesktop = true
+			serverCfg.PasscodeVerifier = func(pin string) bool {
+				return loadNodePermissions().VerifyPasscode(pin)
 			}
+			Debug("desktop API registered (live permission and VNC readiness checks)")
+		} else if workAppliedPermissions.Desktop {
+			fmt.Fprintln(os.Stderr, "   - desktop permission granted but API disabled (no org ID for auth)")
 		}
 
 		// Gate the MUTATING control endpoints (SSH-key injection) behind a
