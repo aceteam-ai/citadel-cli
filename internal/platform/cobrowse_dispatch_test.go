@@ -132,6 +132,33 @@ func TestTargetSetRemoteDispatchPopupReadsAssertionsAndReturn(t *testing.T) {
 	}
 }
 
+func TestTargetSetRemoteDispatchStatusThumbnailTargetFallback(t *testing.T) {
+	f, h, id := startDispatch(t, true)
+	f.Set([2]string{"a", "https://app.test/"}, [2]string{"p", "https://login.test/"})
+	out, err := dispatch(t, h, "status", id, map[string]string{"thumbnail": "true", "target_id": "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPages(t, out, "p", 2)
+	if _, ok := out["thumbnail"]; ok {
+		t.Fatalf("invalid fixture image appeared in status: %+v", out)
+	}
+	var captured bool
+	for _, call := range f.Calls("a") {
+		if call == "Page.captureScreenshot" {
+			captured = true
+		}
+	}
+	if !captured {
+		t.Fatal("thumbnail did not capture the requested background target")
+	}
+	for _, call := range f.Calls("p") {
+		if call == "Page.captureScreenshot" {
+			t.Fatal("thumbnail captured the active popup instead of the requested target")
+		}
+	}
+}
+
 func TestTargetSetRemoteDispatchEveryActionHasPageMetadata(t *testing.T) {
 	_, h, id := startDispatch(t, true)
 	for _, tc := range []struct {

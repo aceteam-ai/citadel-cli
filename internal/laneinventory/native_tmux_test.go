@@ -93,8 +93,16 @@ func TestInventoryRealTmuxFraming(t *testing.T) {
 		if err != nil || parent != pane.ServerPID {
 			t.Fatal("pane root is not the recorded server's child")
 		}
+		var reader processReader = p
+		lookup, err := nativeTerminalLookup("/proc", "/dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lookup != nil {
+			reader = ttyReader{processReader: p, terminal: lookup(pane.PID)}
+		}
 		observed, err := nativeProcesses(ctx, int32(os.Geteuid()), func(context.Context) ([]processRef, error) {
-			return []processRef{{pid: pane.PID, reader: p}}, nil
+			return []processRef{{pid: pane.PID, reader: reader}}, nil
 		})
 		if err != nil || len(observed) != 1 || observed[0].TTY != pane.TTY || observed[0].StartedAt <= 0 {
 			t.Fatal("fixture kernel TTY/birth observation does not match tmux identity")

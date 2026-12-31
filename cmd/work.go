@@ -636,6 +636,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Capture the permission set used for construction-time gates once. The
 	// heartbeat reports this separately from the live persisted intent so the
 	// control plane never calls a restart-bound change applied prematurely.
+	stopPermissionExpiryMonitor := startPermissionExpiryMonitor(ctx, nodePermissionsDir())
+	defer stopPermissionExpiryMonitor()
 	workAppliedPermissions := loadNodePermissions()
 	if warning := sensitiveCapabilityPasscodeWarning(workAppliedPermissions); warning != "" {
 		fmt.Fprintln(os.Stderr, warning)
@@ -1677,6 +1679,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Open usage store for per-job compute tracking
 	var usageStore *usage.Store
+	var usageTrack *usageTracking
 	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
 		fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled (no node dir): %v\n", err)
 	} else {
@@ -1686,7 +1689,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled: %v\n", err)
 		} else {
 			usageStore = store
-			defer usageStore.Close()
+			// Close stops the syncer and waits for its final drain before
+			// closing the store (citadel-cli#2130).
+			usageTrack = newUsageTracking(store)
+			defer usageTrack.Close()
 			Debug("usage store: %s", usageDBPath)
 			// A reservation left held by a previous process is a mesh call that
 			// may have been served; the sweep makes it visible once it is old
@@ -1906,6 +1912,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			CacheReport:         cacheReportFn,
 			JobTypes:            jobTypesFn,
 			CobrowseJobRecovery: cobrowseRecoveryFn,
+			BrowserRuntime:      platform.BrowserRuntimeSnapshot,
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
@@ -1986,6 +1993,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			// The control listener's SSH-key deployment honors the operator's
 			// live SSH permission, read strictly per request.
 			SSHDeployAllowed: nodeSSHDeployAllowed,
+			DesktopAllowed:   nodeDesktopAllowed,
 			// Loopback + mesh by default; a LAN bind is an explicit opt-in.
 			BindLAN: statusBindLAN(workStatusBindLAN),
 			// Read-only /agent/* routes admit only a verified same-owner peer.
@@ -2267,6 +2275,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				CacheReport:           cacheReportFn,
 				JobTypes:              jobTypesFn,
 				CobrowseJobRecovery:   cobrowseRecoveryFn,
+				BrowserRuntime:        platform.BrowserRuntimeSnapshot,
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
@@ -3126,19 +3135,13 @@ func runWork(cmd *cobra.Command, args []string) {
 	startMeshChatClientHTTPWithHold(ctx, meshChatCfgDir, meshChatHandler, nil, Log, modelHoldLookup(reservationHandler))
 
 	// Start usage syncer if store is available
-	if usageStore != nil {
+	if usageTrack != nil {
 		publishFn := createUsagePublishFn(useAPIMode, apiSource, workRedisURL, workRedisPass)
 		if publishFn != nil {
-			syncer := usage.NewSyncer(usage.SyncerConfig{
-				Store:     usageStore,
-				PublishFn: publishFn,
+			Debug("usage syncer started (60s interval)")
+			usageTrack.StartSyncer(ctx, usage.SyncerConfig{PublishFn: publishFn}, func(err error) {
+				fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
 			})
-			go func() {
-				Debug("usage syncer started (60s interval)")
-				if err := syncer.Start(ctx); err != nil && err != context.Canceled {
-					fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
-				}
-			}()
 		} else {
 			Debug("usage syncer: no publish target available (local-only tracking)")
 		}
@@ -3176,6 +3179,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !workPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		BrowserEnabled:            nodeBrowserEnabled,
 		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
@@ -3706,6 +3710,9 @@ func sensitiveCapabilityPasscodeWarning(perms *config.Permissions) string {
 	}
 	if perms.Desktop {
 		enabled = append(enabled, "Desktop")
+	}
+	if perms.Browser && perms.SetupPosture == "" {
+		enabled = append(enabled, "Browser")
 	}
 	if perms.Files {
 		enabled = append(enabled, "Files")
@@ -4365,9 +4372,10 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
-	// does not write it yet, so it is set by the node operator; a config
-	// without it refuses every remote session search.
+	// OwnerUserID is the authenticated account owner's user ID, persisted
+	// beside org_id from the device-auth response (citadel-cli#2030) and read
+	// by SESSION_SEARCH as the local owner pin. A configuration written before
+	// that remains readable; its empty pin refuses every remote session search.
 	OwnerUserID string `yaml:"owner_user_id,omitempty"`
 	OrgName     string `yaml:"org_name"`
 	RedisURL    string `yaml:"redis_url"`
@@ -4639,13 +4647,16 @@ func permissionsToHeartbeat(p *config.Permissions) *heartbeat.PermissionState {
 		return nil
 	}
 	return &heartbeat.PermissionState{
-		Console:     p.Console,
-		Desktop:     p.Desktop,
-		Files:       p.Files,
-		Services:    p.Services,
-		SSH:         p.SSH,
-		Shell:       p.Shell,
-		HasPasscode: p.HasPasscode(),
+		Browser:       p.Browser,
+		ContainerHost: p.ContainerHost,
+		ExpiresAt:     p.ExpiresAt,
+		Console:       p.Console,
+		Desktop:       p.Desktop,
+		Files:         p.Files,
+		Services:      p.Services,
+		SSH:           p.SSH,
+		Shell:         p.Shell,
+		HasPasscode:   p.HasPasscode(),
 	}
 }
 
@@ -4683,6 +4694,7 @@ func permissionsToHeartbeatWithApplied(desired, applied *config.Permissions) *he
 		state.Applied = &heartbeat.AppliedPermissionState{
 			Console:  applied.Console,
 			Desktop:  applied.Desktop,
+			Browser:  applied.Browser,
 			Files:    applied.Files,
 			Services: applied.Services,
 			SSH:      applied.SSH,

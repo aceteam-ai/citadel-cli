@@ -183,3 +183,52 @@ func TestRuntimeOverride(t *testing.T) {
 		t.Errorf("bad override: FallbackReason = %q, want it to mention the ignored value", got.FallbackReason)
 	}
 }
+
+// On macOS podman runs containers in a podman machine. A stopped machine must
+// not select podman silently (or with Linux-only socket advice): it reports
+// `podman machine start`, using docker when present (citadel-cli#1905).
+func TestPodmanMachineStoppedOnMac(t *testing.T) {
+	stopped := func() bool { return false }
+
+	p := probeStubFull(map[string]bool{"podman": true, "podman-compose": true, "docker": true}, true, true, "")
+	p.podmanMachineRunning = stopped
+	got := selectContainerRuntime(p)
+	if got.EngineBin != "docker" || !strings.Contains(got.FallbackReason, "podman machine start") {
+		t.Errorf("stopped machine with docker: got %q reason %q, want docker naming `podman machine start`", got.EngineBin, got.FallbackReason)
+	}
+
+	p = probeStubFull(map[string]bool{"podman": true, "podman-compose": true}, true, false, "")
+	p.podmanMachineRunning = stopped
+	got = selectContainerRuntime(p)
+	if got.EngineBin != "podman" || got.FallbackReason != PodmanMachineStoppedReason {
+		t.Errorf("stopped machine without docker: got %q reason %q, want podman with the machine reason", got.EngineBin, got.FallbackReason)
+	}
+
+	p = probeStubFull(map[string]bool{"podman": true, "docker": true}, true, true, "")
+	p.podmanMachineRunning = func() bool { return true }
+	if got := selectContainerRuntime(p); got.EngineBin != "podman" || got.FallbackReason != "" {
+		t.Errorf("running machine: got %q reason %q, want podman outright", got.EngineBin, got.FallbackReason)
+	}
+
+	// A forced podman stays podman, as on Linux.
+	p = probeStubFull(map[string]bool{"podman": true, "docker": true}, true, true, "podman")
+	p.podmanMachineRunning = stopped
+	if got := selectContainerRuntime(p); got.EngineBin != "podman" {
+		t.Errorf("override=podman: EngineBin = %q, want podman", got.EngineBin)
+	}
+}
+
+func TestPodmanMachineListRunning(t *testing.T) {
+	cases := map[string]bool{
+		"":                 false,
+		"false\n":          false,
+		"false\ntrue\n":    true,
+		"  true  ":         true,
+		"Running\nfalse\n": false,
+	}
+	for out, want := range cases {
+		if got := podmanMachineListRunning(out); got != want {
+			t.Errorf("podmanMachineListRunning(%q) = %v, want %v", out, got, want)
+		}
+	}
+}

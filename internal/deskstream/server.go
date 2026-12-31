@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/gorilla/websocket"
 )
 
@@ -29,8 +30,9 @@ type Server struct {
 	fps         int
 	gatewayOnly bool
 
-	logger   Logger
-	upgrader websocket.Upgrader
+	logger           Logger
+	permissionSource config.PermissionSource
+	upgrader         websocket.Upgrader
 
 	mu             sync.Mutex
 	running        bool
@@ -80,7 +82,8 @@ type Config struct {
 	// mesh listener on Port. It counts toward GatewayServing, not Serving, so
 	// the heartbeat never tells a client that dials the raw mesh port that
 	// something listens there.
-	GatewayOnly bool
+	GatewayOnly      bool
+	PermissionSource config.PermissionSource // live Desktop policy for direct listeners
 }
 
 // StreamPath is the WebSocket path the stream is served on. The gateway route
@@ -105,11 +108,12 @@ func NewServer(cfg Config) *Server {
 		cfg.FPS = 15
 	}
 	s := &Server{
-		host:        cfg.Host,
-		port:        cfg.Port,
-		fps:         cfg.FPS,
-		gatewayOnly: cfg.GatewayOnly,
-		logger:      &stdLogger{l: log.New(os.Stderr, "[h264] ", log.LstdFlags)},
+		host:             cfg.Host,
+		port:             cfg.Port,
+		fps:              cfg.FPS,
+		gatewayOnly:      cfg.GatewayOnly,
+		permissionSource: cfg.PermissionSource,
+		logger:           &stdLogger{l: log.New(os.Stderr, "[h264] ", log.LstdFlags)},
 	}
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,

@@ -151,7 +151,7 @@ def step_label(argv):
             return 'windows verification'
         if tool == 'git':
             rest = argv[1:]
-            if rest[:1] == ['-c']:
+            while rest[:1] in (['-c'], ['-C']):
                 rest = rest[2:]
             if rest[0] in GIT_STEPS:
                 return f'git {rest[0]}'
@@ -265,10 +265,11 @@ def release_branch(tag):
 
 # A release branch is the trust anchor of its release: every stage runs that
 # branch's own scripts. Refuse to proceed unless a ruleset makes the branch
-# creatable only by admins, undeletable, not force-pushable, PR-only and gated
-# by Build + Test. The ruleset itself (an admin setting) is the real control;
-# this check, run from the branch's own code, is only a tripwire against
-# misconfiguration. The main-side release-draft.yml step repeats it with code
+# creatable only by admins, undeletable, not force-pushable, PR-only with at
+# least one approving review, and gated by Build + Test. The ruleset itself (an
+# admin setting) is the real control; this check, run from the branch's own
+# code, is only a tripwire against misconfiguration. The main-side
+# release-draft.yml step repeats the rule-type and Build + Test checks with code
 # the branch cannot change.
 REQUIRED_RULES = (
     'creation',
@@ -289,6 +290,13 @@ def check_release_rules(rules):
             f'release branch is not protected: missing {needed} rule; '
             'ask an admin to add the release/** ruleset',
         )
+    # The release branch is the code the offline-key signer runs, so a pull
+    # request rule that admits a merge without review does not protect it.
+    # Several rulesets may apply; one rule that requires a review suffices.
+    require(
+        any(pull_request_approvals(r) >= 1 for r in rules if r.get('type') == 'pull_request'),
+        'release branch is not protected: the pull_request rule requires no approving review',
+    )
     contexts = set()
     for rule in rules:
         if rule.get('type') != 'required_status_checks':
@@ -302,6 +310,17 @@ def check_release_rules(rules):
         'Build + Test' in contexts,
         'release branch is not protected: Build + Test is not a required check',
     )
+
+
+def pull_request_approvals(rule):
+    parameters = rule.get('parameters')
+    count = (
+        parameters.get('required_approving_review_count')
+        if isinstance(parameters, dict)
+        else None
+    )
+    # bool is an int subclass, and a JSON true is not a review count.
+    return count if isinstance(count, int) and not isinstance(count, bool) else 0
 
 
 def require_release_ruleset(runner, branch):
@@ -1535,6 +1554,9 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
             print('WINDOWS_STAGE_SHA256=' + digest(directory / WINDOWS_RECEIPT))
             return
         if notarize:
+            # Refuse before any Apple notary submission when the receipt
+            # could not be attested afterwards.
+            check_attestation_key(runner)
             metadata = notary.notarize_release_assets(runner, directory, tag, notary_profile)
             record = {'version': APPLE_RECEIPT_VERSION, 'tag': tag, 'commit': source, 'release_id': release['id'],
                       'original_digests': originals, **metadata}
@@ -1551,6 +1573,7 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
                  '--tag', tag, '--release-id', str(release['id']),
                  '--commit', source, '--receipt', str(directory / APPLE_RECEIPT),
                  '--out', str(directory / APPLE_ATTESTATION)],
+                env=local_go_env(),
                 timeout=120,
             )
             replace_notarized_assets(runner, release, initial, directory, tag)
@@ -1705,6 +1728,20 @@ def stage_a_lock(path=None):
         os.close(descriptor)
 
 
+def local_go_env():
+    """Run Go with the installed toolchain only, never a downloaded one."""
+    return {**os.environ, 'GOTOOLCHAIN': 'local'}
+
+
+def check_attestation_key(runner):
+    """Require a usable stage A attestation private key; prints only a key id."""
+    try:
+        runner.run(['go', 'run', './scripts/releasesign', 'check-attest-key'],
+                   env=local_go_env(), timeout=120)
+    except Refused:
+        raise Refused('stage A attestation private key is unavailable or invalid') from None
+
+
 def stage_a_lock_path():
     return pathlib.Path('/tmp') / f'citadel-stage-a-{os.getuid()}.lock'
 
@@ -1765,8 +1802,7 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
                 require(match is not None, 'Go toolchain does not satisfy go.mod')
             if match:
                 required.append(tuple(int(part or 0) for part in match.groups()))
-        output = runner.run(['go', 'version'],
-                            env={**os.environ, 'GOTOOLCHAIN': 'local'}, timeout=15)
+        output = runner.run(['go', 'version'], env=local_go_env(), timeout=15)
         installed = re.fullmatch(r'go version go(\d+)\.(\d+)(?:\.(\d+))?\s+\S+\s*',
                                  output)
         require(installed is not None, 'Go toolchain does not satisfy go.mod')
@@ -1774,6 +1810,7 @@ def apple_preflight(runner, *, notary_profile='citadel-notary'):
         require(actual >= max(required), 'Go toolchain does not satisfy go.mod')
 
     checked(go_requirement, 'Go toolchain does not satisfy go.mod')
+    check_attestation_key(runner)
     print('Apple stage A preflight passed; no draft was changed.')
 
 

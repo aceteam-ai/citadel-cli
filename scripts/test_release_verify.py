@@ -49,10 +49,13 @@ def build_fixture(root):
         ''.join(f'{manifest[n]}  {n}\n' for n in draft.release_asset_names(TAG)), encoding='ascii')
     (assets / 'checksums.txt.sig').write_bytes(b'good')
     original = {n: '0' * 64 for n in draft.release_asset_names(TAG)}
-    apple = {'version': 2, 'tag': TAG, 'commit': 'c', 'release_id': RELEASE_ID,
+    apple = {'version': draft.APPLE_RECEIPT_VERSION, 'tag': TAG, 'commit': 'c',
+             'release_id': RELEASE_ID,
              'original_digests': original,
              'darwin': {arch: {'new_sha256': manifest[f'citadel_{TAG}_darwin_{arch}.tar.gz']}
-                        for arch in ('amd64', 'arm64')}}
+                        for arch in ('amd64', 'arm64')},
+             'dmg': {arch: {'new_sha256': manifest[f'citadel_{TAG}_darwin_{arch}.dmg']}
+                     for arch in ('amd64', 'arm64')}}
     windows = {'version': 3, 'tag': TAG, 'commit': 'c', 'release_id': RELEASE_ID,
                'original_digests': original,
                'windows': {n: {'new_sha256': manifest[n]} for n in draft.windows_asset_names(TAG)}}
@@ -185,6 +188,22 @@ class VerifyTest(unittest.TestCase):
         self.assertIn(f'stage receipt digest differs from checksums.txt: {name}', failures)
         self.assertIn(f'stage receipt digest differs from checksums.txt: citadel_{TAG}_darwin_arm64.tar.gz',
                       failures)
+
+    def test_apple_dmg_receipt_digests_must_match_manifest(self):
+        for arch in ('amd64', 'arm64'):
+            with self.subTest(arch=arch):
+                name = f'citadel_{TAG}_darwin_{arch}.dmg'
+                self.edit_json(f'assets/{draft.APPLE_RECEIPT}',
+                               lambda r: r['dmg'][arch].update(new_sha256='1' * 64))
+                self.assertIn(f'stage receipt digest differs from checksums.txt: {name}',
+                              self.run_checks())
+                self.edit_json(f'assets/{draft.APPLE_RECEIPT}',
+                               lambda r: r['dmg'][arch].update(new_sha256=self.manifest[name]))
+
+    def test_apple_dmg_receipt_must_be_complete(self):
+        self.edit_json(f'assets/{draft.APPLE_RECEIPT}',
+                       lambda r: r['dmg'].pop('arm64'))
+        self.assertIn(f'stage receipt is unreadable: {draft.APPLE_RECEIPT}', self.run_checks())
 
     def test_receipt_for_another_release_fails(self):
         self.edit_json(f'assets/{draft.APPLE_RECEIPT}', lambda r: r.update(release_id=1))

@@ -35,7 +35,11 @@ func defaultChildCommand(path string, lim Limits) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(exe, ChildArg, string(KindPDF), path, strconv.Itoa(lim.MaxTextBytes), strconv.Itoa(lim.MaxPages),
+	mode := string(KindPDF)
+	if lim.pageStats {
+		mode = childModePageStats
+	}
+	cmd := exec.Command(exe, ChildArg, mode, path, strconv.Itoa(lim.MaxTextBytes), strconv.Itoa(lim.MaxPages),
 		strconv.FormatInt(lim.Timeout.Milliseconds(), 10))
 	cmd.Env = childEnv()
 	return cmd, nil
@@ -59,6 +63,17 @@ func childEnv() []string {
 // extractPDFInChild runs the PDF parser in a child process bounded by the
 // deadline, an output cap and the child's own memory ceiling.
 func extractPDFInChild(parent context.Context, path string, lim Limits) (Result, error) {
+	data, err := runPDFChild(parent, path, lim, lim.MaxTextBytes+1) // header byte plus text
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{Text: string(data[1:]), Method: MethodPDFTextLayer, Truncated: data[0] == '1'}, nil
+}
+
+// runPDFChild starts one extraction child (text or page-stats mode, chosen by
+// lim) and returns its validated output: a '0' or '1' header byte followed by
+// the payload. outCap bounds what the child may write.
+func runPDFChild(parent context.Context, path string, lim Limits, outCap int) ([]byte, error) {
 	// Pdeathsig fires when the thread that started the child exits, so keep this
 	// goroutine on one thread until the child has been reaped.
 	runtime.LockOSThread()
@@ -67,7 +82,7 @@ func extractPDFInChild(parent context.Context, path string, lim Limits) (Result,
 	select {
 	case extractSem <- struct{}{}:
 	case <-parent.Done():
-		return Result{}, parent.Err()
+		return nil, parent.Err()
 	}
 	defer func() { <-extractSem }()
 
@@ -76,15 +91,15 @@ func extractPDFInChild(parent context.Context, path string, lim Limits) (Result,
 
 	cmd, err := childCommand(path, lim)
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	out := newCappedBuffer(lim.MaxTextBytes + 1) // header byte plus text
+	out := newCappedBuffer(outCap)
 	errb := newCappedBuffer(256)
 	cmd.Stdout, cmd.Stderr = out, errb
 	cmd.WaitDelay = 2 * time.Second
 	kill, release, err := startChild(cmd)
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	defer release()
 	childStarts.Add(1)
@@ -99,41 +114,41 @@ func extractPDFInChild(parent context.Context, path string, lim Limits) (Result,
 		kill()
 		<-waitCh
 		if parent.Err() != nil {
-			return Result{}, parent.Err()
+			return nil, parent.Err()
 		}
-		return Result{}, ErrTimeout
+		return nil, ErrTimeout
 	case <-out.overflow:
 		kill()
 		<-waitCh
-		return Result{}, fmt.Errorf("%w: output cap exceeded", ErrExtractorFailed)
+		return nil, fmt.Errorf("%w: output cap exceeded", ErrExtractorFailed)
 	}
 	if out.overflowed() {
-		return Result{}, fmt.Errorf("%w: output cap exceeded", ErrExtractorFailed)
+		return nil, fmt.Errorf("%w: output cap exceeded", ErrExtractorFailed)
 	}
 	if werr != nil {
 		var ee *exec.ExitError
 		if errors.As(werr, &ee) {
 			switch ee.ExitCode() {
 			case exitNoText:
-				return Result{}, ErrNoText
+				return nil, ErrNoText
 			case exitMalformed:
-				return Result{}, fmt.Errorf("%w: PDF: %s", ErrMalformed, printable(errb.Bytes()))
+				return nil, fmt.Errorf("%w: PDF: %s", ErrMalformed, printable(errb.Bytes()))
 			case exitMemory:
-				return Result{}, ErrMemoryCeiling
+				return nil, ErrMemoryCeiling
 			case exitTimeout:
-				return Result{}, ErrTimeout
+				return nil, ErrTimeout
 			}
 			// Signal deaths (exit code -1), a usage error, or any code we do not
 			// know: report what the child said, never remember it.
-			return Result{}, fmt.Errorf("%w: extractor %v: %s", ErrExtractorFailed, ee, printable(errb.Bytes()))
+			return nil, fmt.Errorf("%w: extractor %v: %s", ErrExtractorFailed, ee, printable(errb.Bytes()))
 		}
-		return Result{}, fmt.Errorf("%w: %v", ErrExtractorFailed, werr)
+		return nil, fmt.Errorf("%w: %v", ErrExtractorFailed, werr)
 	}
 	data := out.Bytes()
 	if len(data) == 0 || (data[0] != '0' && data[0] != '1') {
-		return Result{}, fmt.Errorf("%w: unreadable extractor output", ErrExtractorFailed)
+		return nil, fmt.Errorf("%w: unreadable extractor output", ErrExtractorFailed)
 	}
-	return Result{Text: string(data[1:]), Method: MethodPDFTextLayer, Truncated: data[0] == '1'}, nil
+	return data, nil
 }
 
 // printable reduces untrusted child stderr to a short, ASCII-only diagnostic.

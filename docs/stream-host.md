@@ -59,9 +59,17 @@ platform sends a fabric node id, every definition is refused with
   Only rotation names of the allowlisted file (`auth.log.1`, `auth.log-<date>`)
   are candidates, because inode numbers are reused. A predecessor that was
   compressed, renamed otherwise or moved away is counted as
-  `rotated_while_stopped`. If the path itself is deleted and recreated while
-  stopped and the new file happens to get the old inode number, the host
-  resumes at the checkpointed offset.
+  `rotated_while_stopped`. A checkpoint also records a hash of the file's first
+  bytes (up to 4 KiB), and a file that reuses the inode number with different
+  contents is read from the start and counted as `rotated_while_stopped`. A
+  checkpoint taken on an empty file has no such anchor; it resumes from byte
+  zero with no gap.
+- **Upgrading from a build without the anchor.** A checkpoint written before
+  the prefix anchor existed cannot be verified. On the first restart after the
+  upgrade the current file is read again from the start, so alerts on lines
+  already seen may repeat once, and lines left unread in a rotated predecessor
+  are counted as `rotated_while_stopped` and not read. Later restarts are not
+  affected.
 - **First start** begins at the end of an existing file (`started_at_eof`); a
   file that appears later is read from the start. The starting position is
   checkpointed at once, so lines written before the first restart are not

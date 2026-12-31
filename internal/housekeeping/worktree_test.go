@@ -105,8 +105,10 @@ func TestInspectWorktreeRefusesUntrustedRoots(t *testing.T) {
 	}
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(base, link); err == nil {
-		if _, err := InspectWorktree(context.Background(), link); err != ErrWorktreeInspect {
-			t.Fatalf("symlink root: got %v", err)
+		for _, path := range []string{link, link + string(os.PathSeparator), link + string(os.PathSeparator) + "."} {
+			if _, err := InspectWorktree(context.Background(), path); err != ErrWorktreeInspect {
+				t.Fatalf("symlink root %q: got %v", path, err)
+			}
 		}
 	}
 }

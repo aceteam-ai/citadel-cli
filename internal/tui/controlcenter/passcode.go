@@ -43,40 +43,32 @@ func validatePasscodeInput(pin, confirm string) error {
 }
 
 // setNodePasscode hashes and persists pin as the node's passcode via the
-// PermissionsCallbacks Load/Save pair (the same permissions.yaml the CLI's
+// PermissionsCallbacks Load/SavePasscode pair (the same permissions.yaml the CLI's
 // 'citadel passcode set' and an APPLY_DEVICE_CONFIG push write). Returns the
 // updated permissions so callers can report follow-on state (e.g. whether any
 // sensitive surface is actually enabled) without a second load. Never logs or
 // otherwise persists pin itself; only the bcrypt hash is written to disk.
 func (cc *ControlCenter) setNodePasscode(pin string) (*config.Permissions, error) {
-	if cc.permissions.Load == nil || cc.permissions.Save == nil {
+	if cc.permissions.Load == nil || cc.permissions.SavePasscode == nil {
 		return nil, fmt.Errorf("permissions not configured")
 	}
 	perms := cc.permissions.Load()
 	if err := perms.SetPasscode(pin); err != nil {
 		return nil, fmt.Errorf("set passcode: %w", err)
 	}
-	if err := cc.permissions.Save(perms); err != nil {
-		return nil, fmt.Errorf("save permissions: %w", err)
-	}
-	return perms, nil
+	return cc.permissions.SavePasscode(perms.PasscodeHash)
 }
 
 // clearNodePasscode removes the node passcode via the PermissionsCallbacks
-// Load/Save pair. Clearing re-locks every enabled sensitive surface
+// Load/SavePasscode pair. Clearing re-locks every enabled sensitive surface
 // (Console/Desktop/Files/Shell): config.Permissions.VerifyPasscode fails
 // CLOSED with no hash stored, so an enabled-but-ungated surface is never a
 // possible state.
 func (cc *ControlCenter) clearNodePasscode() (*config.Permissions, error) {
-	if cc.permissions.Load == nil || cc.permissions.Save == nil {
+	if cc.permissions.Load == nil || cc.permissions.SavePasscode == nil {
 		return nil, fmt.Errorf("permissions not configured")
 	}
-	perms := cc.permissions.Load()
-	_ = perms.SetPasscode("") // empty pin only clears; SetPasscode never errors on this path
-	if err := cc.permissions.Save(perms); err != nil {
-		return nil, fmt.Errorf("save permissions: %w", err)
-	}
-	return perms, nil
+	return cc.permissions.SavePasscode("")
 }
 
 // showPasscodeModal shows the current node-passcode status and offers to set,
@@ -84,7 +76,7 @@ func (cc *ControlCenter) clearNodePasscode() (*config.Permissions, error) {
 // place that shows the "enabled but no node passcode is set" warning) via the
 // P hotkey, so the surface that flags the problem can also fix it.
 func (cc *ControlCenter) showPasscodeModal() {
-	if cc.permissions.Load == nil || cc.permissions.Save == nil {
+	if cc.permissions.Load == nil || cc.permissions.SavePasscode == nil {
 		cc.AddActivity("warning", "Permissions not configured")
 		return
 	}
@@ -102,7 +94,7 @@ func (cc *ControlCenter) showPasscodeModal() {
 		buttons = append(buttons, "Rotate", "Clear")
 	} else {
 		statusLine = "[red::b]Not set[-:-:-]"
-		body = "No node passcode is set. Console, Desktop, Files, and Shell fail\n" +
+		body = "No node passcode is set. Console, Desktop, Browser, Files, and Shell fail\n" +
 			"CLOSED (access denied) even when enabled, until you set one here."
 		buttons = append(buttons, "Set")
 	}
@@ -217,8 +209,8 @@ func (cc *ControlCenter) showPasscodeInputModal(rotate bool) {
 			verb = "updated"
 		}
 		cc.AddActivity("success", fmt.Sprintf("Node passcode %s.", verb))
-		if !(perms.Console || perms.Desktop || perms.Files || perms.Shell) {
-			cc.AddActivity("info", "Console, Desktop, Files, and Shell are all currently disabled, so this passcode has nothing to gate yet.")
+		if !(perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell) {
+			cc.AddActivity("info", "Console, Desktop, Browser, Files, and Shell are all currently disabled, so this passcode has nothing to gate yet.")
 		}
 	}
 
@@ -266,7 +258,7 @@ func (cc *ControlCenter) showPasscodeClearConfirmModal() {
 
 	modal := tview.NewModal().
 		SetText("[red::b]Clear node passcode?[-:-:-]\n\n" +
-			"Console, Desktop, Files, and Shell (if enabled) will fail\n" +
+			"Console, Desktop, Browser, Files, and Shell (if enabled) will fail\n" +
 			"closed immediately (no worker restart needed) until a new\n" +
 			"passcode is set.\n\nAre you sure?").
 		AddButtons([]string{"Cancel", "Clear"}).
@@ -298,7 +290,7 @@ func (cc *ControlCenter) showPasscodeClearConfirmModal() {
 // VerifyPasscode exactly like Console/Desktop/Files, so the warned set must
 // match the actually-gated set.
 func passcodeClearNeedsWarning(perms *config.Permissions) bool {
-	return perms.Console || perms.Desktop || perms.Files || perms.Shell
+	return perms.Console || perms.Desktop || perms.Browser || perms.Files || perms.Shell
 }
 
 // builtinServicesActionDesc renders the Actions-panel description for the
@@ -338,7 +330,7 @@ func (cc *ControlCenter) doClearNodePasscode() {
 	}
 	cc.AddActivity("success", "Node passcode cleared.")
 	if passcodeClearNeedsWarning(perms) {
-		cc.AddActivity("warning", "Console, Desktop, Files, and/or Shell are enabled; they now fail closed (access denied) until a new passcode is set.")
+		cc.AddActivity("warning", "Console, Desktop, Browser, Files, and/or Shell are enabled; they now fail closed (access denied) until a new passcode is set.")
 	}
 	cc.updatePaneFocus()
 }
