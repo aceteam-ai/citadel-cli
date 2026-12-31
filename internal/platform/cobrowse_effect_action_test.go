@@ -34,6 +34,9 @@ func TestEffectGuardRefusesHostWithoutExternalProtocolProof(t *testing.T) {
 	if _, err := m.StartSessionWithDownloadDeny("https://example.com", nil, sites, 0, 0); !errors.Is(err, ErrExternalProtocolProofRequired) || !errors.Is(err, ErrSessionNotLaunched) {
 		t.Fatalf("unproven download-deny start = %v", err)
 	}
+	if _, err := m.StartSessionWithEffectStandby("https://example.com", nil, false, 0, 0); !errors.Is(err, ErrExternalProtocolProofRequired) || !errors.Is(err, ErrSessionNotLaunched) {
+		t.Fatalf("unproven standby start = %v", err)
+	}
 	if f.n != 0 {
 		t.Fatalf("unproven host launched %d browsers", f.n)
 	}

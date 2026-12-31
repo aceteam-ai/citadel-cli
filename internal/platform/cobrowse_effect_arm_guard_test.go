@@ -16,6 +16,9 @@ import (
 // An arm that fails, at the traffic hold or at the watcher, closes the proxy
 // and ends the session.
 func TestArmEffectGuardFailureEndsTheSession(t *testing.T) {
+	previousProof := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previousProof })
 	for _, tc := range []struct {
 		name  string
 		stall bool
@@ -43,6 +46,9 @@ func TestArmEffectGuardFailureEndsTheSession(t *testing.T) {
 			m.mu.Unlock()
 			s.mu.Lock()
 			s.effectProxy = proxy
+			s.effectStandby = true
+			s.downloadDeny = true
+			s.quietLaunch = true
 			// The watcher refuses a browser it cannot identify.
 			s.proc.browserID = ""
 			s.mu.Unlock()
@@ -94,5 +100,53 @@ func TestArmEffectGuardFailureEndsTheSession(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 		})
+	}
+}
+
+func TestArmEffectGuardRequiresProvenStandbyLaunch(t *testing.T) {
+	previousProof := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previousProof })
+	e := newEgressEnv(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 2)
+	m.SetEgressRequired(func() bool { return true })
+	t.Cleanup(func() { _ = m.StopAll() })
+	st, err := m.StartSessionWithEffectStandby("", nil, false, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lo := e.last(); !lo.DownloadDeny || !lo.Quiet {
+		t.Fatalf("standby launch flags: download deny=%v quiet=%v", lo.DownloadDeny, lo.Quiet)
+	}
+	externalProtocolLaunchProven = func() bool { return false }
+	if _, err := m.ArmEffectGuard(st.ID, "approved-grant", map[string]struct{}{"https://example.com": {}}); !errors.Is(err, ErrExternalProtocolProofRequired) {
+		t.Fatalf("unproven standby arm = %v", err)
+	}
+	externalProtocolLaunchProven = func() bool { return true }
+	m.mu.Lock()
+	s := m.sessions[st.ID]
+	m.mu.Unlock()
+	for _, tc := range []struct {
+		name        string
+		deny, quiet bool
+	}{{"downloads allowed", false, true}, {"background networking allowed", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.mu.Lock()
+			s.downloadDeny, s.quietLaunch = tc.deny, tc.quiet
+			s.mu.Unlock()
+			if _, err := m.ArmEffectGuard(st.ID, "approved-grant", map[string]struct{}{"https://example.com": {}}); !errors.Is(err, ErrEffectArmUnavailable) {
+				t.Fatalf("arm without launch controls = %v", err)
+			}
+		})
+	}
+	s.mu.Lock()
+	s.downloadDeny, s.quietLaunch = true, true
+	s.mu.Unlock()
+	public, err := m.StartSessionWithDownloadDeny("", nil, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ArmEffectGuard(public.ID, "approved-grant", map[string]struct{}{"https://example.com": {}}); !errors.Is(err, ErrEffectArmUnavailable) {
+		t.Fatalf("non-standby arm = %v", err)
 	}
 }

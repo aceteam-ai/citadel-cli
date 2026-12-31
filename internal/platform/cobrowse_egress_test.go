@@ -801,16 +801,17 @@ func TestEgressPersistentProfileCannotRestoreTabs(t *testing.T) {
 	}
 }
 
-// TestStandbyRestoresTabsOnlyWithoutOtherPolicy: a standby session keeps its
-// saved tabs only when standby is the sole reason for its guard. With
-// download deny or a public-only node, a restored tab could load too early.
-func TestStandbyRestoresTabsOnlyWithoutOtherPolicy(t *testing.T) {
+// TestStandbyClearsRestoredTabsBeforeDownloadPolicy checks that a saved tab
+// cannot load before the standby browser's download policy is armed.
+func TestStandbyClearsRestoredTabsBeforeDownloadPolicy(t *testing.T) {
+	previousProof := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previousProof })
 	for _, tc := range []struct {
 		name                     string
 		publicOnly, downloadDeny bool
-		keepTabs                 bool
 	}{
-		{name: "standby only", keepTabs: true},
+		{name: "standby only"},
 		{name: "download deny", downloadDeny: true},
 		{name: "public only", publicOnly: true},
 		{name: "both", publicOnly: true, downloadDeny: true},
@@ -835,8 +836,8 @@ func TestStandbyRestoresTabsOnlyWithoutOtherPolicy(t *testing.T) {
 				t.Fatal("cookies removed")
 			}
 			for _, p := range []string{"Default/Sessions", "Default/Current Tabs", "Default/Last Session", "Profile 1/Sessions"} {
-				if seen[p] != tc.keepTabs {
-					t.Errorf("%s present=%v at launch, want %v", p, seen[p], tc.keepTabs)
+				if seen[p] {
+					t.Errorf("%s restored before launch policy", p)
 				}
 			}
 		})
