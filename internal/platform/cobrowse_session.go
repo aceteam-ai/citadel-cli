@@ -452,6 +452,11 @@ type cobrowseSession struct {
 	// explicitHandoff blocks agent actions and enables viewer input until
 	// resume, even if the viewer temporarily disconnects.
 	explicitHandoff bool
+	// recordingDriver is revoked under mu on handoff or any viewer input.
+	recordingDriver *RecordingDriverLease
+	// recordingClosed stays set once teardown begins, including a recovery stop
+	// whose process or profile cleanup needs a later retry.
+	recordingClosed bool
 	// persistent marks a session launched with an encrypted profile. A
 	// re-adopted one has lost its unlocked key, so teardown cannot re-seal it.
 	persistent bool
@@ -1240,6 +1245,11 @@ func (m *CobrowseSessionManager) Stop(id string) error {
 	}
 	m.mu.Lock()
 	s, ok := m.sessions[id]
+	if ok {
+		s.mu.Lock()
+		s.closeRecordingDriverLocked()
+		s.mu.Unlock()
+	}
 	delete(m.sessions, id)
 	m.mu.Unlock()
 	if !ok {
@@ -1275,6 +1285,7 @@ func (s *cobrowseSession) teardown() error {
 	s.teardownMu.Lock()
 	defer s.teardownMu.Unlock()
 	s.mu.Lock()
+	s.closeRecordingDriverLocked()
 	proc := s.proc
 	s.proc = nil
 	effectWatcher := s.effectWatcher

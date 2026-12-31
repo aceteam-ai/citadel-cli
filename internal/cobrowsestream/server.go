@@ -44,6 +44,12 @@ type Session interface {
 	ViewerHasControl(id string) bool
 }
 
+// RecordingInputSession is an optional fail-closed pause hook for any parsed
+// viewer input, including input from an observing viewer.
+type RecordingInputSession interface {
+	PauseRecordingForInput(id string)
+}
+
 // SessionActivity is an optional Session extension reporting when the agent
 // last ran an action on a session (citadel-cli#1631). The stream writer treats
 // the session as ACTIVE for agentActionWindow after that moment, so agent-driven

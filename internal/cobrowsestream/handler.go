@@ -262,6 +262,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 					if !s.withViewer(vc, func() {}) {
 						return
 					}
+					if recorder, ok := s.session.(RecordingInputSession); ok {
+						recorder.PauseRecordingForInput(id)
+					}
 					// Any recognized input marks the viewer ACTIVE for the pacing
 					// window, whether or not it has control (observing counts).
 					lastViewerInput.Store(time.Now().UnixNano())

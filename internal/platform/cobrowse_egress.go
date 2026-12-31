@@ -331,6 +331,11 @@ func (m *CobrowseSessionManager) stopUnguarded(id string) bool {
 	}
 	m.mu.Lock()
 	s, ok := m.sessions[id]
+	if ok {
+		s.mu.Lock()
+		s.closeRecordingDriverLocked()
+		s.mu.Unlock()
+	}
 	delete(m.sessions, id)
 	m.mu.Unlock()
 	if !ok {

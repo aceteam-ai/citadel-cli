@@ -41,6 +41,10 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	if err := ctx.Err(); err != nil {
+		cancel()
+		return nil, fmt.Errorf("recording driver revoked: %w", err)
+	}
 	source := &FrameCapture{recorder: recorder, allowedOrigin: allowedOrigin, cancel: cancel, done: make(chan struct{})}
 	frameFailure := make(chan error, 1)
 	cdp, err := dialCDPURL(targetURL, func(frame screencastFrame) {
@@ -52,6 +56,12 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		return nil, fmt.Errorf("attach recorder CDP: %w", err)
 	}
 	source.cdp = cdp
+	if err := ctx.Err(); err != nil {
+		source.detach()
+		cancel()
+		cdp.Close()
+		return nil, fmt.Errorf("recording driver revoked: %w", err)
+	}
 	cdp.setRecorderOriginGuard(source.onNavigation, source.captureAllowed)
 	// Subscribe to navigation commits before the first origin read. Otherwise a
 	// fast off-origin bounce can complete between the read and Page.enable.
@@ -70,11 +80,24 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 		cdp.Close()
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		source.detach()
+		cancel()
+		cdp.Close()
+		return nil, fmt.Errorf("recording driver revoked: %w", err)
+	}
 	if err := cdp.startScreencast(70, 1280, 720, 1); err != nil {
 		source.detach()
 		cancel()
 		cdp.Close()
 		return nil, fmt.Errorf("start recorder screencast: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		source.detach()
+		cancel()
+		cdp.stopScreencast()
+		cdp.Close()
+		return nil, fmt.Errorf("recording driver revoked: %w", err)
 	}
 	if err := source.checkGate(ctx); err != nil {
 		source.detach()
@@ -90,11 +113,17 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 // onVerifiedFrame checks the live recording gate before the frame can enter
 // holdback. The ticker alone cannot guard frames while Flush is blocked.
 func (s *FrameCapture) onVerifiedFrame(ctx context.Context, frame screencastFrame, frameFailure chan<- error) {
+	if ctx.Err() != nil {
+		return
+	}
 	if err := s.checkGate(ctx); err != nil {
 		select {
 		case frameFailure <- err:
 		default:
 		}
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	s.accept(frame, frameFailure)
@@ -186,6 +215,10 @@ func (s *FrameCapture) run(ctx context.Context, frameFailure <-chan error) {
 			s.fail(err, sourceFailureReason(err))
 			return
 		case now := <-ticker.C:
+			if ctx.Err() != nil {
+				s.fail(nil, "capture_stopped")
+				return
+			}
 			if err := s.checkGate(ctx); err != nil {
 				s.fail(err, sourceFailureReason(err))
 				return
