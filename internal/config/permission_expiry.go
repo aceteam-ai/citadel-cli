@@ -45,7 +45,6 @@ func (p *Permissions) SetSurface(surface string, enabled bool, expiresAt *time.T
 		p.BrowserInherited = false
 	} else if surface == "desktop" {
 		if p.BrowserInherited {
-			p.Browser = enabled || p.SetupPosture != ""
 			if linkedDeadline {
 				delete(p.ExpiresAt, "browser")
 			}
@@ -63,6 +62,7 @@ func (p *Permissions) applyExpiries(now time.Time) {
 			*flag = false
 		}
 	}
+	p.syncInheritedBrowser()
 }
 
 var errPermissionLockBusy = errors.New("permission lock busy")
@@ -122,12 +122,22 @@ func RevertExpiredPermissions(dir string, now time.Time) error {
 		return err
 	}
 	var expired []string
+	browserWasEnabled := p.Browser
+	browserExpired := false
 	for surface, flag := range p.expiringSurfaces() {
 		if deadline, ok := p.ExpiresAt[surface]; ok && !now.Before(deadline) {
 			*flag = false
 			delete(p.ExpiresAt, surface)
 			expired = append(expired, surface)
+			if surface == "browser" {
+				browserExpired = true
+			}
 		}
+	}
+	p.syncInheritedBrowser()
+	if browserWasEnabled && !p.Browser && !browserExpired {
+		delete(p.ExpiresAt, "browser")
+		expired = append(expired, "browser")
 	}
 	if len(expired) == 0 {
 		return nil

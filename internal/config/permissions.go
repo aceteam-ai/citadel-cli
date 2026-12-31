@@ -219,7 +219,7 @@ func loadPermissionsRaw(configDir string) (*Permissions, error) {
 		return nil, fmt.Errorf("parse browser permission: %w", err)
 	}
 	if _, present := presence["browser"]; !present {
-		p.BrowserInherited = true
+		p.BrowserInherited = p.Desktop && p.SetupPosture == ""
 		p.Browser = p.Desktop || p.SetupPosture != ""
 	}
 	p.syncInheritedBrowser()
@@ -231,16 +231,12 @@ func (p *Permissions) syncInheritedBrowser() {
 		return
 	}
 	if p.SetupPosture != "" {
-		p.Browser = true
-		delete(p.ExpiresAt, "browser")
+		p.BrowserInherited = false
 		return
 	}
-	if !p.Desktop {
+	if !p.Desktop || !p.Browser {
 		p.Browser = false
-		delete(p.ExpiresAt, "browser")
-		return
-	}
-	if !p.Browser {
+		p.BrowserInherited = false
 		return
 	}
 	if _, present := p.ExpiresAt["browser"]; !present {

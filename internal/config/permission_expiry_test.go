@@ -182,8 +182,19 @@ func TestPermissionExpiryLegacyBrowserInheritsDesktopDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, err := LoadPermissionsStrict(dir)
-	if err != nil || p.Desktop || p.Browser {
+	if err != nil || p.Desktop || p.Browser || p.BrowserInherited {
 		t.Fatalf("expired legacy desktop grant became a browser grant: %+v %v", p, err)
+	}
+	if err := RevertExpiredPermissions(dir, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+		return p.SetSurface("desktop", true, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p := LoadPermissions(dir); p.Browser || p.BrowserInherited {
+		t.Fatalf("desktop renewal restored expired Browser grant: %+v", p)
 	}
 	// A separately supplied Browser deadline must never be extended by the
 	// Desktop compatibility fallback, including an already-expired deadline.
@@ -192,7 +203,7 @@ func TestPermissionExpiryLegacyBrowserInheritsDesktopDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, err = LoadPermissionsStrict(dir)
-	if err != nil || !p.Desktop || p.Browser {
+	if err != nil || !p.Desktop || p.Browser || p.BrowserInherited {
 		t.Fatalf("legacy fallback extended Browser expiry: %+v %v", p, err)
 	}
 	if _, err := UpdatePermissions(dir, func(p *Permissions) error {
@@ -203,6 +214,14 @@ func TestPermissionExpiryLegacyBrowserInheritsDesktopDeadline(t *testing.T) {
 	}
 	if p := LoadPermissions(dir); p.Browser {
 		t.Fatal("unrelated save resurrected expired Browser grant")
+	}
+	if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+		return p.SetSurface("desktop", true, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p := LoadPermissions(dir); p.Browser || p.BrowserInherited {
+		t.Fatalf("desktop renewal restored separately expired Browser grant: %+v", p)
 	}
 }
 
@@ -229,8 +248,16 @@ func TestLegacyDesktopDisableRevokesInheritedBrowserAcrossSaves(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if p := LoadPermissions(dir); p.Desktop || p.Browser {
+			if p := LoadPermissions(dir); p.Desktop || p.Browser || p.BrowserInherited {
 				t.Fatalf("desktop disable left inherited browser enabled: %+v", p)
+			}
+			if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+				return p.SetSurface("desktop", true, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if p := LoadPermissions(dir); !p.Desktop || p.Browser || p.BrowserInherited {
+				t.Fatalf("desktop-only enable restored inherited browser: %+v", p)
 			}
 			// An explicit Browser grant is independent of later Desktop changes.
 			if _, err := UpdatePermissions(dir, func(p *Permissions) error {
@@ -252,6 +279,53 @@ func TestLegacyDesktopDisableRevokesInheritedBrowserAcrossSaves(t *testing.T) {
 				t.Fatalf("explicit browser grant was not independent: %+v", p)
 			}
 		})
+	}
+}
+
+func TestLegacyBrowserWithoutDesktopDoesNotInheritFutureEnable(t *testing.T) {
+	for _, data := range []string{
+		"desktop: false\n",
+		"desktop: false\nbrowser: false\nbrowser_inherited: true\n",
+	} {
+		t.Run(strings.ReplaceAll(strings.TrimSpace(data), "\n", ","), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, permissionsFile), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := UpdatePermissions(dir, func(p *Permissions) error {
+				if p.Browser || p.BrowserInherited {
+					t.Fatalf("inactive legacy policy inherited Browser: %+v", p)
+				}
+				return p.SetSurface("desktop", true, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if p := LoadPermissions(dir); !p.Desktop || p.Browser || p.BrowserInherited {
+				t.Fatalf("desktop-only enable granted Browser: %+v", p)
+			}
+		})
+	}
+}
+
+func TestLegacySetupPostureBrowserSurvivesPostureDisable(t *testing.T) {
+	dir := t.TempDir()
+	data := "desktop: false\nsetup_posture: cobrowse_only\n"
+	if err := os.WriteFile(filepath.Join(dir, permissionsFile), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPermissionsStrict(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Browser || p.BrowserInherited {
+		t.Fatalf("setup posture Browser policy was not independent: %+v", p)
+	}
+	p.SetupPosture = ""
+	if err := SavePermissions(dir, p); err != nil {
+		t.Fatal(err)
+	}
+	if p := LoadPermissions(dir); !p.Browser || p.BrowserInherited {
+		t.Fatalf("posture disable revoked Browser: %+v", p)
 	}
 }
 
