@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
 )
 
@@ -414,6 +415,24 @@ func RequiredLimitControllers(contents ...[]byte) ([]string, error) {
 	return ordered, nil
 }
 
+// WithMemoryController returns controllers with "memory" added in the
+// cpu, memory, pids order RequiredLimitControllers uses. The start paths call
+// it when the manifest sets memory_limit (citadel-cli#2171), because the
+// template's conditional cap is not itself counted as a declared limit.
+func WithMemoryController(controllers []string) []string {
+	have := map[string]bool{"memory": true}
+	for _, c := range controllers {
+		have[c] = true
+	}
+	ordered := make([]string, 0, 3)
+	for _, controller := range []string{"cpu", "memory", "pids"} {
+		if have[controller] {
+			ordered = append(ordered, controller)
+		}
+	}
+	return ordered
+}
+
 // RequiredLimitControllersFromFiles is the filesystem adapter for
 // RequiredLimitControllers. Empty paths are ignored.
 func RequiredLimitControllersFromFiles(paths ...string) ([]string, error) {
@@ -438,7 +457,11 @@ func markServiceLimitControllers(svc map[string]any, required map[string]bool) {
 		}
 	}
 	for _, key := range []string{"mem_limit", "mem_reservation", "memswap_limit", "mem_swappiness"} {
-		if _, ok := svc[key]; ok {
+		// A Citadel memory-cap interpolation (citadel-cli#2171) resolves to 0,
+		// no limit, unless the manifest sets memory_limit; the start paths add
+		// the memory controller themselves in that case, so an uncapped engine
+		// does not need memory delegation it never uses.
+		if v, ok := svc[key]; ok && !services.IsConditionalMemoryLimit(v) {
 			required["memory"] = true
 		}
 	}

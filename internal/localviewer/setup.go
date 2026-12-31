@@ -95,7 +95,35 @@ func AppHostedSetupActive(ctx context.Context, stateDir string, client *http.Cli
 type SetupCheck struct {
 	Status string `json:"status"`
 	What   string `json:"what"`
+	// Detail is the doctor's raw text. It can name paths and this computer's
+	// account, so the page never renders it: only Copy report uses it.
 	Detail string `json:"detail"`
+	// Display is intentionally limited to safe Server copy supplied by the
+	// doctor. The page never renders Detail directly.
+	Display string `json:"display,omitempty"`
+	// ID names the kind of check and stays the same if What is reworded. Several
+	// lines can share one (each agent app's "harness" line).
+	ID string `json:"id"`
+	// Tone is how to show the check: "ok", "off", "note", "attention" (works,
+	// but the user should act) or "problem".
+	Tone string `json:"tone"`
+	// Reason is a code for a state the page has its own copy for, or empty.
+	Reason string `json:"reason,omitempty"`
+}
+
+// SetupConnection is this PC's saved AceTeam registration. It says nothing
+// about whether AceTeam can reach the PC now.
+type SetupConnection struct {
+	Registered bool   `json:"registered"`
+	NodeName   string `json:"node_name,omitempty"`
+	OrgName    string `json:"org_name,omitempty"`
+}
+
+// SetupWorker is the per-user background worker. Autostart is "on", "off",
+// "disabled_by_user", "elsewhere" (it starts another copy) or "unknown".
+type SetupWorker struct {
+	Running   bool   `json:"running"`
+	Autostart string `json:"autostart"`
 }
 
 // SetupApp is one agent app. State is "connected", "available" or "not_found".
@@ -137,7 +165,9 @@ type SetupConfig struct {
 	// Connect merges the entry into the named app's config. expectedPath is the
 	// file the page showed next to the button; Connect must refuse if the
 	// app's real path differs, so the click only consents to what was shown.
-	Connect func(name, expectedPath string) (SetupConnectResult, error)
+	// replace also overwrites a different existing Citadel entry; the route sets
+	// it only for a request that carries the second confirmation.
+	Connect func(name, expectedPath string, replace bool) (SetupConnectResult, error)
 	// Sessions lists the live sessions of the running co-browse owner.
 	Sessions func() ([]SetupSession, error)
 	// OpenViewer opens the owner's handoff viewer in the default browser.
@@ -146,6 +176,13 @@ type SetupConfig struct {
 	MaxSessions int
 	// GenericEntry is a copyable MCP entry for apps Citadel does not know.
 	GenericEntry string
+	// Version is this binary's version.
+	Version string
+	// Connection and Worker are read on every poll, so they must be cheap and
+	// change nothing. Worker returns nil when this PC has no per-user worker or
+	// its state is not known; the page then claims nothing about it.
+	Connection func() SetupConnection
+	Worker     func() *SetupWorker
 
 	// EnrollStart begins connecting this PC to AceTeam (citadel-cli#1867 C2).
 	// It must return at once; the enrollment runs in the background. Its
@@ -162,6 +199,12 @@ type SetupConfig struct {
 	// on sign-in autostart and starts the background worker
 	// (citadel-cli#1867 C5). Nil answers 404. Its error is fixed copy.
 	StartWorker func() (SetupActionResult, error)
+	// PauseWorker stops the per-user background worker and leaves sign-in
+	// autostart as it is; ResumeWorker starts it again without changing
+	// autostart (citadel-cli#2137). Set both or neither: nil hides the
+	// buttons and the routes answer 404. Their errors are fixed copy.
+	PauseWorker  func() (SetupActionResult, error)
+	ResumeWorker func() (SetupActionResult, error)
 	// Disconnect stops the background worker, removes autostart and logs this
 	// PC out of the AceTeam Network, reporting each step. Local mode keeps
 	// working and saved logins are never touched. Nil answers 404.
@@ -174,13 +217,26 @@ type SetupConfig struct {
 	// same owner-cookie, CSRF and confirmation checks as other setup actions.
 	UpdateState       func() SetupUpdateState
 	DisableAutoUpdate func() (SetupActionResult, error)
+	// EnableAutoUpdate turns the preference on; it must refuse a copy that
+	// cannot update itself. Nil answers 404.
+	EnableAutoUpdate func() (SetupActionResult, error)
+	// WorkerUpdateState and its actions control unattended worker binary
+	// updates separately from local signed release checks.
+	WorkerUpdateState       func() SetupUpdateState
+	DisableWorkerAutoUpdate func() (SetupActionResult, error)
+	EnableWorkerAutoUpdate  func() (SetupActionResult, error)
+	// Reveal shows a file or folder in the file manager. target is a name from
+	// a fixed list that Reveal resolves itself, never a path. Its error is fixed
+	// copy. Nil answers 404.
+	Reveal func(target string) error
 }
 
 // SetupUpdateState contains preference status only, never update paths or keys.
 type SetupUpdateState struct {
-	Available bool   `json:"available"`
-	Enabled   bool   `json:"enabled"`
-	Message   string `json:"message"`
+	Available       bool   `json:"available"`
+	Enabled         bool   `json:"enabled"`
+	Message         string `json:"message"`
+	UpdateAvailable string `json:"update_available,omitempty"`
 }
 
 // SetupStep is one step of a setup action and how it went. Status is "ok",
@@ -234,8 +290,16 @@ type setupState struct {
 	// EnrollAvailable shows the Connect to AceTeam section.
 	EnrollAvailable bool `json:"enroll_available"`
 	// DisconnectAvailable shows the Disconnect this PC button.
-	DisconnectAvailable bool              `json:"disconnect_available"`
-	AutoUpdate          *SetupUpdateState `json:"auto_update,omitempty"`
+	DisconnectAvailable bool `json:"disconnect_available"`
+	// WorkerControl shows the pause and resume buttons.
+	WorkerControl    bool              `json:"worker_control"`
+	AutoUpdate       *SetupUpdateState `json:"auto_update,omitempty"`
+	WorkerAutoUpdate *SetupUpdateState `json:"worker_auto_update,omitempty"`
+	Connection       *SetupConnection  `json:"connection,omitempty"`
+	Worker           *SetupWorker      `json:"worker,omitempty"`
+	Version          string            `json:"version,omitempty"`
+	// Host is "app" when the desktop app owns this server, else "browser".
+	Host string `json:"host"`
 }
 
 func (s *Server) setupRoutes(mux *http.ServeMux) {
@@ -248,9 +312,15 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/setup/enroll/cancel", s.withCookie(s.withCSRF(s.handleSetupEnrollCancel)))
 	mux.HandleFunc("GET /api/setup/enroll/qr", s.withCookie(s.withCSRF(s.handleSetupEnrollQR)))
 	mux.HandleFunc("POST /api/setup/worker/start", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.StartWorker }))))
+	mux.HandleFunc("POST /api/setup/worker/pause", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.PauseWorker }))))
+	mux.HandleFunc("POST /api/setup/worker/resume", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.ResumeWorker }))))
 	mux.HandleFunc("POST /api/setup/posture/retry", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.RetryPosture }))))
 	mux.HandleFunc("POST /api/setup/disconnect", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.Disconnect }))))
 	mux.HandleFunc("POST /api/setup/update/disable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.DisableAutoUpdate }))))
+	mux.HandleFunc("POST /api/setup/update/enable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.EnableAutoUpdate }))))
+	mux.HandleFunc("POST /api/setup/update/worker/disable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.DisableWorkerAutoUpdate }))))
+	mux.HandleFunc("POST /api/setup/update/worker/enable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.EnableWorkerAutoUpdate }))))
+	mux.HandleFunc("POST /api/setup/reveal", s.withCookie(s.withCSRF(s.handleSetupReveal)))
 }
 
 // handleSetupAction runs one multi-step action after a JSON confirmation. A
@@ -279,10 +349,24 @@ func (s *Server) handleSetupAction(pick func(*SetupConfig) func() (SetupActionRe
 
 func (s *Server) handleSetupState(w http.ResponseWriter, r *http.Request) {
 	c := s.cfg.Setup
-	st := setupState{MaxSessions: c.MaxSessions, GenericEntry: c.GenericEntry, Sessions: []SetupSession{}, EnrollAvailable: c.enrollAvailable(), DisconnectAvailable: c.Disconnect != nil}
+	st := setupState{MaxSessions: c.MaxSessions, GenericEntry: c.GenericEntry, Sessions: []SetupSession{}, EnrollAvailable: c.enrollAvailable(), DisconnectAvailable: c.Disconnect != nil, WorkerControl: c.PauseWorker != nil && c.ResumeWorker != nil, Version: c.Version, Host: "browser"}
+	if s.cfg.AppHosted {
+		st.Host = "app"
+	}
+	if c.Connection != nil {
+		conn := c.Connection()
+		st.Connection = &conn
+	}
+	if c.Worker != nil {
+		st.Worker = c.Worker()
+	}
 	if c.UpdateState != nil {
 		state := c.UpdateState()
 		st.AutoUpdate = &state
+	}
+	if c.WorkerUpdateState != nil {
+		state := c.WorkerUpdateState()
+		st.WorkerAutoUpdate = &state
 	}
 	if c.Doctor != nil {
 		st.Checks = c.Doctor(false)
@@ -320,19 +404,54 @@ func (s *Server) handleSetupConnect(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Confirm bool   `json:"confirm"`
 		Path    string `json:"path"`
+		// Replacing a different entry needs both: the choice, and the shown
+		// file named a second time by the replace dialog.
+		Replace        bool   `json:"replace"`
+		ConfirmReplace string `json:"confirm_replace"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || !body.Confirm || body.Path == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the click must confirm the file shown on the page"})
 		return
 	}
+	if body.Replace && body.ConfirmReplace != body.Path {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "replacing an entry needs the second confirmation"})
+		return
+	}
 	s.setupMu.Lock()
 	defer s.setupMu.Unlock()
-	res, err := s.cfg.Setup.Connect(r.PathValue("app"), body.Path)
+	res, err := s.cfg.Setup.Connect(r.PathValue("app"), body.Path, body.Replace)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handleSetupReveal shows one named file or folder in the file manager.
+func (s *Server) handleSetupReveal(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Setup.Reveal == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "this action is not available here"})
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "expected JSON"})
+		return
+	}
+	var body struct {
+		Confirm bool   `json:"confirm"`
+		Target  string `json:"target"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || !body.Confirm || body.Target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the click must confirm the action"})
+		return
+	}
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	if err := s.cfg.Setup.Reveal(body.Target); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (c *SetupConfig) enrollAvailable() bool {

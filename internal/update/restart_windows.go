@@ -5,13 +5,15 @@
 //
 // Windows does not support execve(2), and running executables are file-locked,
 // so the swap uses the rename workaround in atomicReplaceWindows. To pick up
-// the new binary we exit cleanly and let the supervisor relaunch us: Citadel is
-// installed as a Windows service (sc.exe) configured to restart, and the
-// service manager will start the new binary. If Citadel is run in the
-// foreground without a supervisor, the operator must restart it manually; we
-// log that expectation at the call site. Under the per-user supervisor
-// (`citadel work --background`) the restart exits with SupervisorRestartExitCode
-// and the supervisor relaunches the installed binary (SetSupervisedRestart).
+// the new binary the process exits and something relaunches it.
+// windowsRestartAction decides who:
+//   - as a Windows service (SetServiceControlManaged), exit with
+//     ServiceRestartExitCode without reporting a stop; the Service Control
+//     Manager runs the restart recovery action that install configures;
+//   - under the per-user supervisor (`citadel work --background`), exit with
+//     SupervisorRestartExitCode and the supervisor relaunches the installed
+//     binary (SetSupervisedRestart);
+//   - in the foreground, with nothing to relaunch it, spawn a detached copy.
 package update
 
 import (
@@ -19,21 +21,20 @@ import (
 	"os/exec"
 )
 
-// restartProcess relaunches the agent onto the new binary. It spawns a fresh
-// detached process from the (now-replaced) binary path with the same arguments
-// and then exits the current process. Under the Windows service manager the
-// service will be restarted regardless; the spawned process covers the
-// foreground case. On success this call does not return.
+// restartProcess relaunches the agent onto the new binary. On success this
+// call does not return.
 func restartProcess(reason string) error {
 	runBeforeRestart(reason)
-	if restartBySupervisor() {
-		// The per-user supervisor relaunches the installed binary itself.
+	switch windowsRestartAction(restartBySupervisor(), ServiceControlManaged()) {
+	case restartExitForService:
+		os.Exit(ServiceRestartExitCode)
+		return nil
+	case restartExitForSupervisor:
 		os.Exit(SupervisorRestartExitCode)
 		return nil
 	}
 	path, err := GetCurrentBinaryPath()
 	if err != nil {
-		// Fall back to a clean exit so a supervisor can relaunch us.
 		os.Exit(0)
 		return nil
 	}
@@ -44,13 +45,12 @@ func restartProcess(reason string) error {
 	cmd.Stderr = os.Stderr
 	cmd.Env = os.Environ()
 	if err := cmd.Start(); err != nil {
-		// Could not spawn; rely on the service manager to relaunch.
 		os.Exit(0)
 		return nil
 	}
 
-	// Detach and exit so the old image releases any locks; the new process (or
-	// service manager) continues on the updated binary.
+	// Detach and exit so the old image releases any locks; the new process
+	// continues on the updated binary.
 	_ = cmd.Process.Release()
 	os.Exit(0)
 	return nil // unreachable

@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const ModuleName = "ci-runner"
@@ -34,7 +35,18 @@ type Policy struct {
 	Image   string
 	Guards  string
 	Quirks  string
+	// Thermal is the enforced thermal guard (nil when the policy has none).
+	Thermal *ThermalGuard
+	// OwnerIdle is guards.owner_active.idle_minutes: how long the desktop's
+	// user must have been away before a slot may arm. Zero means the policy
+	// sets no idle guard, which a shared desktop refuses. It is enforced only
+	// on a shared desktop (ControllerConfig.SharedDesktop). The other guards
+	// in Guards are carried but not yet enforced.
+	OwnerIdle time.Duration
 }
+
+// MaxOwnerIdleMinutes bounds guards.owner_active.idle_minutes (one day).
+const MaxOwnerIdleMinutes = 24 * 60
 
 var (
 	poolRe  = regexp.MustCompile(`^arc-runner-[a-z0-9][a-z0-9-]{0,40}$`)
@@ -44,7 +56,8 @@ var (
 )
 
 // Strict wire types make new control-plane policy fields fail closed until
-// the node understands them. S1 carries guards but does not enforce them.
+// the node understands them. Only the thermal guard is enforced so far; the
+// other guards are carried but not acted on.
 type policyWire struct {
 	Role        string      `json:"role"`
 	Enabled     bool        `json:"enabled"`
@@ -139,6 +152,20 @@ func ParsePolicy(config map[string]string) (Policy, error) {
 		return Policy{}, fmt.Errorf("ci-runner policy: arc role needs pools")
 	}
 	p := Policy{Role: w.Role, Enabled: w.Enabled, Pools: w.Pools, MaxJobs: w.MaxJobs, Site: w.Site, Repos: w.Repos, Image: w.RunnerImage}
+	if w.Guards != nil && w.Guards.Thermal != nil {
+		t := w.Guards.Thermal
+		p.Thermal = &ThermalGuard{CPUMax: t.CPUMax, CPUResume: t.CPUResume, GPUMax: t.GPUMax, GPUResume: t.GPUResume, Required: t.Required}
+		if err := p.Thermal.validate(); err != nil {
+			return Policy{}, err
+		}
+	}
+	if w.Guards != nil && w.Guards.OwnerActive != nil {
+		m := w.Guards.OwnerActive.IdleMinutes
+		if m < 0 || m > MaxOwnerIdleMinutes {
+			return Policy{}, fmt.Errorf("ci-runner policy: invalid owner_active idle_minutes")
+		}
+		p.OwnerIdle = time.Duration(m) * time.Minute
+	}
 	var raw map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(config["policy"]), &raw)
 	p.Guards = string(raw["guards"])

@@ -90,6 +90,9 @@ type Status struct {
 	BucketCount int    `json:"bucket_count"`
 	BytesUsed   int64  `json:"bytes_used"`
 	AccessKey   string `json:"access_key"`
+	// Capacity is the filesystem holding the backing dir; nil when it could
+	// not be measured.
+	Capacity *Capacity `json:"capacity,omitempty"`
 }
 
 // Start launches the gateway container. It is idempotent: if the container is
@@ -188,6 +191,9 @@ func GetStatus() (*Status, error) {
 		if count, bytes, aerr := usage(dataDir); aerr == nil {
 			st.BucketCount = count
 			st.BytesUsed = bytes
+		}
+		if c, cerr := CapacityOf(dataDir); cerr == nil {
+			st.Capacity = &c
 		}
 	}
 

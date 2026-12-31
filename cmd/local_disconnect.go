@@ -275,6 +275,7 @@ func removeEnrollmentCredentials(configFile string) (bool, error) {
 		UserEmail:      str("user_email"),
 		UserName:       str("user_name"),
 		FabricNodeID:   str("fabric_node_id"),
+		OwnerUserID:    str("owner_user_id"),
 		RedisURL:       str("redis_url"),
 	}
 	if token.DeviceAPIToken == "" && token.RedisURL == "" {

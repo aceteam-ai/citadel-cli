@@ -14,6 +14,12 @@ func TerminalTransferRefusal(err error) (string, bool) {
 		return "", false
 	}
 	reason := refusal.transferRefusalReason()
+	// Every FILE_WRITE_CHUNK refusal is terminal: any chunk can be resent
+	// safely, so the sender decides, and must hear the reason right away.
+	var chunk *fileWriteChunkError
+	if errors.As(err, &chunk) {
+		return reason, true
+	}
 	if strings.HasPrefix(reason, "invalid_") {
 		return reason, true
 	}

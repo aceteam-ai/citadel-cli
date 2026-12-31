@@ -205,6 +205,22 @@ func (s *cobrowseSession) removeStagingDir() error {
 	return nil
 }
 
+// CanStageFile is a preflight for direct uploads. StageFile repeats its checks
+// under its own locks because a session may stop after this returns.
+func (m *CobrowseSessionManager) CanStageFile(id string) bool {
+	s, err := m.sessionForAction(id)
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	running := s.proc != nil
+	s.mu.Unlock()
+	s.stageMu.Lock()
+	open := !s.stageClosed
+	s.stageMu.Unlock()
+	return running && open
+}
+
 // StageFile writes data into the session's staging dir as name. It is
 // create-only (an existing name is refused, never overwritten) and never
 // follows a symlink at the leaf. It does not touch the browser, so it works
@@ -459,6 +475,12 @@ func (m *CobrowseSessionManager) SetFileInput(id, selector string, backendNodeID
 	if err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	s.mu.Lock()
+	guarded := s.effectWanted
+	s.mu.Unlock()
+	if guarded {
+		return CobrowseSessionStatus{}, ErrEffectGuardUnavailable
+	}
 	b, cancel := newActionBudget()
 	defer cancel()
 	p, err := s.pinActionCtx(b.op)
@@ -525,6 +547,10 @@ func (m *CobrowseSessionManager) SetFileInputApproved(id, stagedName string, app
 	}
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
+	if err := s.beginEffectAction("human"); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
+	defer s.endEffectAction()
 	if !s.tracking || !m.filesPermitted() || !approved.FilesAllowed() {
 		return CobrowseSessionStatus{}, ErrAttachFilesDisabled
 	}
@@ -584,7 +610,11 @@ func (m *CobrowseSessionManager) SetFileInputApproved(id, stagedName string, app
 				if err := checkChooserTree(r.conn, bound); err != nil {
 					return err
 				}
-				return check()
+				if err := check(); err != nil {
+					return err
+				}
+				s.noteEffectDispatch()
+				return nil
 			},
 		})
 		if err == nil {

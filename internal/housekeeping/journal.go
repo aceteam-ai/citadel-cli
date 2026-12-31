@@ -44,7 +44,8 @@ type CleanupRecord struct {
 // establish ownership and complete handle-free settlement. The journal alone,
 // an advisory plan, or a process lock never authorizes pruning.
 //
-// No production caller currently exists. The caller must supply an exclusively
+// RunNativePrune is the only production caller, and only for a tool-native
+// prune; whole-entry removal is not wired. The caller must supply an exclusively
 // owned, private journal root and keep it open until Close. Journal entries must
 // not be changed externally while a CleanupRun is held. Unknown/crashed runs
 // deliberately have no automatic recovery path.
@@ -134,7 +135,8 @@ func journalKind(kind string) bool {
 // marker. It must be called ONLY by the original trusted native executor after
 // every child has settled and it is safe to admit producers again. On failure
 // or uncertain settlement, call Close instead; the durable hold remains.
-// This is not exposed through stdin, CLI flags, platform jobs or a timer.
+// RunNativePrune settles only after the tool has exited successfully. It is
+// not exposed through stdin, platform jobs or a timer.
 func (run *CleanupRun) Settle(now time.Time, freedBytes uint64) error {
 	return run.settle(now, "completed", freedBytes, "")
 }

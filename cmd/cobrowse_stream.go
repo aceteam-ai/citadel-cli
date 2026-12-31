@@ -7,6 +7,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsestream"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/services"
 )
 
@@ -27,7 +28,7 @@ func startCobrowseStreamServer() *cobrowsestream.Server {
 	// decides whether to offer attach.
 	platform.GetCobrowseSessionManager().SetFilesAllowed(nodeFilesEnabled)
 	srv := cobrowsestream.NewServer(
-		cobrowsestream.Config{Port: services.CobrowseStreamPort},
+		cobrowsestream.Config{Port: services.CobrowseStreamPort, FilesAllowed: nodeFilesEnabled},
 		cobrowsestream.NewManagerSession(),
 	)
 
@@ -50,4 +51,15 @@ func startCobrowseStreamServer() *cobrowsestream.Server {
 		}
 	}()
 	return srv
+}
+
+// registerCobrowseStageControlRoute installs file staging on the coordinator
+// mTLS listener. No staging route is installed on the plaintext stream or
+// status listeners; without a control listener uploads remain unavailable.
+func registerCobrowseStageControlRoute(sink interface{ AddControlRouteRegistrar(status.RouteRegistrar) }) {
+	api := cobrowsestream.NewServer(
+		cobrowsestream.Config{FilesAllowed: nodeFilesEnabled},
+		cobrowsestream.NewManagerSession(),
+	)
+	sink.AddControlRouteRegistrar(api.RegisterStageFileControlRoute)
 }

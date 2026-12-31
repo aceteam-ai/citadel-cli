@@ -373,36 +373,63 @@ func TestHandleSSHAuthorizedKeysValidation(t *testing.T) {
 	})
 }
 
-func TestRequireVPNOrAuthNoValidator(t *testing.T) {
-	// Server without a token validator — only VPN origin should work
-	collector := NewCollector(CollectorConfig{NodeName: "test-node"})
-	srv := NewServer(ServerConfig{}, collector)
-
-	handler := srv.requireVPNOrAuth(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, "ok")
+// TestRouteRegistrarGateDoesNotTrustMeshOrigin pins citadel-cli#1318: the
+// middleware handed to a plaintext AddRouteRegistrar callback admits only a
+// verified mesh peer or a valid org token, never a bare mesh source.
+func TestRouteRegistrarGateDoesNotTrustMeshOrigin(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		Port:           8080,
+		OrgID:          "org-1",
+		TokenValidator: &mockTokenValidator{validToken: "valid-token"},
+		SelfMeshIPs:    agentSelfIPs,
+		PeerVerifier:   testPeerVerifier,
+	}, NewCollector(CollectorConfig{NodeName: "test-node"}))
+	called := 0
+	srv.AddRouteRegistrar(func(mux *http.ServeMux, auth func(http.HandlerFunc) http.HandlerFunc) {
+		mux.HandleFunc("/registrar-probe", auth(func(w http.ResponseWriter, _ *http.Request) {
+			called++
+			fmt.Fprint(w, "ok")
+		}))
 	})
+	mux := srv.buildMux()
 
-	t.Run("VPN origin accepted", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.RemoteAddr = "100.64.0.5:12345"
-		w := httptest.NewRecorder()
-		handler(w, req)
+	meshReq := func(remote string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/registrar-probe", nil)
+		r.RemoteAddr = remote
+		return withLocalAddr(r, agentMeshIP+":8080")
+	}
+	tokenReq := func(remote, token string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/registrar-probe", nil)
+		r.RemoteAddr = remote
+		r.Header.Set("Authorization", "Bearer "+token)
+		return r
+	}
+	forwarded := meshReq("100.64.0.5:12345")
+	forwarded.Header.Set("X-Forwarded-For", "203.0.113.7")
 
-		if w.Code != http.StatusOK {
-			t.Errorf("status = %d, want 200", w.Code)
-		}
-	})
-
-	t.Run("non-VPN rejected without validator", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.RemoteAddr = "192.168.1.1:12345"
-		req.Header.Set("Authorization", "Bearer some-token")
-		w := httptest.NewRecorder()
-		handler(w, req)
-
-		if w.Code != http.StatusUnauthorized {
-			t.Errorf("status = %d, want 401", w.Code)
-		}
-	})
+	cases := []struct {
+		name string
+		req  *http.Request
+		want int
+	}{
+		{"unverified mesh peer refused", meshReq("100.64.0.77:12345"), http.StatusForbidden},
+		{"forwarded mesh request refused", forwarded, http.StatusForbidden},
+		{"loopback refused", tokenReq("127.0.0.1:12345", "wrong"), http.StatusForbidden},
+		{"LAN with bad token refused", tokenReq("192.168.1.1:12345", "wrong"), http.StatusForbidden},
+		{"verified mesh peer admitted", meshReq("100.64.0.5:12345"), http.StatusOK},
+		{"valid org token admitted", tokenReq("192.168.1.1:12345", "valid-token"), http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := called
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, tc.req)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d", w.Code, tc.want)
+			}
+			if ran := called > before; ran != (tc.want == http.StatusOK) {
+				t.Fatalf("handler ran = %v, want %v", ran, tc.want == http.StatusOK)
+			}
+		})
+	}
 }

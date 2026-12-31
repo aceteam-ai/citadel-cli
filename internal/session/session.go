@@ -35,6 +35,14 @@ type DesktopInfo struct {
 	Screenshot bool `json:"screenshot" yaml:"screenshot"`           // screen capture
 	Input      bool `json:"input_injection" yaml:"input_injection"` // synthetic key/pointer events
 	Terminal   bool `json:"terminal" yaml:"terminal"`               // desktop-attached terminal (always available)
+
+	// Windows only: the active console session id (absent when none is
+	// attached), the user signed in there (empty at the sign-in screen or when
+	// it could not be read), and whether a per-user session helper for it is
+	// attached. Absent on other platforms.
+	ConsoleSession        *uint32 `json:"console_session,omitempty" yaml:"console_session,omitempty"`
+	ConsoleUser           string  `json:"console_user,omitempty" yaml:"console_user,omitempty"`
+	SessionHelperAttached *bool   `json:"session_helper_attached,omitempty" yaml:"session_helper_attached,omitempty"`
 }
 
 // DetectDesktop probes the current process for interactive desktop access. It
@@ -44,6 +52,9 @@ type DesktopInfo struct {
 func DetectDesktop() *DesktopInfo {
 	info := detectDesktop()
 	info.applyDerived()
+	if st, ok := probeConsole(); ok {
+		info.applyConsole(st)
+	}
 	return info
 }
 

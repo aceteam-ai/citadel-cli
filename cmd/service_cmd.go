@@ -160,23 +160,40 @@ func init() {
 
 	// Flags for install (shared between subcommand and alias).
 	for _, cmd := range []*cobra.Command{svcInstallCmd, installServiceCmd} {
-		cmd.Flags().BoolVar(&svcUserMode, "user", false, "Install as a user service (default on Linux/macOS)")
+		cmd.Flags().BoolVar(&svcUserMode, "user", false, "Install as a user service (default for non-root on Linux/macOS; refused as root)")
 		cmd.Flags().BoolVar(&svcSystemMode, "system", false, "Install as a system-wide service (requires root/admin)")
 		cmd.Flags().BoolVar(&svcForce, "force", false, "Install even if a competing citadel managed service is already active (adopts/overwrites; does not stop the existing unit)")
 	}
 }
 
-// resolveUserMode determines whether to install as a user or system service.
-// --system takes explicit precedence; --user is the default on Linux/macOS.
-func resolveUserMode() bool {
-	if svcSystemMode {
-		return false
+// resolveUserMode determines whether to install as a user or system service
+// for the current process. resolveUserModeFor owns the rule.
+func resolveUserMode() (bool, error) {
+	return resolveUserModeFor(svcSystemMode, svcUserMode, platform.IsWindows(), platform.IsRoot())
+}
+
+// resolveUserModeFor is the pure install-scope decision. --system always
+// wins. Root on Linux/macOS defaults to the system unit, matching the
+// enrollment path in init_service.go: root usually has no user manager over
+// sudo or a console login, so a user unit would be written and then fail at
+// `systemctl --user daemon-reload` (#1501). An explicit --user under root is
+// refused for the same reason. Otherwise --user is honored, and the default
+// is a user service on Linux/macOS and a system service on Windows.
+func resolveUserModeFor(system, user, isWindows, isRoot bool) (bool, error) {
+	if system {
+		return false, nil
 	}
-	if svcUserMode {
-		return true
+	if isRoot && !isWindows {
+		if user {
+			return false, fmt.Errorf("refusing --user as root: root has no per-user service manager here, so a user unit would be written and then fail to load\n" +
+				"  Install the system service instead:  citadel service install --system")
+		}
+		return false, nil
 	}
-	// Default: user mode on Linux/macOS, system on Windows.
-	return !platform.IsWindows()
+	if user {
+		return true, nil
+	}
+	return !isWindows, nil
 }
 
 // activeManagedUnitFn and newServiceManagerFn are indirections over
@@ -194,7 +211,11 @@ func runSvcInstall(_ *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	cfg.UserMode = resolveUserMode()
+	userMode, err := resolveUserMode()
+	if err != nil {
+		return err
+	}
+	cfg.UserMode = userMode
 
 	if !svcForce {
 		if unit, competing := competingManagedUnit(cfg, activeManagedUnitFn); competing {

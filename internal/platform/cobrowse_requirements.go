@@ -39,7 +39,7 @@ func CobrowseHostInfo() CobrowseHost {
 
 // cobrowseRequirementsFor is the per-OS requirement list. Each entry follows
 // that OS's runner: discovery order and display handling live in
-// findChromiumOnPath and resolveCobrowseDisplay (Linux), discoverMacBrowser
+// discoverLinuxBrowser and resolveCobrowseDisplay (Linux), discoverMacBrowser
 // (macOS) and the Windows discovery in cobrowse_runner_windows.go.
 func cobrowseRequirementsFor(goos string) []string {
 	switch goos {
@@ -56,7 +56,7 @@ func cobrowseRequirementsFor(goos string) []string {
 		}
 	default:
 		return []string{
-			"google-chrome, chromium, chromium-browser or chrome on PATH",
+			"Google Chrome stable (google-chrome-stable or google-chrome, preferred), or chromium, chromium-browser or chrome on PATH",
 			"Xvfb on PATH, unless " + EnvCobrowseDisplay + " names an X display",
 		}
 	}

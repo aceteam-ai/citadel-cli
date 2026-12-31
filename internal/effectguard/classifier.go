@@ -23,6 +23,7 @@ const (
 type RequestFacts struct {
 	Method        string
 	URL           string
+	ContentType   string
 	ResourceType  string
 	HasBody       bool
 	TopLevel      bool
@@ -65,7 +66,7 @@ func Classify(f RequestFacts) Decision {
 		return Refuse
 	}
 	switch f.ResourceType {
-	case "Ping", "CSPViolationReport", "Report":
+	case "Ping", "CSPViolationReport", "Report", "Prefetch":
 		return Refuse
 	}
 	method := strings.ToUpper(f.Method)

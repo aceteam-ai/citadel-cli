@@ -37,6 +37,10 @@ type FineTuneSpec struct {
 	Suffix      string             `json:"suffix"`
 	Parameters  FineTuneParameters `json:"hyperparameters"`
 	OutputDir   string             `json:"output_dir"`
+	// datasetURL is set when the payload names dataset_url. It is never
+	// serialized: a presigned URL carries a credential, and the training
+	// container only ever sees the staged file.
+	datasetURL string
 }
 
 func parseFineTune(job *Job, workspace, outputRoot string) (FineTuneSpec, error) {
@@ -56,8 +60,15 @@ func parseFineTune(job *Job, workspace, outputRoot string) (FineTuneSpec, error)
 	if spec.Method != "lora" && spec.Method != "qlora" && spec.Method != "full" {
 		return spec, fmt.Errorf("FINETUNE_START: unsupported method %q", spec.Method)
 	}
-	if _, hasURL := job.Payload["dataset_url"]; hasURL {
-		return spec, errors.New("FINETUNE_START: dataset_url is unsupported; dataset_node_path is required")
+	datasetURL, isURL, err := fineTuneDatasetSource(job.Payload)
+	if err != nil {
+		return spec, err
+	}
+	if isURL {
+		// Execute downloads it (finetune_dataset.go) once the job is admitted,
+		// before any GPU reservation, and sets DatasetPath to the staged file.
+		spec.datasetURL = datasetURL
+		return finishFineTuneSpec(job, spec, outputRoot)
 	}
 	path, _ := job.Payload["dataset_node_path"].(string)
 	if path == "" || filepath.IsAbs(path) || filepath.Clean(path) == "." || strings.HasPrefix(filepath.Clean(path), "..") {
@@ -80,6 +91,11 @@ func parseFineTune(job *Job, workspace, outputRoot string) (FineTuneSpec, error)
 		return spec, errors.New("FINETUNE_START: dataset must be a regular file")
 	}
 	spec.DatasetPath = resolved
+	return finishFineTuneSpec(job, spec, outputRoot)
+}
+
+// finishFineTuneSpec parses the fields shared by both dataset sources.
+func finishFineTuneSpec(job *Job, spec FineTuneSpec, outputRoot string) (FineTuneSpec, error) {
 	spec.Suffix, _ = job.Payload["suffix"].(string)
 	if spec.Suffix != "" && !fineTuneID.MatchString(spec.Suffix) {
 		return spec, errors.New("FINETUNE_START: invalid suffix")
@@ -133,10 +149,15 @@ type FineTuneConfig struct {
 	OutputRoot   string
 	SafetyDir    string
 	CacheDir     string
-	Image        string
-	Control      FineTuneControl
-	Reservation  FineTuneReservation
-	Run          func(context.Context, FineTuneSpec, func(map[string]any) error) error
+	// DatasetDir is where a dataset_url download is staged. Empty refuses
+	// dataset_url jobs. The staged file is removed when the job ends.
+	DatasetDir string
+	Image      string
+	// datasetFetcher overrides the production downloader in tests.
+	datasetFetcher *fineTuneDatasetFetcher
+	Control        FineTuneControl
+	Reservation    FineTuneReservation
+	Run            func(context.Context, FineTuneSpec, func(map[string]any) error) error
 }
 
 type FineTuneHandler struct {
@@ -265,7 +286,9 @@ func (h *FineTuneHandler) Execute(ctx context.Context, job *Job, stream StreamWr
 	}
 	node, _ := job.Payload["node_id"].(string)
 	datasetNode, _ := job.Payload["dataset_node_id"].(string)
-	if h.cfg.NodeID == "" || node != h.cfg.NodeID || datasetNode != node {
+	// A downloaded dataset has no source node; a node path must be pinned here.
+	datasetPinned := datasetNode == node || (spec.datasetURL != "" && datasetNode == "")
+	if h.cfg.NodeID == "" || node != h.cfg.NodeID || !datasetPinned {
 		return fail(errors.New("FINETUNE_START: dataset and job must be pinned to this node"))
 	}
 	if err := os.MkdirAll(spec.OutputDir, 0700); err != nil {
@@ -297,6 +320,38 @@ func (h *FineTuneHandler) Execute(ctx context.Context, job *Job, stream StreamWr
 		h.activeDone = nil
 		h.mu.Unlock()
 	}()
+	if spec.datasetURL != "" {
+		// Download while active (so demand can cancel it) but before the safety
+		// hold and GPU reservation: a slow download never holds VRAM.
+		if h.cfg.DatasetDir == "" {
+			return fail(errors.New("FINETUNE_START: dataset_url staging is not configured on this node"))
+		}
+		fetcher := h.cfg.datasetFetcher
+		if fetcher == nil {
+			fetcher = defaultFineTuneDatasetFetcher()
+		}
+		staged, fetchErr := fetcher.Fetch(trainCtx, spec.datasetURL, h.cfg.DatasetDir, job.ID)
+		if fetchErr != nil {
+			if trainCtx.Err() != nil {
+				h.mu.Lock()
+				demanded := h.demanded
+				h.mu.Unlock()
+				reason := "cancelled"
+				if demanded {
+					reason = "preempted by interactive or inference demand"
+				}
+				return h.cancelled(context.Background(), job.ID, stream, reason, false)
+			}
+			return fail(fetchErr)
+		}
+		defer os.Remove(staged)
+		spec.DatasetPath = staged
+		if cancelled, err := h.cfg.Control.Cancelled(trainCtx, job.ID); err != nil {
+			return fail(err)
+		} else if cancelled {
+			return h.cancelled(context.Background(), job.ID, stream, "cancelled", false)
+		}
+	}
 	if err := h.armSafetyHold(job.ID); err != nil {
 		return failCritical(fmt.Errorf("FINETUNE_START: cannot reserve durable safety hold: %w", err))
 	}

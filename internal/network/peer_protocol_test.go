@@ -39,6 +39,40 @@ func TestPeerInfoFromStatusProtocol(t *testing.T) {
 	}
 }
 
+// TestPeerInfoFromStatusExitNode pins that the exit-node fields come straight
+// from the mesh library: ExitNode means selected, ExitNodeOption means the peer
+// offers an approved exit route. Neither is invented, and both are omitted from
+// JSON when false.
+func TestPeerInfoFromStatusExitNode(t *testing.T) {
+	cases := []struct {
+		name             string
+		selected, option bool
+	}{
+		{"neither", false, false},
+		{"offered", false, true},
+		{"selected", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := peerInfoFromStatus(&ipnstate.PeerStatus{
+				HostName:       "peer-a",
+				ExitNode:       tc.selected,
+				ExitNodeOption: tc.option,
+			})
+			if info.ExitNode != tc.selected || info.ExitNodeOption != tc.option {
+				t.Fatalf("exit node fields = %v/%v, want %v/%v", info.ExitNode, info.ExitNodeOption, tc.selected, tc.option)
+			}
+			raw, err := jsonMarshal(info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if contains(raw, `"exit_node"`) != tc.selected || contains(raw, `"exit_node_option"`) != tc.option {
+				t.Fatalf("JSON = %s", raw)
+			}
+		})
+	}
+}
+
 func TestPeerInfoProtocolJSONOmittedWhenEmpty(t *testing.T) {
 	empty, err := jsonMarshal(PeerInfo{Hostname: "a"})
 	if err != nil {

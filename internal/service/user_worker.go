@@ -38,6 +38,11 @@ const (
 	// supervisor only. Naming the target means a request can never be lost to,
 	// or misapplied by, a supervisor that started in between.
 	SupervisorStopFilePrefix = "citadel-supervisor.stop."
+	// SupervisorRestartFilePrefix plus a supervisor PID asks that supervisor to
+	// restart its worker onto the binary now on disk (citadel-cli#1900). The
+	// supervisor deletes the file when it takes the request, which is how the
+	// requester sees that it was picked up.
+	SupervisorRestartFilePrefix = "citadel-supervisor.restart."
 )
 
 // SupervisorLockPath is the per-user supervisor's single-instance lock.
@@ -59,8 +64,24 @@ func SupervisorStopPath(nodeConfigDir string, pid int) string {
 // the lock, so such a file was left for an earlier process that had the same
 // PID. A request written since is kept and honoured.
 func RemoveStaleStopRequests(nodeConfigDir string, self int, before time.Time) {
-	matches, _ := filepath.Glob(filepath.Join(nodeConfigDir, SupervisorStopFilePrefix+"*"))
-	own := SupervisorStopPath(nodeConfigDir, self)
+	removeStaleRequests(nodeConfigDir, SupervisorStopFilePrefix, self, before)
+}
+
+// SupervisorRestartPath is the restart request for the supervisor with PID pid,
+// which `citadel update install --restart` writes and that supervisor polls for.
+func SupervisorRestartPath(nodeConfigDir string, pid int) string {
+	return filepath.Join(nodeConfigDir, SupervisorRestartFilePrefix+strconv.Itoa(pid))
+}
+
+// RemoveStaleRestartRequests is RemoveStaleStopRequests for restart requests,
+// with the same rule.
+func RemoveStaleRestartRequests(nodeConfigDir string, self int, before time.Time) {
+	removeStaleRequests(nodeConfigDir, SupervisorRestartFilePrefix, self, before)
+}
+
+func removeStaleRequests(nodeConfigDir, prefix string, self int, before time.Time) {
+	matches, _ := filepath.Glob(filepath.Join(nodeConfigDir, prefix+"*"))
+	own := filepath.Join(nodeConfigDir, prefix+strconv.Itoa(self))
 	for _, m := range matches {
 		if m == own {
 			if info, err := os.Stat(m); err != nil || !info.ModTime().Before(before) {

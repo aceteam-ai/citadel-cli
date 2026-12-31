@@ -1,9 +1,8 @@
 // Package pairingdisplay renders a platform-pushed node:exec pairing code on
 // this node's active console (citadel #659 P0; see docs/design-pairing-display.md
-// Part II §8-14), and, on POSIX platforms only, separately serves it back to
-// a local, authenticated `citadel pairing-code` pull command over a Unix
-// socket for the headless fleet (P1, design doc §9.2/§14 -- see socket.go's
-// package doc for why Windows does not get the pull-command socket at all).
+// Part II §8-14), and separately serves it to a local, authenticated
+// `citadel pairing-code` pull command over a Unix socket on POSIX or a
+// protected named pipe on Windows.
 // It is a leaf package: it imports neither internal/worker nor
 // internal/network, so it is fully testable with an injected fake Renderer
 // and no real console/VT access.
@@ -12,12 +11,9 @@
 //
 // The code passes through Manager.Show, is retained in memory only (never
 // disk), and leaves this package through at most two channels: a Renderer
-// call, and, on POSIX only, the pull-command socket (socket_posix.go) --
-// which is itself gated to 0600 (same UID / root only), a REAL
-// kernel-enforced boundary there. On Windows that socket is never opened at
-// all (socket_windows.go) precisely because os.Chmod provides no equivalent
-// guarantee on that platform -- see socket.go's package doc for the full
-// reasoning. The code is never logged, never written to disk (the crash
+// call and the pull-command endpoint. POSIX gates the Unix socket to mode
+// 0600; Windows uses a protected named pipe with a kernel-enforced DACL.
+// The code is never logged, never written to disk (the crash
 // marker carries a grant_request_id and a target device name, never the
 // code), and no exported method other than the socket's own request handler
 // ever returns it. See internal/worker/pairing_display.go's package doc for

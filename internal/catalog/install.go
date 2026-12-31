@@ -507,16 +507,6 @@ func copyFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0600)
 }
 
-// writeEnvFile writes key=value pairs to a file, one per line.
-func writeEnvFile(path string, values map[string]string) error {
-	var lines []string
-	for k, v := range values {
-		lines = append(lines, fmt.Sprintf("%s=%s", k, v))
-	}
-	content := strings.Join(lines, "\n") + "\n"
-	return os.WriteFile(path, []byte(content), 0600)
-}
-
 // portConflictError renders the install-time host-port conflict error, naming the
 // container that holds each port when the runtime can attribute it
 // (aceteam-ai/citadel-cli#1782). Ownership is judged against the node's

@@ -274,21 +274,24 @@ class NotaryTests(unittest.TestCase):
             self.assertTrue(record['codesign_notarization_verified'])
             self.assertNotIn('spctl_accepted', record)
 
-    def test_dedicated_keychain_binds_submission(self):
+    def test_dedicated_keychain_signs_and_notary_uses_default_search(self):
         with tempfile.TemporaryDirectory() as root:
             path = pathlib.Path(root) / f'citadel_{TAG}_darwin_arm64.tar.gz'
             self._archive(path, 'citadel', b'UNSIGNED')
             dedicated = str(pathlib.Path(root) / 'citadel-signing.keychain-db')
             runner = AppleCommands(keychain=dedicated)
             notary.notarize_archive(runner, path, 'citadel-notary', dedicated, 'A' * 40)
+            sign = next(call for call in runner.calls
+                        if call[:2] == ['codesign', '--force'])
+            self.assertEqual(sign[sign.index('--keychain') + 1], dedicated)
             submit = next(call for call in runner.calls
                           if call[:3] == ['xcrun', 'notarytool', 'submit'])
-            self.assertEqual(submit[submit.index('--keychain') + 1], dedicated)
+            self.assertNotIn('--keychain', submit)
 
-    def test_notary_keychain_args_bind_only_a_dedicated_keychain(self):
+    def test_notary_keychain_args_always_use_default_search(self):
         self.assertEqual(notary.notary_keychain_args('/u/Library/Keychains/login.keychain-db'), [])
         dedicated = '/u/Library/Keychains/citadel-signing.keychain-db'
-        self.assertEqual(notary.notary_keychain_args(dedicated), ['--keychain', dedicated])
+        self.assertEqual(notary.notary_keychain_args(dedicated), [])
 
     def test_cli_never_uses_app_assessment_even_when_it_would_reject(self):
         with tempfile.TemporaryDirectory() as root:
@@ -411,7 +414,7 @@ class NotaryTests(unittest.TestCase):
                 (directory / name).write_bytes(f'asset-{index}'.encode())
             release.rebuild_manifest(directory, TAG)
             lines = (directory / 'checksums.txt').read_text().splitlines()
-            self.assertEqual(len(lines), 8)
+            self.assertEqual(len(lines), len(names))
             for line, name in zip(lines, names):
                 self.assertEqual(
                     line, f'{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}'
@@ -443,19 +446,25 @@ class NotaryTests(unittest.TestCase):
                 (directory / f'citadel_{TAG}_darwin_{arch}.tar.gz').write_bytes(
                     f'notarized-{arch}'.encode()
                 )
+                (directory / f'citadel_{TAG}_darwin_{arch}.dmg').write_bytes(
+                    f'notarized-{arch}-dmg'.encode()
+                )
             release.rebuild_manifest(directory, TAG)
             (directory / release.APPLE_RECEIPT).write_bytes(b'stage A attestation')
             (directory / release.APPLE_ATTESTATION).write_bytes(b'synthetic signature')
             result = release.replace_notarized_assets(runner, original, initial, directory, TAG)
             deleted = [argv[4] for kind, argv in runner.calls if kind == 'run'
                        and argv[:4] == ['gh', 'api', '--method', 'DELETE']]
-            expected = [f'citadel_{TAG}_darwin_{arch}.tar.gz' for arch in ('amd64', 'arm64')]
+            expected = release.darwin_asset_names(TAG)
             self.assertEqual(
                 deleted,
                 [f'repos/{release.REPO}/releases/assets/{initial[name][0]}' for name in expected],
             )
             self.assertEqual(result['citadel_' + TAG + '_linux_amd64.tar.gz'],
                              initial['citadel_' + TAG + '_linux_amd64.tar.gz'])
+            for name in release.dmg_names(TAG):
+                self.assertEqual(result[name][2], 'sha256:' + hashlib.sha256(
+                    (directory / name).read_bytes()).hexdigest())
             self.assertEqual(result[release.APPLE_RECEIPT][2],
                              'sha256:' + hashlib.sha256(b'stage A attestation').hexdigest())
 

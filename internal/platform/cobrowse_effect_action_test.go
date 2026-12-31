@@ -1,0 +1,125 @@
+package platform
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
+)
+
+func armedEffectSession(t *testing.T) *cobrowseSession {
+	t.Helper()
+	table, err := effectguard.NewHeldTable("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &effectWatcher{table: table}
+	w.armed.Store(true)
+	return &cobrowseSession{id: "test", effectWanted: true, effectWatcher: w, generation: 1}
+}
+
+func TestEffectGuardRefusesHostWithoutExternalProtocolProof(t *testing.T) {
+	previous := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return false }
+	t.Cleanup(func() { externalProtocolLaunchProven = previous })
+	f := &fakeLauncher{}
+	f.install(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	sites := map[string]struct{}{"https://example.com": {}}
+	if _, err := m.StartSessionWithEffectGuard("https://example.com", nil, sites); !errors.Is(err, ErrExternalProtocolProofRequired) || !errors.Is(err, ErrSessionNotLaunched) {
+		t.Fatalf("unproven host start = %v", err)
+	}
+	if _, err := m.StartSessionWithDownloadDeny("https://example.com", nil, sites, 0, 0); !errors.Is(err, ErrExternalProtocolProofRequired) || !errors.Is(err, ErrSessionNotLaunched) {
+		t.Fatalf("unproven download-deny start = %v", err)
+	}
+	if _, err := m.StartSessionWithEffectStandby("https://example.com", nil, false, 0, 0); !errors.Is(err, ErrExternalProtocolProofRequired) || !errors.Is(err, ErrSessionNotLaunched) {
+		t.Fatalf("unproven standby start = %v", err)
+	}
+	if f.n != 0 {
+		t.Fatalf("unproven host launched %d browsers", f.n)
+	}
+}
+
+func TestEffectActionApprovalRequiresArmedGuard(t *testing.T) {
+	s := &cobrowseSession{effectWanted: true}
+	if err := s.beginEffectAction(""); !errors.Is(err, ErrEffectGuardUnavailable) {
+		t.Fatalf("unarmed action error = %v", err)
+	}
+	s = armedEffectSession(t)
+	if st, _ := s.statusBase(); !st.EffectGuardArmed {
+		t.Fatal("armed guard missing from status")
+	}
+	s.effectGap = true
+	if err := s.beginEffectAction("effect_guard"); !errors.Is(err, ErrEffectGuardUnavailable) {
+		t.Fatalf("coverage gap error = %v", err)
+	}
+	s = &cobrowseSession{}
+	if err := s.beginEffectAction("effect_guard"); !errors.Is(err, ErrEffectGuardUnavailable) {
+		t.Fatalf("opt-out action error = %v", err)
+	}
+}
+
+func TestEffectActionApprovalRefusesBeforeCallback(t *testing.T) {
+	m := newCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
+	s := &cobrowseSession{id: "test", effectWanted: true}
+	m.mu.Lock()
+	m.sessions[s.id] = s
+	m.mu.Unlock()
+	called := false
+	err := m.WithEffectActionApproval(s.id, "", "", func() error { called = true; return nil })
+	if !errors.Is(err, ErrEffectGuardUnavailable) || called {
+		t.Fatalf("unarmed job dispatched: called=%v err=%v", called, err)
+	}
+}
+
+func TestEffectActionApprovalRefusesPendingEffect(t *testing.T) {
+	s := armedEffectSession(t)
+	_, err := s.effectWatcher.table.Hold(effectguard.PausedRequest{SessionID: "cdp", RequestID: "request"},
+		effectguard.RequestFacts{Method: "POST", URL: "https://example.com/submit"}, nil, s.generation, time.Now(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, approval := range []string{"", "human"} {
+		if err := s.beginEffectAction(approval); !errors.Is(err, ErrEffectPending) {
+			t.Fatalf("approval %q with pending effect = %v", approval, err)
+		}
+	}
+}
+
+func TestEffectHumanApprovalHasBoundedPassWindow(t *testing.T) {
+	s := armedEffectSession(t)
+	if err := s.beginEffectAction("human"); err != nil {
+		t.Fatal(err)
+	}
+	s.noteEffectDispatch()
+	if !time.Now().Before(s.effectHumanUntil) {
+		t.Fatal("human action did not open a pass window")
+	}
+	s.endEffectAction()
+	if err := s.beginEffectAction(""); err != nil {
+		t.Fatal(err)
+	}
+	if !s.effectHumanUntil.IsZero() {
+		t.Fatal("next unapproved action inherited the human pass window")
+	}
+	s.endEffectAction()
+}
+
+func TestEffectHumanPassWindowExpiresAndNeverPassesRefusals(t *testing.T) {
+	now := time.Now()
+	until := now.Add(effectAttributionWindow)
+	if !passHumanApprovedEffect(false, until, now.Add(time.Millisecond), effectguard.Hold) {
+		t.Fatal("immediate human-approved effect was held")
+	}
+	if passHumanApprovedEffect(false, until, until, effectguard.Hold) {
+		t.Fatal("effect at pass-window boundary escaped")
+	}
+	if passHumanApprovedEffect(false, until, now.Add(30*time.Second), effectguard.Hold) {
+		t.Fatal("late timer effect escaped")
+	}
+	if passHumanApprovedEffect(true, until, now, effectguard.Refuse) {
+		t.Fatal("human control bypassed an unconditional refusal")
+	}
+}

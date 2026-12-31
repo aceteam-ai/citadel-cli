@@ -367,6 +367,8 @@ func freeTCPPort(t *testing.T) int {
 type recordedCDPCall struct {
 	Method string
 	Params map[string]any
+	// Page is the path of the page the call was sent to.
+	Page string
 }
 
 // fakeCDPServer is a minimal CDP endpoint compatible with pickTarget/
@@ -383,6 +385,9 @@ type fakeCDPServer struct {
 	// listedURL, when set, is the page URL the /json target list reports
 	// (default about:blank).
 	listedURL func() string
+	// popup, when set, lists a second page ahead of page 1, as a browser does
+	// once a popup opens.
+	popup bool
 	// custom, when set, answers a method before the built-in responses.
 	custom func(method string, params map[string]any) (map[string]any, bool)
 	// withholdReply simulates a CDP command accepted without an answer.
@@ -409,10 +414,14 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 		if f.listedURL != nil {
 			pageURL = f.listedURL()
 		}
+		popup := ""
+		if f.popup {
+			popup = fmt.Sprintf(`{"id":"2","type":"page","url":"about:blank#popup","webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/2"},`, port)
+		}
 		f.mu.Unlock()
-		fmt.Fprintf(w, `[{"id":"1","type":"page","url":%q,"webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/1"}]`, pageURL, port)
+		fmt.Fprintf(w, `[%s{"id":"1","type":"page","url":%q,"webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/1"}]`, popup, pageURL, port)
 	})
-	mux.HandleFunc("/devtools/page/1", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/devtools/page/", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := up.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -428,7 +437,7 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 			if err := conn.ReadJSON(&msg); err != nil {
 				return
 			}
-			f.record(msg.Method, msg.Params)
+			f.record(r.URL.Path, msg.Method, msg.Params)
 			f.mu.Lock()
 			withhold := f.withholdReply && msg.Method == "Emulation.setDeviceMetricsOverride"
 			requireSameWorldConn := f.requireSameWorldConn
@@ -461,10 +470,10 @@ func startFakeCDPServer(t *testing.T) *fakeCDPServer {
 	return f
 }
 
-func (f *fakeCDPServer) record(method string, params map[string]any) {
+func (f *fakeCDPServer) record(page, method string, params map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, recordedCDPCall{Method: method, Params: params})
+	f.calls = append(f.calls, recordedCDPCall{Method: method, Params: params, Page: page})
 }
 
 func (f *fakeCDPServer) callsFor(method string) []recordedCDPCall {

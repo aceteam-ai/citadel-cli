@@ -225,6 +225,7 @@ func navCount(svc *Service) int {
 // Each case drives one failure path and checks the count is unchanged, so
 // dropping the release on any single path fails it (citadel-cli#2394).
 func TestPageLoadSlotReleasedOnEveryFailurePath(t *testing.T) {
+	errAuditUnwritable := errors.New("audit log unwritable")
 	cases := []struct {
 		name  string
 		mod   func(*Config)
@@ -246,8 +247,33 @@ func TestPageLoadSlotReleasedOnEveryFailurePath(t *testing.T) {
 		{
 			name: "audit precheck failure",
 			mod: func(c *Config) {
-				c.BeforeAction = func(Event) (int64, error) { return 0, errors.New("audit log unwritable") }
+				c.BeforeAction = func(e Event) (int64, error) {
+					if e.Action == "start" {
+						return 0, nil // the session itself must open
+					}
+					return 0, errAuditUnwritable
+				}
 			},
+			want: errAuditUnwritable,
+		},
+		{
+			name: "start audit precheck failure",
+			mod: func(c *Config) {
+				starts := 0
+				c.BeforeAction = func(e Event) (int64, error) {
+					if e.Action == "start" {
+						if starts++; starts == 2 {
+							return 0, errAuditUnwritable
+						}
+					}
+					return 0, nil
+				}
+			},
+			run: func(svc *Service, _ string) error {
+				_, err := svc.Start(ctx, "http://two.test/", "g", "")
+				return err
+			},
+			want: errAuditUnwritable,
 		},
 		{
 			name: "re-probe mismatch",

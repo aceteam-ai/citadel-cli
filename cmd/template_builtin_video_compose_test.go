@@ -342,6 +342,7 @@ func TestVideoComposeMP4InputArgsPinned(t *testing.T) {
 // Optional, bounded, offline proof. Supply a disposable genuinely encoded MP4;
 // normal unit tests remain fake-command-only and never discover media tools.
 func TestVideoComposeLocalEncodedMP4(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestVideoComposeLocalEncodedMP4")
 	fixture := os.Getenv("CITADEL_VIDEO_COMPOSE_OFFLINE_FIXTURE")
 	if fixture == "" {
 		t.Skip("set CITADEL_VIDEO_COMPOSE_OFFLINE_FIXTURE for bounded local proof")

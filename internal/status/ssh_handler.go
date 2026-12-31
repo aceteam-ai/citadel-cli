@@ -31,8 +31,9 @@ type sshAuthorizedKeysResponse struct {
 	Total   int `json:"total"`
 }
 
-// vpnCIDR is the Headscale CGNAT range. Requests from this range are trusted
-// because only nodes on the Headscale VPN mesh can originate from it.
+// vpnCIDR is the Headscale CGNAT range. A source in it is a mesh peer, but
+// mesh origin alone is never an identity (citadel-cli#1318): callers pair
+// isVPNOrigin with a verified peer identity.
 const vpnCIDR = "100.64.0.0/10"
 
 // isVPNOrigin checks if the request originates from the Headscale VPN mesh.
@@ -54,34 +55,6 @@ func isVPNOrigin(r *http.Request) bool {
 	}
 
 	return cidr.Contains(ip)
-}
-
-// requireVPNOrAuth allows the request if it comes from the VPN mesh OR if
-// a valid terminal token is presented. SSH key deployment from the platform
-// relay will use VPN-origin auth (the relay runs on the VPN). Direct API
-// callers can use token-based auth.
-func (s *Server) requireVPNOrAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Accept VPN-origin requests without a token
-		if isVPNOrigin(r) {
-			next(w, r)
-			return
-		}
-
-		// Fall back to token-based auth if available
-		if s.tokenValidator != nil {
-			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if token != "" && token != r.Header.Get("Authorization") {
-				if _, err := s.tokenValidator.ValidateToken(token, s.orgID); err == nil {
-					next(w, r)
-					return
-				}
-			}
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		http.Error(w, `{"error":"authorization required: VPN origin or valid token"}`, http.StatusUnauthorized)
-	}
 }
 
 // handleSSHAuthorizedKeys handles POST /ssh/authorized-keys.

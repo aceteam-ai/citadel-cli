@@ -318,7 +318,7 @@ func (h *FileIndexHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, erro
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "vendor" {
+			if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "vendor" || name == fileWriteChunkDir {
 				return filepath.SkipDir
 			}
 			return nil
@@ -758,7 +758,7 @@ func countIndexCandidates(root, filePattern string, ctx JobContext) int {
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "vendor" {
+			if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "vendor" || name == fileWriteChunkDir {
 				return filepath.SkipDir
 			}
 			return nil

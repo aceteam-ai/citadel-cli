@@ -13,6 +13,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/catrust"
 	"github.com/aceteam-ai/citadel-cli/internal/clilog"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
+	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/tmux"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/fatih/color"
@@ -96,6 +97,16 @@ func invocationSummary(cmd *cobra.Command, args []string) string {
 	return fullCmd
 }
 
+// Only the root-owned firewall setup leaves can run before node startup.
+func isSandboxFirewallCommand(cmd *cobra.Command) bool {
+	switch cmd.CommandPath() {
+	case "citadel sandbox-firewall install", "citadel sandbox-firewall apply":
+		return true
+	default:
+		return false
+	}
+}
+
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
 	Use:   "citadel",
@@ -134,10 +145,11 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isHousekeepingReadOnlyCommand(cmd) {
 			return
 		}
-		// Explicit owner-only seat metadata must not bootstrap CA trust, read
-		// device credentials, repair an update or start the updater/logging.
-		// This follows profile admission so HPC's positive list stays closed.
-		if isHarnessSeatCLI(cmd) {
+		// Explicit owner-only seat metadata and the read-only harness listing
+		// must not bootstrap CA trust, read device credentials, repair an update
+		// or start the updater/logging. This follows profile admission so HPC's
+		// positive list stays closed.
+		if isHarnessLocalCLI(cmd) {
 			return
 		}
 		// The CI runner supervisor runs as the dedicated CI account, and its
@@ -147,11 +159,24 @@ control center. All other subcommands are for scripting and advanced use.`,
 		if isCIRunnerCommand(cmd) {
 			return
 		}
+		// The root-owned sandbox firewall setup must work before node startup.
+		if isSandboxFirewallCommand(cmd) {
+			return
+		}
 		// The workspace helper runs inside an isolated container and has no
 		// node identity or startup state. Its only transport is a mounted
 		// owner-only socket to the node's held egress guard. Profile admission
 		// above this guard still applies to the helper.
 		if isWorkspaceProxyShimCommand(cmd) {
+			return
+		}
+		// The desktop tray polls this read-only state, also in local mode.
+		if isWorkerStateCommand(cmd) {
+			return
+		}
+		// The extraction plan only reads the tree it is given: no node startup,
+		// no update check, nothing written. Profile admission stays above it.
+		if isExtractPlanCommand(cmd) {
 			return
 		}
 		// MCP command uses stdout as JSON-RPC transport -- any non-protocol
@@ -167,9 +192,9 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// Private control-plane trust must be installed before the updater,
 		// device auth, or Tailscale performs the process's first TLS root load.
 		// Go caches that pool, so doing this later cannot repair userspace tsnet.
-		// `citadel local ...` makes no outbound calls by default (aceteam#13503
-		// decision 4): no CA trust preparation, no interrupted-update repair,
-		// no update check. Debug output still goes to stderr above.
+		// Local commands skip startup network work: no CA trust preparation,
+		// interrupted-update repair, or root update check. The setup owner runs
+		// its daily signed release check; model commands download on request.
 		// The hpc login-node commands (launch, setup) only write a batch script
 		// or a virtualenv; like local mode they skip CA trust and update checks.
 		if isLocalModeCommand(cmd) || isHPCLoginCommand(cmd.CommandPath()) || isExplorerSetupLaunch(cmd, args) {
@@ -381,10 +406,23 @@ func Execute() {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(2)
 	}
-	err := rootCmd.Execute()
-	if err != nil {
-		os.Exit(1)
+	// Started by the Windows Service Control Manager: run the command under
+	// an SCM handler so the service reaches RUNNING and Stop/Shutdown take the
+	// graceful shutdown path (citadel-cli#1579). Any other launch runs as before.
+	if handled, code := service.RunAsWindowsService(executeRootCommand); handled {
+		os.Exit(code)
 	}
+	if code := executeRootCommand(); code != 0 {
+		os.Exit(code)
+	}
+}
+
+// executeRootCommand runs the cobra root command and returns its exit code.
+func executeRootCommand() int {
+	if err := rootCmd.Execute(); err != nil {
+		return 1
+	}
+	return 0
 }
 
 // GetRootCmd returns the root command for documentation generation.

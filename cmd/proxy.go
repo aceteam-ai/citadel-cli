@@ -64,6 +64,9 @@ The proxy runs until interrupted (Ctrl+C).`,
   citadel proxy 8080 gpu-node-1:11434 --bind 0.0.0.0`,
 	Args: cobra.MaximumNArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
+		// Ride a running worker's mesh rather than rewriting its state (#2351).
+		network.PreferWorkerSessionAttach()
+
 		// Ensure network connection
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := ensureNetworkConnected(ctx); err != nil {

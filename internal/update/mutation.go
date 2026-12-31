@@ -272,7 +272,7 @@ func compareForIntent(target string, installed ExecutableVersion, intent ApplyIn
 }
 
 func createSwapStage(destination string, identity installedIdentity) (*os.File, string, error) {
-	file, err := os.CreateTemp(filepath.Dir(destination), ".citadel-update-stage-")
+	file, err := createStageFile(filepath.Dir(destination), identity)
 	if err != nil {
 		return nil, "", fmt.Errorf("create same-directory swap stage: %w", err)
 	}

@@ -7,7 +7,7 @@ The viewer and scripted actions share this page set.
 
 ## Compatibility and capability discovery
 
-`COBROWSE_SESSION` with `action: capabilities` returns `features: ["tabs"]` when
+`COBROWSE_SESSION` with `action: capabilities` lists `tabs` in `features` when
 the manager supports the arguments below. A tracked session's status also
 includes this feature. A legacy session can exist on a capable manager, so
 callers must inspect the individual session's `features` before using tab IDs.
@@ -24,7 +24,7 @@ opt-in through `EnableTargetTracking`.
 
 | Action | Meaning |
 | --- | --- |
-| `navigate`, `click`, `type`, `select`, `key`, `scroll`, `handoff`, `resume` | Assert the currently active page. A stale assertion returns `ErrTargetChanged`; it never selects another page. |
+| `navigate`, `click`, `type`, `select`, `key`, `scroll`, `fill`, `handoff`, `resume` | Assert the currently active page. A stale assertion returns `ErrTargetChanged`; it never selects another page. |
 | `screenshot`, `extract` | Read that approved page without selecting it. Omit the field to read the active page. |
 
 The handler serializes dispatched page actions per session and restores the prior
@@ -41,7 +41,7 @@ Start, individual status, list entries and every successful session action inclu
 - `targets`: page descriptors with `id`, `title`, `url`, `active`, `refused` and
  `opened_by`.
 - `open_targets`: the length of `targets`.
-- `features`: `["tabs"]`.
+- `features`: includes `tabs`, plus the other contracts the session supports.
 
 Screenshot and extract also identify the page read as `target_id`. A background
 screenshot's `url` belongs to that page; `active_target` still names the active

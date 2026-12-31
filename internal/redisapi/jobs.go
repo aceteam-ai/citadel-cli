@@ -100,6 +100,8 @@ func ParseStreamMessage(msg StreamMessage) (*Job, error) {
 		JobID:       msg.Data.JobID,
 		Type:        msg.Data.Type, // Top-level stream field (e.g., SHELL_COMMAND)
 		RawData:     make(map[string]any),
+
+		DeliveryAttempts: deliveryAttempts(msg.DeliveryCount),
 	}
 	if msg.Data.Type == "WORKER_CONTROL" || msg.Data.WorkerControl != "" {
 		raw, _ := json.Marshal(workercontrol.Data{JobID: msg.Data.JobID, Type: msg.Data.Type, Payload: msg.Data.Payload, WorkerControl: msg.Data.WorkerControl})

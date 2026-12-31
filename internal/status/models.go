@@ -76,7 +76,9 @@ func EngineTypeFromName(name string) string {
 var engineDisplayLabel = map[string]string{
 	"vllm":            "vLLM",
 	"llamacpp":        "llama.cpp",
+	"llamampere":      "llamAmpere",
 	"bonsai":          "bonsai",
+	"basalt":          "Basalt",
 	"unlimited-ocr":   "Unlimited-OCR",
 	"granite-docling": "Granite Docling",
 	"sglang":          "SGLang",
@@ -138,6 +140,13 @@ func (m *ModelDiscovery) DiscoverModels(ctx context.Context, serviceType string,
 			return nil, fmt.Errorf("adopted vllm model is not served")
 		}
 		return models, nil
+	}
+	// Basalt lists its model before the weights are loaded; every other engine
+	// reports one only once it can serve, which is what callers rely on.
+	if serviceType == "basalt" {
+		if health, err := m.checkHTTPHealth(ctx, port); err != nil || health != HealthStatusOK {
+			return nil, fmt.Errorf("%s is not serving yet (health: %s)", label, health)
+		}
 	}
 	return m.discoverOpenAIModels(ctx, label, port)
 }
@@ -282,7 +291,7 @@ func (m *ModelDiscovery) DiscoverEmbeddingModel(ctx context.Context, port int) (
 // rather than a hand-maintained switch: OllamaNative goes to
 // checkOllamaHealth, every other registered dialect -- vLLM, llama.cpp, the
 // bonsai fork, the vLLM-served Unlimited-OCR, and sglang (citadel-cli#685
-// §1b; confirmed against internal/worker/llm_readiness.go's engineReadyPath,
+// §1b; confirmed against the worker's readiness table, engine.ReadyPath,
 // which already probes sglang's readiness at this same path) -- all expose
 // GET /health, so they share checkHTTPHealth. An unregistered name or one
 // with no dialect reproduces the old switch's default (HealthStatusUnknown)

@@ -27,6 +27,7 @@ func (p *fakeManagerPeer) Hello() Hello { return p.hello }
 func (p *fakeManagerPeer) Status(context.Context) (State, error) {
 	return p.state, nil
 }
+func (p *fakeManagerPeer) Viewers(context.Context) (int, error) { return 2, nil }
 func (p *fakeManagerPeer) Stop(context.Context, string) error {
 	return p.onStop()
 }

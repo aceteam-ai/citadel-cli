@@ -520,6 +520,11 @@ func (s *APISource) convertJob(aj *redisapi.Job) *Job {
 		RawPayload:  bytes.Clone(aj.RawPayload),
 		Source:      "redis-api",
 		MessageID:   aj.MessageID,
+		// The proxy's delivery count (#1525) lets the runner's MEETING_JOIN
+		// redelivery guard (Attempts > 1) work in API mode. 0 when the proxy
+		// omits it: unknown, so the guard stays open. MaxAttempts is left 0
+		// on purpose, so willRetry keeps its "no signal" behavior.
+		Metadata: JobMetadata{Attempts: aj.DeliveryAttempts},
 	}
 	if job.media == nil {
 		job.media = jobprivacy.CaptureMedia(aj.Type, aj.Payload, aj.RawPayload, aj.RawData)

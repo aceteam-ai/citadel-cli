@@ -8,6 +8,8 @@
 package redisapi
 
 import (
+	"encoding/json"
+
 	"github.com/aceteam-ai/citadel-cli/internal/deliverymetadata"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
 	"github.com/aceteam-ai/citadel-cli/internal/workercontrol"
@@ -32,6 +34,12 @@ type ConsumeResponse struct {
 type StreamMessage struct {
 	ID   string            `json:"id"`
 	Data StreamMessageData `json:"data"`
+	// DeliveryCount is the proxy's per-message Redis delivery count (1 on a
+	// first delivery), sent beside id rather than inside data because it is
+	// delivery metadata, not a stream field a producer writes (#1525). It is
+	// kept raw so a malformed value never fails the whole consume response;
+	// deliveryAttempts decides what it means.
+	DeliveryCount json.RawMessage `json:"deliveryCount,omitempty"`
 }
 
 // StreamMessageData contains the job data within a stream message
@@ -58,6 +66,10 @@ type Job struct {
 	RawPayload []byte                  `json:"-"`
 	RawData    map[string]any          `json:"raw_data,omitempty"`
 	Control    *workercontrol.Envelope `json:"-"`
+	// DeliveryAttempts is the proxy-reported delivery count, or 0 when the
+	// proxy sent no usable one (older proxies never do). 0 means unknown,
+	// not first delivery.
+	DeliveryAttempts int `json:"-"`
 
 	observation     *deliverymetadata.Observation `json:"-"`
 	delivery        *DeliveryClaim

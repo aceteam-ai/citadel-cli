@@ -271,10 +271,19 @@ func (r *containerRunner) healthy(allowPull bool) error {
 // the engine's: the pinned index may still be re-pulled for the right platform.
 var errImagePlatformMismatch = errors.New("browser-runtime image platform mismatch")
 
+// containerHostGOOS is runtime.GOOS, a variable so tests can take the macOS
+// podman machine path on any host.
+var containerHostGOOS = runtime.GOOS
+
 func (r *containerRunner) check(allowPull bool) error {
 	ctx := context.Background()
 	info, err := r.call(ctx, "info", "--format", "{{json .}}")
 	if err != nil {
+		if r.podman && containerHostGOOS == "darwin" {
+			// On macOS podman reaches its engine through a podman machine, and
+			// a stopped machine is the usual cause (citadel-cli#1905).
+			return fmt.Errorf("container engine unreachable (is the podman machine running? run `podman machine start`): %w", err)
+		}
 		return fmt.Errorf("container engine unreachable: %w", err)
 	}
 	target, err := engineImagePlatform(info, r.podman)
@@ -1036,6 +1045,9 @@ func (s *selectingRunner) PrepareBaseDir(dir string) error { return s.host.Prepa
 
 func (s *selectingRunner) Launch(profileDir, startURL string, lo LaunchOptions) (*cobrowseProc, error) {
 	if lo.UseContainer {
+		if lo.Pipe {
+			return nil, errPipeRefused // a container publishes its automation port
+		}
 		c := s.cr()
 		if c == nil {
 			return nil, errNoContainerRuntime
@@ -1138,6 +1150,13 @@ func (m *CobrowseSessionManager) recoverContainer(rec sessionRecord, dir, regDir
 			proc, err = ad.adoptContainer(rec, dir)
 		}
 	}
+	if err == nil {
+		if rerr := adoptDownloadRouting(proc, dir); rerr != nil {
+			// Never keep a container browser whose downloads are no longer confined.
+			_ = proc.stop()
+			err = fmt.Errorf("download routing could not be restored: %w", rerr)
+		}
+	}
 	if errors.Is(err, errCDPCheck) || errors.Is(err, errRecordNotOurs) {
 		// Transient, or not ours to judge: leave the record exactly as it is.
 		log.Printf("[cobrowse] leaving container session %s for a later check: %v", rec.ID, err)
@@ -1180,7 +1199,11 @@ func (m *CobrowseSessionManager) recoverContainer(rec sessionRecord, dir, regDir
 	s.persistRecord()
 	// Tracking sessions get the watcher too: it follows the active page
 	// (citadel-cli#1738 S3).
+	s.console.dropUntilNow() // see Recover
 	s.startChooserWatch(proc.debugPort)
+	if proc.downloadFailed != nil {
+		go m.watchDownloadGuard(s.id, proc.downloadFailed, proc.downloadStopped)
+	}
 	log.Printf("[cobrowse] re-adopted container session %s (generation %d)", rec.ID, s.generation)
 	m.startEgressSweep()
 	return nil

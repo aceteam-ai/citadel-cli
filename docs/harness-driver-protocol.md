@@ -154,6 +154,65 @@ the test waits for its own child to exit. Each case has a finite deadline and cl
 of only its owned process/pipes. This is process-pipe regression evidence, not
 native process-group/descendant lifetime, isolation or adapter acceptance.
 
+## Agent Client Protocol transport
+
+Refs #2024. `ACPTransport` (`internal/harnessdriver/acp_transport.go`) drives any
+coding CLI that speaks the Agent Client Protocol over stdio (newline-delimited
+JSON-RPC) and projects it onto `harness-driver/1`.
+It speaks ACP protocol version 1 (`ACPProtocolVersion`, pinned by `TestACPProtocolVersionPinned`);
+an agent that answers `initialize` with another version is refused. It reuses
+the bounded `internal/acpclient` framing. The caller owns the process and both
+pipes; the control plane sees only the projected envelopes.
+
+| harness-driver/1 | ACP |
+|---|---|
+| `session.start` | `initialize`, then `session/new` |
+| `session.start` with `resume_ref` | `session/load`, only when the agent advertises `loadSession`; otherwise `session/new` and `resume: false` |
+| `turn.submit` | `session/prompt` (turn id is the command's `turn_id`, else its `request_id`) |
+| `turn.interrupt` | `session/cancel` notification; pending permission requests and questions are answered cancelled |
+| `turn.steer` | refused (`ErrACPSteerUnsupported`); `session.started` reports `steer: false` |
+| `approval.respond` | the answer to `session/request_permission` |
+| `question.respond` | the answer to `elicitation/create` |
+
+Events: `agent_message_chunk` becomes `assistant.delta`; `tool_call` and
+`tool_call_update` become `tool.activity` with local ids (started once, then one
+terminal state); thoughts, plans and replayed history are not projected.
+`usage_update` becomes `usage.reported` with session `context_tokens`,
+`context_window` and an optional `cost`, per-turn counts null. A `usage` block
+on the `session/prompt` response becomes a per-turn `usage.reported`
+(`inputTokens`, `outputTokens`, `cachedReadTokens` to input, output and cached).
+
+Exactly one `turn.completed` follows each prompt, from its response:
+`end_turn` is `completed`, `cancelled` is `interrupted`, and `refusal`,
+`max_tokens` and `max_turn_requests` are `failed` with the stop reason kept in
+the optional `reason` field. An unrecognized stop reason is `unknown`, never
+success. An error answer is `failed` (`interrupted` after a cancel). If the
+stream ends first, the single driver-sourced `unknown` completion is emitted.
+
+Permission mapping (security-relevant). `approval.requested` offers `accept`
+only when the agent offered an `allow_once` option, `decline` only when it
+offered `reject_once`, and always `cancel`. `allow_always` and `reject_always`
+are never kept, so no answer can install a standing grant inside the harness
+that would bypass later AceTeam approvals; a decision that was not offered is
+refused (`ErrACPDecision`). Tool kind `execute` is `command`; `edit`, `delete`
+and `move` are `file_change`; the rest are `other`.
+
+`initialize` sends an empty `clientCapabilities` object: no `fs`, no
+`terminal` and no elicitation in v1. The harness uses its own tools in its own
+workspace and every action surfaces as a permission request; `fs/*` and
+`terminal/*` requests get method-not-found. Because elicitation is not
+advertised, `session.started` reports `questions: false` and a question arrives
+as assistant text that ends the turn; the answer is the next turn. An
+`elicitation/create` that arrives anyway is mapped to `question.requested` when
+its form is one string field (free text, or up to eight options), and declined
+otherwise.
+
+Tests use a protocol-complete synthetic fake agent
+(`acp_fake_agent_test.go`) over in-memory pipes, with the golden event stream
+in `testdata/acp-prompt-events.ndjson`; no real CLI is started. Per-CLI launch
+hooks (pinned versions of specific CLIs verified to speak ACP) are not part of
+this slice.
+
 ## Remaining acceptance
 
 An unwired supplied-item/turn reducer is documented in

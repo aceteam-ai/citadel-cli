@@ -100,6 +100,22 @@ func TestStageFileRefusals(t *testing.T) {
 	}
 }
 
+func TestCanStageFileRequiresLiveSession(t *testing.T) {
+	m, st := startFakeSession(t)
+	if !m.CanStageFile(st.ID) {
+		t.Fatal("running session refused staging")
+	}
+	if m.CanStageFile("unknown") {
+		t.Fatal("unknown session admitted staging")
+	}
+	if err := m.Stop(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	if m.CanStageFile(st.ID) {
+		t.Fatal("stopped session admitted staging")
+	}
+}
+
 func TestStageFileDoesNotFollowSymlinkLeaf(t *testing.T) {
 	m, st := startFakeSession(t)
 	outside := filepath.Join(t.TempDir(), "victim.txt")

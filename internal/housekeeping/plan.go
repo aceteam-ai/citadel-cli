@@ -1,8 +1,9 @@
 // Package housekeeping evaluates advisory prune policy and provides unwired
 // metadata inspection, read-only worktree and free-space evidence, and durable
-// cleanup-journal helpers for explicitly selected roots. No production cleanup
-// caller exists. Observations, Git state, journal locks and inventory estimates
-// are not cleanup authorization.
+// cleanup-journal helpers for explicitly selected roots. The only cleanup is
+// RunNativePrune's tool-native uv and pnpm prune; nothing removes whole
+// entries. Observations, Git state, journal locks and inventory estimates are
+// not cleanup authorization.
 package housekeeping
 
 import (

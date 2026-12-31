@@ -151,16 +151,7 @@ func (h *holder) finishCleanup(result cleanupResult) bool {
 	}
 	clean := result.exit.Code == 0 && result.exit.Signal == 0
 	if clean && h.declaration.Restart.Policy == "on-failure" {
-		// Marker first, state second; YAML is never rewritten. The marker is a
-		// per-name execution veto even if config changed while the child ran.
-		marker := StopMarker{Version: 1, Name: h.state.Name, Incarnation: h.state.Incarnation, DeclarationRevision: h.state.DeclarationRevision, StoppedAt: time.Now().UTC()}
-		err := h.session.WriteStopMarker(marker)
-		if err == ErrBusy {
-			h.markerPending = &marker
-		} else if err != nil {
-			h.storageFailed = true
-			h.state.Phase = "error"
-			h.writeState()
+		if !h.writeExitMarker() {
 			return h.finishAfterFlush()
 		}
 		h.state.Phase = "stopped_clean"
@@ -173,6 +164,11 @@ func (h *holder) finishCleanup(result cleanupResult) bool {
 		return h.finishAfterFlush()
 	}
 	if h.declaration.Restart.Policy == "never" {
+		// The same durable veto: without it a worker reconcile could not tell
+		// this exit from a holder that a reboot stopped, and would respawn it.
+		if !h.writeExitMarker() {
+			return h.finishAfterFlush()
+		}
 		h.state.Phase = "stopped"
 		h.writeState()
 		return h.finishAfterFlush()
@@ -211,6 +207,23 @@ func (h *holder) finishCleanup(result cleanupResult) bool {
 	h.writeState()
 	h.event("restart_scheduled", exitReason, "", "")
 	return false
+}
+
+// writeExitMarker publishes the marker first and the state second; YAML is never
+// rewritten. The marker is a per-name execution veto even if config changed
+// while the child ran. It reports false after recording a storage failure.
+func (h *holder) writeExitMarker() bool {
+	marker := StopMarker{Version: 1, Name: h.state.Name, Incarnation: h.state.Incarnation, DeclarationRevision: h.state.DeclarationRevision, StoppedAt: time.Now().UTC()}
+	err := h.session.WriteStopMarker(marker)
+	if err == ErrBusy {
+		h.markerPending = &marker
+	} else if err != nil {
+		h.storageFailed = true
+		h.state.Phase = "error"
+		h.writeState()
+		return false
+	}
+	return true
 }
 
 func restartDelay(base, maximum time.Duration, random byte) time.Duration {
@@ -262,6 +275,13 @@ func (h *holder) request(request holderRequest) {
 		state := h.state
 		f := frame("status")
 		f.State = &state
+		request.reply <- holderReply{frame: f}
+		return
+	}
+	if request.frame.Op == "viewers" {
+		count := len(h.viewers)
+		f := frame("viewers")
+		f.Viewers = &count
 		request.reply <- holderReply{frame: f}
 		return
 	}

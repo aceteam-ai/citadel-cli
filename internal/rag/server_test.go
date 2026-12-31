@@ -16,7 +16,7 @@ import (
 )
 
 // passthroughAuth is a no-op auth middleware for exercising the route wiring;
-// the real server injects requireVPNOrAuth.
+// the real server injects requireCoordinator.
 func passthroughAuth(next http.HandlerFunc) http.HandlerFunc { return next }
 
 func newTestServer(t *testing.T) (*httptest.Server, string) {

@@ -65,3 +65,47 @@ var supervisedRestart atomic.Bool
 func SetSupervisedRestart(on bool) { supervisedRestart.Store(on) }
 
 func restartBySupervisor() bool { return supervisedRestart.Load() }
+
+// ServiceRestartExitCode is the exit code a worker running as a Windows service
+// uses after an update. The process ends without reporting SERVICE_STOPPED, so
+// the Service Control Manager counts it as a failure and runs the service's
+// restart recovery action, which starts the updated binary. Install also sets
+// the failure flag, so a non-zero exit after a reported stop counts too.
+const ServiceRestartExitCode = SupervisorRestartExitCode
+
+var serviceControlManaged atomic.Bool
+
+// SetServiceControlManaged marks this process as running under the Windows
+// Service Control Manager. The Windows restart then exits non-zero and never
+// spawns a detached copy: a copy would sit outside the SCM, unsupervised and
+// unstoppable with `sc stop`, and would race the SCM's relaunch for the worker
+// lock.
+func SetServiceControlManaged(on bool) { serviceControlManaged.Store(on) }
+
+// ServiceControlManaged reports whether SetServiceControlManaged(true) was called.
+func ServiceControlManaged() bool { return serviceControlManaged.Load() }
+
+// restartAction is how a Windows restart hands over to the updated binary.
+type restartAction int
+
+const (
+	// restartSpawn starts a detached copy and exits 0 (foreground use only).
+	restartSpawn restartAction = iota
+	// restartExitForSupervisor exits with SupervisorRestartExitCode.
+	restartExitForSupervisor
+	// restartExitForService exits with ServiceRestartExitCode for the SCM.
+	restartExitForService
+)
+
+// windowsRestartAction decides the Windows restart. Any supervisor wins over
+// the spawn, which is kept only for a foreground run nothing would relaunch.
+func windowsRestartAction(supervised, scm bool) restartAction {
+	switch {
+	case scm:
+		return restartExitForService
+	case supervised:
+		return restartExitForSupervisor
+	default:
+		return restartSpawn
+	}
+}

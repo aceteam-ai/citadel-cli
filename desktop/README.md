@@ -6,18 +6,39 @@ On Windows, `citadel-desktop.exe` runs beside `citadel.exe`. It starts the
 same-folder CLI with `local setup --app-hosted`, receives its one-time loopback
 URL through stdout, and displays the local setup page in the app window. This
 path requires no AceTeam sign-in. A second app launch focuses the existing
-window. Closing the app closes the setup child's stdin so the local setup
-server and its enrollment helper stop. If the child exits unexpectedly, the
-app starts it again and uses a fresh URL. If WebView2 cannot open, a native
-message includes the WebView2 download link and the app exits. The Citadel
-Start menu entry opens browser-based setup separately.
+window. Closing the window hides it to the tray. **Quit** in the tray menu ends
+the app and closes the setup child's stdin so the local setup server and its
+enrollment helper stop. It never stops the background worker. If the child exits
+unexpectedly, the app starts it again and uses a fresh URL; meanwhile the page,
+which reads `host: app` from its state, says Citadel stopped responding and is
+restarting. The window cannot be made smaller than 720x560, the size the setup
+page is laid out for. If WebView2 cannot open, a native
+message includes the WebView2 download link and the app exits. The "Citadel
+browser setup" Start menu entry opens browser-based setup separately.
+
+The tray icon shows the worker's state and offers Open Citadel, Pause node,
+Resume node, Start Citadel when I sign in, Open log folder and Quit. It works
+with no AceTeam account. The app polls `citadel.exe worker state`, and Pause and
+Resume run `citadel.exe worker stop` and `citadel.exe work --background`;
+neither changes the worker's own sign-in autostart. Resume first closes the
+setup child, which may still hold this PC's AceTeam connection, then starts the
+worker and a fresh setup child. The sign-in item is offered once the PC is
+connected. It writes the per-user `CitadelDesktop` Run value, which starts the
+app with `--hidden`: in the tray, with no window. `src/tray_state.rs` decides
+what the tray shows and has no Tauri dependency.
+
+`citadel-desktop.exe --quit` asks a running app to exit through the
+single-instance channel, then returns. It opens no window when no app is
+running, and gives up after 10 seconds when the running app does not answer.
+The installer and uninstaller use it before they replace or remove files.
 
 The Windows shell accepts top-level navigation only to its bundled splash or
 the active setup server's exact loopback origin. Other web links open in the
 system browser, and popup windows are refused. Its remote page has no Tauri
 IPC capability. The Windows build uses `tauri.windows.conf.json` to omit the
 macOS sidecar bundle; the CLI must be installed next to the desktop executable.
-Packaging them together belongs to the installer slice.
+`windows/installer.nsi` packages them together in the amd64 per-user setup; see
+[Windows code signing](../docs/windows-code-signing.md) for the release stages.
 
 One Tauri codebase for the Citadel node app. The first build target is macOS. Windows and Linux use this same shell after #570 lands; their packaging and node-service details are tracked by #619 and #618.
 
@@ -61,6 +82,38 @@ check source command construction and failure paths; they do not prove a native
 binary or distribution artifact. No local candidate script/test/build execution
 accompanied this source change.
 
+## Build unsigned Linux bundles
+
+`scripts/build-linux-bundles.sh` accepts exactly `x86_64-unknown-linux-gnu`
+or `aarch64-unknown-linux-gnu` and must run on a Linux host of the same
+architecture (AppImage tooling does not cross-build). It stages the matching
+Go helper, checks that helper's ELF header, clears Tauri's derived outputs for
+that target, then runs `tauri build --bundles deb,appimage --no-sign`.
+
+```sh
+cd desktop
+npm ci
+./scripts/build-linux-bundles.sh x86_64-unknown-linux-gnu
+```
+
+Before reporting success it requires the desktop executable and the copied
+helper in `src-tauri/target/<target>/release/` to be non-symlink regular
+executables whose ELF header is 64-bit little-endian with the target's machine
+type, read directly with `od` rather than a file-type tool. It also requires
+exactly one nonempty regular `.deb` and one `.AppImage`. Output paths are
+rechecked for symlinks after staging and after Tauri. Like the DMG builder,
+this is path-based output validation: it does not open the package or the
+AppImage, and it is not native, install or signing proof.
+
+`scripts/build-linux-bundles-test.sh` drives the entrypoint with fake host
+probes, a fake stager and a fake Tauri that writes synthetic ELF headers; the
+DMG test suite runs it. It builds nothing real.
+
+Still open under #618: a native build and launch of each architecture, deep
+link registration from the installed desktop entry, Secret Service credential
+behavior, user-level (systemd user) supervision of the bundled helper, package
+installation and upgrade acceptance, and publishing.
+
 ## Windows helper staging source
 
 The shared script accepts exactly `x86_64-pc-windows-msvc` for the first #619
@@ -97,6 +150,21 @@ npm ci
 From the repository root, `./build-dmg.sh` is a compatibility dispatcher to that exact Tauri builder. With no arguments it selects the host architecture; `--arch` accepts `arm64`/`aarch64` or `amd64`/`x86_64` aliases and the two canonical target triples. The retired `--binary` and `--version` options fail closed because Tauri owns the bundled helper and application version.
 
 The two artifacts remain separate. Universal binaries and mixed-architecture bundles are rejected. Both entrypoints intentionally pass `--no-sign`; their output is not distributable until the Developer ID signing, Apple notarization, stapling, native installer acceptance, and publishing gates are implemented and accepted. There is no legacy Terminal-launcher packaging path.
+
+## Install from a published macOS release
+
+Download `citadel_vX.Y.Z_darwin_arm64.dmg` for Apple Silicon or
+`citadel_vX.Y.Z_darwin_amd64.dmg` for an Intel Mac from the published release.
+Use the same release's `checksums.txt` and `checksums.txt.sig` to verify the
+download before opening it. The published disk image contains a signed,
+notarized, stapled `Citadel.app` and its matching CLI helper. Open the DMG,
+drag `Citadel.app` to Applications, eject the DMG, then launch the app from
+Applications. macOS may ask for confirmation on first launch.
+
+The local builder above still produces unsigned development images. The
+release Apple stage signs, notarizes and staples both the app and its DMG;
+its `macos-stage-a.json` receipt binds each disk image to the signed release
+manifest. Native install and upgrade acceptance remains a release gate.
 
 The builder rechecks derived paths after helper staging and again after Tauri,
 before inspecting or reporting the generated artifacts. The required app

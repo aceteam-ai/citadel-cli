@@ -311,8 +311,8 @@ func TestRecordLlamaCppCacheIndexRetainsEarlierQuantization(t *testing.T) {
 	t.Cleanup(func() { hfRepoTreeFn = origTree })
 	store := withTestCacheIndex(t)
 
-	recordLlamaCppCacheIndexEntry(JobContext{}, "q4", "org/repo", []string{"m-Q4_K_M.gguf"}, nil, dir, nil, 4)
-	recordLlamaCppCacheIndexEntry(JobContext{}, "q8", "org/repo", []string{"m-Q8_0.gguf"}, nil, dir, nil, 8)
+	recordLlamaCppCacheIndexEntry(JobContext{}, "q4", "llamacpp", "org/repo", []string{"m-Q4_K_M.gguf"}, nil, dir, nil, 4)
+	recordLlamaCppCacheIndexEntry(JobContext{}, "q8", "llamacpp", "org/repo", []string{"m-Q8_0.gguf"}, nil, dir, nil, 8)
 
 	entry, ok := store.Snapshot().Lookup(services.LlamaCppCacheDirName, "org/repo")
 	if !ok {

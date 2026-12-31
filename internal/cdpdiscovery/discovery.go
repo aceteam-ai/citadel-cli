@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 )
 
 // Chrome pretty-prints replies and may include many ad iframe targets with
@@ -58,7 +60,7 @@ func ListBounded(ctx context.Context, debugPort int, client *http.Client) (targe
 }
 
 func list(ctx context.Context, debugPort int, client *http.Client, truncate bool) ([]Target, bool, error) {
-	if debugPort < 1 || debugPort > 65535 || client == nil {
+	if debugPort < 1 || (debugPort > 65535 && !cdppipe.IsHandle(debugPort)) || client == nil {
 		return nil, false, fmt.Errorf("CDP target discovery requires a valid local port and client")
 	}
 	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)

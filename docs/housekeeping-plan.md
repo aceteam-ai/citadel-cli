@@ -28,6 +28,18 @@ housekeeping directory. The file lists up to 16 canonical absolute roots with
 nonidentifying aliases and policy thresholds. This is a dry-run observation,
 not automatic cache discovery or cleanup admission.
 
+The policy decides which directories are walked and where Git runs, so on
+Linux and macOS it must be a regular file owned by the effective user that no
+group or other user can write, the same owner rule the journal applies. A
+policy file that fails this check is refused by `plan` and reported as
+`unavailable` by the doctor and `status`. Other platforms check only that it
+is a regular file.
+
+Roots must not overlap: each root is resolved and compared with the earlier
+ones before it is inspected. That comparison and each root's own inspection
+are separate lookups, which is enough for advisory output. A future cleanup
+step must not reuse it as proof that two targets exclude each other.
+
 An explicitly supplied policy file, or one placed at the reserved node path,
 can declare a cache in this format:
 
@@ -83,6 +95,48 @@ An assume-unchanged or skip-worktree index marker also yields
 `worktree_clean: no`, because Git status can hide changed tracked files behind
 those markers. Oversized or unreadable index evidence fails the inspection.
 This remains advisory and never proves the worktree safe to remove.
+
+## Native package-manager prune (`housekeeping run`)
+
+`citadel housekeeping run` is the first executor. `housekeeping.RunNativePrune`
+owns its decisions and `housekeeping.NativePruneCommand` owns the only argv it
+runs: `uv cache prune --cache-dir ROOT` for `uv_cache` and
+`pnpm store prune --store-dir ROOT` for `pnpm_store`. Inside a
+real store those commands remove only entries the tool considers unreferenced
+and coordinate with that tool's own writers. In any other directory they also
+delete unrelated files, so `looksLikeStore` first requires the root to be a
+store of the declared kind that holds nothing else. Every
+other kind (Go build cache, npm, Gradle, Docker builder, scratch, worktree)
+is reported as `native_prune_unsupported` and left alone, because removing
+whole entries still needs the producer exclusion described below.
+
+The command reads only the node policy at
+`<node config dir>/housekeeping/policy.json` and refuses to run as root, since
+it executes the tool found on `PATH`. Targets run in alias order. For each one,
+the guard reads available space on the target's filesystem and skips it when
+that is at or above `keep_free_bytes` (default 20 GiB), so a prune that frees
+enough space stops later targets on the same filesystem. A target is also
+skipped when its root is missing, a symlink or not owned by the effective
+user, when free space cannot be read, when a process is positively observed
+holding the root, or when the tool is not installed. Unknown open-handle
+evidence does not block a native prune; it must still block any whole-entry
+removal. A root with any entry the check does not know, such as a parent of the
+store or a layout from a newer tool, is skipped as `root_not_a_store`; the tool
+never runs on it. The age threshold does not apply, because reachability, not age,
+decides what a native prune removes.
+
+Each prune is journaled in `<node config dir>/housekeeping/journal`, created
+private when absent. The pending marker is written before the tool runs and
+settled with the measured growth in available space afterwards. Other writers
+on the same filesystem can make that figure larger or smaller than what the
+tool removed. A failed or timed-out prune (ten minutes) keeps the pending hold
+and stops the run, so later runs refuse until an operator has inspected it.
+Skips appear in the command's JSON output but are not journaled, so repeated
+runs do not consume journal capacity. `housekeeping status --latest-receipt`
+and the doctor summary show the latest settled prune. The output never carries
+root paths, commands or tool output.
+
+There is no timer, install hook or platform trigger yet. Run it manually.
 
 ## Input contract
 
@@ -140,6 +194,10 @@ worktree. Future observation timestamps and missing/future entry times skip.
 When aged file counts are supplied for caches or scratch, a positive aged count
 passes the age check; worktrees and metadata without aged counts use the newest
 entry time. A directory mtime alone never proves that its files are old.
+For every kind except worktree, one old-enough file is enough to make the
+whole target a candidate, while the candidate byte estimate counts only the
+aged files' bytes. The decision is about the target, not about which files a
+cleaner may remove; newer files in the same target are not cleared by it.
 
 Every receipt says `mode: dry_run`, `deletion_enabled: false` and
 `freed_bytes: 0`. Stdin receipts have `source: supplied_metadata_only`;
@@ -298,7 +356,9 @@ directories but not their child directories. An empty root is valid.
 
 The result contains entry/file counts, logical bytes for regular files only,
 and the newest mtime including directories and the root. It retains no names
-or paths. Directory bytes are excluded. Hard links may be counted more than
+or paths in the result. A read error names the quoted root-relative path of the
+failing entry and stage, never the caller's absolute root. Directory bytes are
+excluded. Hard links may be counted more than
 once, sparse files are logical sizes, timestamps are not verified activity
 history, and a concurrent walk is not an atomic snapshot. The result is not an
 estimate of physically reclaimable space or evidence of complete live state.
@@ -329,11 +389,16 @@ cleanup, timer and platform integration remain incomplete.
 
 `InspectWorktree` checks an explicitly supplied absolute top-level Git
 worktree during `plan --inspect-root` or a declared-policy plan. It refuses a
-symlink root, a non-repository, and a child directory. The Git subprocesses
-have a five-second deadline,
-bounded output, no terminal prompts, no inherited Git environment settings,
-no fsmonitor, and no optional index locks. Errors and results contain only
-fixed reason codes, never worktree paths or Git output.
+symlink root, a non-repository, and a child directory. The top level Git
+reports is compared with the root's symlink-resolved path, so a worktree under
+a symlinked parent is accepted. The Git subprocesses have a five-second
+deadline, bounded output, no terminal prompts, no inherited environment, no
+system or global Git config, no fsmonitor, and no optional index locks.
+Repository-local config is still honored: `git status` can run the
+repository's own clean and process filter drivers, in submodules too. Without
+global config there is no `safe.directory` exemption, so Git's ownership check
+limits this to repositories the invoking user owns. Errors and results contain
+only fixed reason codes, never worktree paths or Git output.
 
 The check treats tracked changes, untracked files, ignored files and submodule
 changes as dirty. A commit reachable from this worktree's HEAD but absent from

@@ -51,11 +51,13 @@ const (
 const (
 	EnvVLLMBind         = "CITADEL_VLLM_BIND"
 	EnvLlamacppBind     = "CITADEL_LLAMACPP_BIND"
+	EnvLlamAmpereBind   = "CITADEL_LLAMAMPERE_BIND"
 	EnvBonsaiBind       = "CITADEL_BONSAI_BIND"
 	EnvUnlimitedOCRBind = "CITADEL_UNLIMITED_OCR_BIND"
 	// citadel-cli#2298: the granite-docling document_parse engine.
 	EnvGraniteDoclingBind = "CITADEL_GRANITE_DOCLING_BIND"
 	EnvSGLangBind         = "CITADEL_SGLANG_BIND"
+	EnvBasaltBind         = "CITADEL_BASALT_BIND"
 	EnvOllamaBind         = "CITADEL_OLLAMA_BIND"
 	// The aceteam-ai/citadel-cli#1060 sweep: extraction/diffusers/transcribe
 	// moved from an all-interfaces publish to the same loopback-default
@@ -75,9 +77,11 @@ const (
 var serviceBindEnv = map[string]string{
 	"vllm":            EnvVLLMBind,
 	"llamacpp":        EnvLlamacppBind,
+	"llamampere":      EnvLlamAmpereBind,
 	"bonsai":          EnvBonsaiBind,
 	"unlimited-ocr":   EnvUnlimitedOCRBind,
 	"granite-docling": EnvGraniteDoclingBind,
+	"basalt":          EnvBasaltBind,
 	"sglang":          EnvSGLangBind,
 	"ollama":          EnvOllamaBind,
 	"extraction":      EnvExtractionBind,

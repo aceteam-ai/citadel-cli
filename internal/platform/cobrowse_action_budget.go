@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 	"github.com/gorilla/websocket"
 )
 
@@ -83,6 +84,13 @@ type ActionEffects struct {
 	// no longer active, or did not answer): scroll, focus and navigation are
 	// then not reported, not reported as "no change".
 	Unknown bool `json:"effects_unknown,omitempty"`
+	// Dialog names the kind of native JavaScript dialog that interrupted the
+	// action (alert, confirm, prompt, beforeunload, or other). The dialog's
+	// message is page content and is never reported. DialogDismissed is true
+	// when the node dismissed it because no viewer was attached; otherwise it
+	// was left for the human viewer to answer.
+	Dialog          string `json:"dialog,omitempty"`
+	DialogDismissed bool   `json:"dialog_dismissed,omitempty"`
 }
 
 // anyEffect reports whether the page is known or likely to have changed.
@@ -200,6 +208,76 @@ type cdpConn struct {
 	// failed is set when a call failed at the transport; the socket is then
 	// unusable (a read deadline poisons it) and must be replaced.
 	failed bool
+	// dialogGuard is set only for scripted actions. It returns true while a
+	// viewer owns the native-dialog decision path.
+	dialogGuard func() bool
+	dialogSeen  bool
+	// dialogType is the closed-set kind of the first dialog seen, and
+	// dialogDismissed is set once the node's dismissal was acknowledged.
+	dialogType      string
+	dialogDismissed bool
+}
+
+var errNativeDialog = errors.New("a native browser dialog interrupted the action")
+
+// NativeDialogError reports which kind of native dialog interrupted an action
+// and whether the node dismissed it. It matches errNativeDialog with errors.Is.
+// It never carries the dialog's message, which is page content.
+type NativeDialogError struct {
+	Type      string
+	Dismissed bool
+}
+
+func (e *NativeDialogError) Error() string {
+	return fmt.Sprintf("%s (%s dialog, %s)", errNativeDialog.Error(), e.Type, dialogAnswer(e.Dismissed))
+}
+
+// Is lets errors.Is(err, errNativeDialog) keep matching.
+func (e *NativeDialogError) Is(target error) bool { return target == errNativeDialog }
+
+func dialogAnswer(dismissed bool) string {
+	if dismissed {
+		return "dismissed by the node"
+	}
+	return "left open for the viewer"
+}
+
+// nativeDialogKinds is the closed set of dialog types reported as given; any
+// other value the browser sends is reported as "other".
+var nativeDialogKinds = map[string]bool{"alert": true, "confirm": true, "prompt": true, "beforeunload": true}
+
+func nativeDialogKind(params any) string {
+	if m, ok := params.(map[string]any); ok {
+		if t, ok := m["type"].(string); ok && nativeDialogKinds[t] {
+			return t
+		}
+	}
+	return "other"
+}
+
+// dialogErr is the error for an action interrupted by a dialog on c.
+func (c *cdpConn) dialogErr() error {
+	t := c.dialogType
+	if t == "" {
+		t = "other"
+	}
+	return &NativeDialogError{Type: t, Dismissed: c.dialogDismissed}
+}
+
+// applyDialog copies a dialog interruption into an action's effects.
+func applyDialog(eff *ActionEffects, err error) {
+	var de *NativeDialogError
+	if errors.As(err, &de) {
+		eff.Dialog, eff.DialogDismissed = de.Type, de.Dismissed
+	}
+}
+
+func (c *cdpConn) enableDialogGuard(ctx context.Context, viewerAttached func() bool) error {
+	c.dialogGuard = viewerAttached
+	if _, err := c.CallContext(ctx, "Page.enable", nil); err != nil {
+		return fmt.Errorf("enable native dialog handling: %w", err)
+	}
+	return nil
 }
 
 // openCDPConn dials the page an action is pinned to. With page tracking the pin
@@ -222,7 +300,7 @@ func openCDPConnWithLifetime(dialCtx, lifetimeCtx context.Context, p pin) (*cdpC
 			return nil, err
 		}
 	}
-	ws, _, err := websocket.DefaultDialer.DialContext(dialCtx, target.WebSocketDebuggerURL, nil)
+	ws, _, err := cdppipe.Dialer().DialContext(dialCtx, target.WebSocketDebuggerURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("CDP dial: %w", err)
 	}
@@ -285,6 +363,9 @@ func (c *cdpConn) CallContext(ctx context.Context, method string, params map[str
 		deadline = callDeadline
 	}
 	_ = c.ws.SetReadDeadline(deadline)
+	originalReplied := false
+	var dismissalID int
+	dismissalAcked := true
 	for {
 		var msg map[string]any
 		if err := c.ws.ReadJSON(&msg); err != nil {
@@ -297,9 +378,47 @@ func (c *cdpConn) CallContext(ctx context.Context, method string, params map[str
 			}
 			return nil, fmt.Errorf("CDP read: %w", err)
 		}
-		idv, ok := msg["id"]
-		if !ok || fmt.Sprint(idv) != fmt.Sprint(id) {
+		if msg["method"] == "Page.javascriptDialogOpening" && c.dialogGuard != nil {
+			if !c.dialogSeen {
+				c.dialogType = nativeDialogKind(msg["params"])
+			}
+			c.dialogSeen = true
+			if !c.dialogGuard() && dismissalAcked {
+				c.nextID++
+				dismissalID = c.nextID
+				dismissalAcked = false
+				_ = c.ws.SetWriteDeadline(deadline)
+				if err := c.ws.WriteJSON(map[string]any{"id": dismissalID, "method": "Page.handleJavaScriptDialog", "params": map[string]any{"accept": false}}); err != nil {
+					c.failed = true
+					return nil, fmt.Errorf("dismiss native browser dialog: %w", err)
+				}
+			}
 			continue
+		}
+		idv, ok := msg["id"]
+		if !ok {
+			continue
+		}
+		if dismissalID != 0 && fmt.Sprint(idv) == fmt.Sprint(dismissalID) {
+			if e, ok := msg["error"]; ok {
+				return nil, fmt.Errorf("dismiss native browser dialog: CDP error: %v", e)
+			}
+			dismissalAcked = true
+			c.dialogDismissed = true
+			if originalReplied {
+				return nil, c.dialogErr()
+			}
+			continue
+		}
+		if fmt.Sprint(idv) != fmt.Sprint(id) {
+			continue
+		}
+		if c.dialogSeen && !dismissalAcked {
+			originalReplied = true
+			continue
+		}
+		if c.dialogSeen {
+			return nil, c.dialogErr()
 		}
 		if e, ok := msg["error"]; ok {
 			return nil, fmt.Errorf("CDP error: %v", e)
@@ -391,14 +510,17 @@ func applyProbe(eff *ActionEffects, before, after pageProbe) {
 
 // actionRun is the handle an action body uses.
 type actionRun struct {
-	s            *cobrowseSession
-	p            pin
-	ctx          context.Context
-	conn         *cdpConn
-	eff          *ActionEffects
-	before       pageProbe
-	frameID      string
-	frameContext int
+	s              *cobrowseSession
+	p              pin
+	ctx            context.Context
+	conn           *cdpConn
+	eff            *ActionEffects
+	before         pageProbe
+	frameID        string
+	frameContext   int
+	checkEffectGap bool
+	// site, when set, is the expected_site the page must be on (siteFence).
+	site string
 	// pressed is true between a mousePressed being sent and its mouseReleased
 	// being acknowledged; px, py are where.
 	pressed bool
@@ -475,6 +597,12 @@ func (s *cobrowseSession) driverFence(p pin) error {
 	return nil
 }
 
+func (s *cobrowseSession) viewerAttached() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state == SessionAttached || s.humanDrivingLocked()
+}
+
 func (r *actionRun) fence() error { return r.s.fence(r.ctx, r.p) }
 
 // runAction runs body over one connection under the action budget and returns
@@ -496,9 +624,15 @@ func (s *cobrowseSession) runAction(a actionBudget, p pin, action string, body f
 	if err := pageActiveErr(ctx, p); err != nil {
 		return CobrowseSessionStatus{}, err
 	}
+	if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
+		return CobrowseSessionStatus{}, err
+	}
 	conn.readCap = beforeProbeLimit
 	run.before = probePage(conn)
 	conn.readCap = 0
+	if conn.dialogSeen {
+		return CobrowseSessionStatus{}, conn.dialogErr()
+	}
 	if !run.before.probeValid && conn.failed {
 		// The poisoned socket is replaced; the action proceeds with the
 		// before-state unknown.
@@ -508,16 +642,27 @@ func (s *cobrowseSession) runAction(a actionBudget, p pin, action string, body f
 			return CobrowseSessionStatus{}, err
 		}
 		conn, run.conn = nc, nc
+		if err := conn.enableDialogGuard(ctx, s.viewerAttached); err != nil {
+			return CobrowseSessionStatus{}, err
+		}
 	}
 	bodyErr := body(run)
 
 	if bodyErr == nil {
 		after, rbErr := readBack(a.op, p, run, conn)
+		if errors.Is(rbErr, errNativeDialog) && !eff.Dispatched {
+			return CobrowseSessionStatus{}, rbErr
+		}
 		if rbErr != nil && eff.Dispatched {
 			// The input went out, then the agent lost control. The page is
 			// not read during human control, so the outcome is unknown.
 			eff.Unknown = true
-			ae := &ActionIncompleteError{Action: action, Effects: eff, Cause: errReadBackNoDriver}
+			cause := errReadBackNoDriver
+			if errors.Is(rbErr, errNativeDialog) {
+				cause = rbErr
+				applyDialog(&eff, rbErr)
+			}
+			ae := &ActionIncompleteError{Action: action, Effects: eff, Cause: cause}
 			st := s.statusWithURL(a.op)
 			done := false
 			st.Done, st.Effects = &done, &eff
@@ -553,6 +698,7 @@ func (s *cobrowseSession) runAction(a actionBudget, p pin, action string, body f
 		// not known, and the caller must not repeat the action blindly.
 		eff.Unknown = true
 	}
+	applyDialog(&eff, bodyErr)
 	ae := &ActionIncompleteError{Action: action, TimedOut: timedOut, Effects: eff, Cause: bodyErr}
 	if !ae.Reportable() {
 		return CobrowseSessionStatus{}, bodyErr
@@ -598,7 +744,11 @@ func readBack(ctx context.Context, p pin, run *actionRun, c *cdpConn) (pageProbe
 			return pageProbe{}, err
 		}
 	}
-	return probePage(c), nil
+	probe := probePage(c)
+	if c.dialogSeen {
+		return probe, c.dialogErr()
+	}
+	return probe, nil
 }
 
 // errDriverLostMidAction is the cause when part of a multi-event input was sent
@@ -610,6 +760,9 @@ var errDriverLostMidAction = errors.New("control left the agent partway through 
 func (r *actionRun) midActionFence() error {
 	if err := r.s.driverFence(r.p); err != nil {
 		return fmt.Errorf("%w (%v)", errDriverLostMidAction, err)
+	}
+	if r.checkEffectGap {
+		return r.s.effectGapRefusal()
 	}
 	return nil
 }

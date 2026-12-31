@@ -118,6 +118,10 @@ func openRepository(ctx context.Context, path string) (*os.File, error) {
 	return gitDir, nil
 }
 
+// emptyTreeSHA1 is Git's well-known empty tree, which every SHA-1 repository
+// resolves without storing it. A SHA-256 repository does not, and fails closed.
+const emptyTreeSHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 var errOutputLimit = errors.New("output limit")
 
 type limitedOutput struct{ bytes.Buffer }
@@ -135,7 +139,11 @@ func runGit(ctx context.Context, gitPath string, repo *os.File, args ...string) 
 	}
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	argv := []string{"--no-pager", "--no-optional-locks", "--literal-pathspecs", "--bare", "--git-dir=/proc/self/fd/3",
+	// --no-lazy-fetch (Git 2.44) backs up GIT_NO_LAZY_FETCH: an older Git
+	// rejects the option, so the runner fails closed instead of silently
+	// losing the defense. --attr-source pins tree attributes to the empty
+	// tree, so a committed .gitattributes cannot select drivers or filters.
+	argv := []string{"--no-pager", "--no-lazy-fetch", "--attr-source=" + emptyTreeSHA1, "--no-optional-locks", "--literal-pathspecs", "--bare", "--git-dir=/proc/self/fd/3",
 		"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null",
 		"-c", "protocol.allow=never", "-c", "log.showSignature=false"}
 	cmd := exec.CommandContext(childCtx, gitPath, append(argv, args...)...)

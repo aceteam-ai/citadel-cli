@@ -134,6 +134,10 @@ func nodeShellEnabled() bool {
 	return loadNodePermissions().Shell
 }
 
+func nodeBrowserEnabled() bool {
+	return loadNodePermissions().Browser
+}
+
 func nodeDesktopEnabled() bool {
 	return loadNodePermissions().Desktop
 }
@@ -225,8 +229,6 @@ func buildDiagnosticJobHandlers(shellEnabled bool, indexesDir string) map[string
 		"IOS_BUILD":            jobs.NewIOSBuildHandler(""),
 		"ANDROID_BUILD":        jobs.NewAndroidBuildHandler(""),
 		"GOMOBILE_BUILD":       jobs.NewGomobileBuildHandler(""),
-		"COBROWSE":             jobs.NewCobrowseHandler(),
-		"COBROWSE_SESSION":     jobs.NewCobrowseSessionHandler(),
 		"FILE_INDEX":           fileIndexHandler,
 		"FILE_SEMANTIC_SEARCH": fileSemanticSearchHandler,
 		"HTTP_PROXY":           &jobs.HTTPProxyHandler{},

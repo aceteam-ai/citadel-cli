@@ -75,6 +75,7 @@ policy even when their users and home directories differ.
 | Permission  | Surface                                  | Default |
 |-------------|------------------------------------------|---------|
 | `console`   | Terminal/shell WebSocket access          | **OFF** |
+| `browser`   | Isolated co-browse sessions and tasks | **OFF** |
 | `desktop`   | Screen/VNC, screenshots, remote actions  | **OFF** |
 | `files`     | Filesystem browse/host (FILE_* jobs)     | **OFF** |
 | `shell`     | `SHELL_COMMAND` (arbitrary code as root)  | **OFF** |
@@ -112,6 +113,28 @@ actual access:
 - **Fail-closed:** a surface that is enabled but has **no passcode set** stays
   denied. Enablement without a passcode never silently opens the surface.
 
+Dispatched `COBROWSE`, `COBROWSE_TASK`, and `COBROWSE_SESSION` jobs require live
+Browser permission and a configured node passcode in the job payload. A locally enrolled setup-page
+posture waives the passcode only for session jobs with its public-only browser
+policy; Browser permission is still required. Desktop controls real-screen
+capture and input independently.
+
+Use the Control Center Built-in Services **Browser** toggle or
+`citadel permission browser on|off`. Changes take effect on the next job and
+produce the standard `[permission] audit browser=on|off actor=human via=...` line.
+Control Center records the same audit line for each permission toggle.
+Remote `APPLY_DEVICE_CONFIG` accepts `browserEnabled` on the same per-node stream
+as `desktopEnabled`; setup posture blocks remote grants while allowing revocation.
+Heartbeats report the saved `permissions.browser` value and the worker's applied
+Browser value separately.
+A disabled Browser returns `browser_disabled` with instructions to enable it.
+
+When loading an older permissions file without `browser`, Browser inherits the
+stored `desktop` value. A file with a setup posture retains its existing
+co-browse session access even when Desktop is off. Other previously denied
+nodes stay denied. Saving writes an explicit `browser` value, so later Desktop
+changes do not change Browser. Explicit `browser: false` always stays off.
+
 ### Enforcement points (all must hold; each fails closed)
 
 1. **Advertisement** (`internal/status/capabilities_flags.go`): the heartbeat
@@ -147,13 +170,15 @@ actual access:
      {"reason":"<code>","message":"<human readable>"}
      ```
 
-     `reason` is exactly one of three codes, checked in this order:
+     The common `reason` codes, in the order they are checked:
 
      | `reason` | When | Frontend prompt |
      |----------|------|-----------------|
      | `shell_disabled` | The shell surface is off (`shell: false`). | Offer "enable Shell". |
      | `passcode_not_set` | Shell is enabled but **no** node passcode is configured, so there is nothing to check against. | Offer "set a node passcode". |
      | `passcode_invalid` | A passcode **is** configured but the payload passcode is absent or wrong. | Re-prompt for the correct passcode. |
+     | `containment_unavailable` | The node cannot contain every process a shell job starts, so the command did not run. Linux needs cgroup v2 on kernel 5.14 or later and a cgroup the worker owns; macOS is not supported. | Say that shell is unavailable on this node, and why. |
+     | `permission_revoked` | Shell was turned off while the command ran. The command and everything it started were killed. | Report the command as stopped. |
 
      The node distinguishes `passcode_not_set` from `passcode_invalid` via a
      `HasPasscode` signal (reports only whether a passcode exists, never the hash)

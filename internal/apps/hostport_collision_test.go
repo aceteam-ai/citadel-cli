@@ -115,10 +115,12 @@ func publishedHostPorts(composeYAML string) ([]int, error) {
 		services.EnvDiffusersHostPort:      services.DiffusersHostPort,
 		services.EnvClaudecodeHostPort:     services.ClaudecodeHostPort,
 		services.EnvBonsaiHostPort:         services.BonsaiHostPort,
+		services.EnvLlamAmpereHostPort:     services.LlamAmpereHostPort,
 		services.EnvTTSHostPort:            services.TTSHostPort,
 		services.EnvUnlimitedOCRHostPort:   services.UnlimitedOCRHostPort,
 		services.EnvOmniVoiceHostPort:      services.OmniVoiceHostPort,
 		services.EnvGraniteDoclingHostPort: services.GraniteDoclingHostPort,
+		services.EnvBasaltHostPort:         services.BasaltHostPort,
 		services.EnvSanottsHostPort:        services.SanottsHostPort,
 	}
 

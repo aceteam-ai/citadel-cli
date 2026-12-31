@@ -38,6 +38,7 @@ const (
 	// citadel process itself.
 	EnvVLLMHost           = "CITADEL_VLLM_HOST"
 	EnvLlamacppHostPort   = "CITADEL_LLAMACPP_HOST_PORT"
+	EnvLlamAmpereHostPort = "CITADEL_LLAMAMPERE_HOST_PORT"
 	EnvVLLMHostPort       = "CITADEL_VLLM_HOST_PORT"
 	EnvExtractionHostPort = "CITADEL_EXTRACTION_HOST_PORT"
 	EnvDiffusersHostPort  = "CITADEL_DIFFUSERS_HOST_PORT"
@@ -133,6 +134,9 @@ const (
 	// API on :8000), so `${CITADEL_GRANITE_DOCLING_HOST_PORT}` resolves at
 	// `docker compose up`.
 	EnvGraniteDoclingHostPort = "CITADEL_GRANITE_DOCLING_HOST_PORT"
+	// EnvBasaltHostPort carries the host port for the basalt engine (an embedded
+	// ServiceMap compose serving the OpenAI API on :8080).
+	EnvBasaltHostPort = "CITADEL_BASALT_HOST_PORT"
 )
 
 // Citadel-assigned host ports for the pre-packaged compose services. These are
@@ -247,6 +251,11 @@ const (
 	// kokoro/omnivoice, the service has no auth of its own and its sole consumer
 	// is the co-located citadel worker). CPU-only: no NVIDIA runtime needed.
 	SanottsHostPort = 8219
+	// llamampere: the llama.cpp fork for NVIDIA Ampere (services/compose/
+	// llamampere.yml, citadel-cli#2612). Next free slot in the 8200 block after
+	// basalt's 8220. host 8221 -> container 8080, loopback by default like
+	// llamacpp.
+	LlamAmpereHostPort = 8221
 	// voice-clone: the voice-cloning TTS module (Resemble AI Chatterbox, MIT, the
 	// default; opt-in k2-fsa OmniVoice CC-BY-NC voice design) --
 	// aceteam-ai/citadel-services#28/#29. Next free slot in the 8200 block after
@@ -273,6 +282,10 @@ const (
 	// bound to 127.0.0.1 only: no auth of its own, and its consumer is the
 	// node's own docparse adapter.
 	GraniteDoclingHostPort = 8218
+	// basalt: the Basalt engine for Blackwell GPUs (services/compose/basalt.yml,
+	// citadel-cli#2613). Next free slot after sanotts's 8219. Published on
+	// 127.0.0.1 only: no auth of its own, mesh reach is via the gateway.
+	BasaltHostPort = 8220
 )
 
 // defaultVLLMHostPort is the vLLM host port when CITADEL_VLLM_HOST_PORT is unset.
@@ -390,6 +403,7 @@ var ServiceHostPorts = map[string]int{
 	"meeting":         MeetingdHostPort,
 	"meeting-cdp":     MeetingCDPHostPort,
 	"gotenberg":       GotenbergHostPort,
+	"llamampere":      LlamAmpereHostPort,
 	"bonsai":          BonsaiHostPort,
 	"kokoro":          TTSHostPort,
 	"nvr":             FrigateHostPort,
@@ -400,6 +414,7 @@ var ServiceHostPorts = map[string]int{
 	"radiology":       RadiologyHostPort,
 	"paw-compile":     PAWCompileHostPort,
 	"granite-docling": GraniteDoclingHostPort,
+	"basalt":          BasaltHostPort,
 }
 
 // serviceHostPortEnv maps each managed service to the compose env-var that
@@ -414,6 +429,7 @@ var serviceHostPortEnv = map[string]string{
 	"meeting":         EnvMeetingdHostPort,
 	"meeting-cdp":     EnvMeetingCDPHostPort,
 	"gotenberg":       EnvGotenbergHostPort,
+	"llamampere":      EnvLlamAmpereHostPort,
 	"bonsai":          EnvBonsaiHostPort,
 	"kokoro":          EnvTTSHostPort,
 	"nvr":             EnvFrigateHostPort,
@@ -424,6 +440,7 @@ var serviceHostPortEnv = map[string]string{
 	"radiology":       EnvRadiologyHostPort,
 	"paw-compile":     EnvPAWCompileHostPort,
 	"granite-docling": EnvGraniteDoclingHostPort,
+	"basalt":          EnvBasaltHostPort,
 }
 
 // HostPortEnv returns "KEY=value" entries for every citadel-managed host port,
@@ -548,6 +565,11 @@ const (
 	// TerminalPort/CobrowseStreamPort, the other mesh-only TCP listeners in
 	// this block.
 	EgressRelayPort = 7861
+	// ModelHostPort is the preferred loopback port of the per-user local model
+	// host (internal/localmodels.Host). It sits in the 8200 block but is
+	// citadel's own listener, not a module publish. The host falls back to a
+	// free port when this one is taken, so read the live port from its state file.
+	ModelHostPort = 8222
 )
 
 // ReservedCitadelPorts is the set of host ports owned by citadel's own
@@ -573,6 +595,7 @@ var ReservedCitadelPorts = map[int]string{
 	LiveKitUDPMuxPort:  "livekit-udp-mux",
 	WyzeBridgeRTSPPort: "wyze-bridge-rtsp",
 	EgressRelayPort:    "egress-relay",
+	ModelHostPort:      "local-model-host",
 }
 
 // AppsPortRange is the inclusive range apps auto-allocate host ports from

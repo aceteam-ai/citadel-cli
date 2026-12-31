@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,6 +108,12 @@ var startSessionPublicEffectProxy = func(onRefused func(scheme, host string)) (*
 	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused, HoldTraffic: true})
 }
 
+// A standby session runs without interception until it is armed, so its proxy
+// starts open and adds no address policy the node did not ask for.
+var startSessionStandbyProxy = func(onRefused func(scheme, host string)) (*browserurl.EgressGuard, error) {
+	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused, AllowAllAddresses: true})
+}
+
 // egressAuditMaxHosts bounds the distinct destinations one session logs, so a
 // page cannot flood the log by requesting many hosts.
 const egressAuditMaxHosts = 32
@@ -201,6 +208,11 @@ func verifyEgressRoute(proc *cobrowseProc, g *browserurl.EgressGuard) error {
 	if proc == nil || proc.debugPort <= 0 {
 		return errEgressNotRouted
 	}
+	probe, err := g.NewCanaryProbe()
+	if err != nil {
+		return fmt.Errorf("egress route check: %w", err)
+	}
+	defer probe.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), egressCanaryWait)
 	defer cancel()
 	ws, err := fetchCDPBrowserWSContext(ctx, proc.debugPort)
@@ -211,14 +223,14 @@ func verifyEgressRoute(proc *cobrowseProc, g *browserurl.EgressGuard) error {
 	if !strings.HasPrefix(ws, prefix) || (proc.browserID != "" && ws != prefix+proc.browserID) {
 		return fmt.Errorf("public-only route check: %w", errCDPImpostor)
 	}
-	res, err := cdpDialAndSendContext(ctx, ws, "Target.createTarget", map[string]any{"url": g.CanaryURL(), "background": true})
+	res, err := cdpDialAndSendContext(ctx, ws, "Target.createTarget", map[string]any{"url": probe.URL(), "background": true})
 	if err != nil {
 		return fmt.Errorf("public-only route check: %w", err)
 	}
 	if tid, _ := res["targetId"].(string); tid != "" {
 		defer closeCanaryTarget(proc.debugPort, ws, tid)
 	}
-	for !g.CanarySeen() {
+	for !probe.Seen() {
 		select {
 		case <-ctx.Done():
 			return errEgressNotRouted
@@ -242,6 +254,8 @@ func startEgressForLaunch(id string, lo *LaunchOptions, effect, publicOnly bool)
 		if publicOnly {
 			start = startSessionPublicEffectProxy
 		}
+	} else if !publicOnly {
+		start = startSessionStandbyProxy
 	}
 	g, err := start(newEgressAudit(id).refused)
 	if err != nil {
@@ -250,6 +264,11 @@ func startEgressForLaunch(id string, lo *LaunchOptions, effect, publicOnly bool)
 	lo.ProxyServer = g.ProxyURL()
 	lo.Detach = false
 	lo.UseContainer = false
+	if effect {
+		// A protected page may request speculative work without an action.
+		// Disable Chromium's own background network activity as well.
+		lo.Quiet = true
+	}
 	return g, nil
 }
 
@@ -312,6 +331,11 @@ func (m *CobrowseSessionManager) stopUnguarded(id string) bool {
 	}
 	m.mu.Lock()
 	s, ok := m.sessions[id]
+	if ok {
+		s.mu.Lock()
+		s.closeRecordingDriverLocked()
+		s.mu.Unlock()
+	}
 	delete(m.sessions, id)
 	m.mu.Unlock()
 	if !ok {
@@ -425,9 +449,15 @@ func closeCanaryTarget(port int, browserWS, targetID string) {
 	}
 }
 
-// egressFirstNavigateWait bounds pinning the page and sending the deferred
-// start-URL navigation (not the page load; startSession settles that).
-const egressFirstNavigateWait = 10 * time.Second
+// egressFirstNavigateWait bounds pinning the page, sending the deferred
+// start-URL navigation and waiting for its reply (not the page load;
+// startSession settles that). A variable only so tests need not sleep.
+var egressFirstNavigateWait = 10 * time.Second
+
+// errFirstLoadPending reports that the start URL was sent but the browser had
+// not answered in time. Chrome answers Page.navigate only once the server's
+// response headers arrive, so this is a slow page, not a failed navigation.
+var errFirstLoadPending = errors.New("the start page has not answered yet")
 
 // egressFirstNavigate sends a guarded session's start URL once, after the
 // route check. A package var so unit tests without a browser record it.
@@ -440,16 +470,20 @@ var egressFirstNavigate = func(ctx context.Context, s *cobrowseSession, url stri
 // before that page's debugger endpoint accepts a connection, so a failure to
 // pin or to dial is retried with a short backoff until ctx ends. Once the
 // command may have been sent nothing is retried: a start URL may be single
-// use and must be requested at most once.
+// use and must be requested at most once. A reply that does not arrive before
+// ctx ends is errFirstLoadPending; any other failure is returned as is.
 func firstNavigateWithRetry(ctx context.Context, pinFn func() (pin, error), url string) error {
 	backoff := 100 * time.Millisecond
 	var last error
 	for {
 		p, err := pinFn()
 		if err == nil {
-			_, err = p.cdp("Page.navigate", map[string]any{"url": url})
+			_, err = p.cdpCtx(ctx, "Page.navigate", map[string]any{"url": url})
 			if err == nil {
 				return nil
+			}
+			if isCDPReadTimeout(err) {
+				return errFirstLoadPending
 			}
 			if !isCDPDialError(err) {
 				return err
@@ -470,6 +504,13 @@ func firstNavigateWithRetry(ctx context.Context, pinFn func() (pin, error), url 
 // isCDPDialError reports a failure before any command reached the browser.
 func isCDPDialError(err error) bool {
 	return err != nil && strings.HasPrefix(err.Error(), "CDP dial:")
+}
+
+// isCDPReadTimeout reports that a command was written but its reply did not
+// arrive in time. A dropped connection is not a timeout.
+func isCDPReadTimeout(err error) bool {
+	var ne net.Error
+	return err != nil && strings.HasPrefix(err.Error(), "CDP read:") && errors.As(err, &ne) && ne.Timeout()
 }
 
 // clearSessionRestore removes a profile's saved session state (open tabs and
