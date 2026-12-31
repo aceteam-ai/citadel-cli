@@ -28,6 +28,7 @@ var ErrExternalProtocolProofRequired = errors.New("effect guard requires a nativ
 
 // No host is enabled by default. A platform-specific blocked-launch fixture
 // must pass on that OS before its implementation may replace this function.
+// Windows does so in cobrowse_runner_windows.go.
 // Tests of request interception substitute it without claiming host proof.
 var externalProtocolLaunchProven = func() bool { return false }
 

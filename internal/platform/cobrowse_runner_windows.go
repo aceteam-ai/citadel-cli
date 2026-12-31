@@ -36,6 +36,14 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+// The effect guard cannot hold an external-protocol launch, so it may run
+// only where the browser is shown not to make one. On Windows that is
+// TestWindowsRealBrowserEffectGuardBlocksExternalProtocol, which the Windows
+// CI job runs against Chrome and Edge. Remove this if that test is removed.
+func init() {
+	externalProtocolLaunchProven = func() bool { return true }
+}
+
 // stillActive is GetExitCodeProcess's STILL_ACTIVE sentinel.
 const stillActive = 259
 
