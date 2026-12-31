@@ -273,10 +273,15 @@ type pin struct {
 }
 
 func (p pin) cdp(method string, params map[string]any) (map[string]any, error) {
+	return p.cdpCtx(context.Background(), method, params)
+}
+
+// cdpCtx is cdp under the caller's context.
+func (p pin) cdpCtx(ctx context.Context, method string, params map[string]any) (map[string]any, error) {
 	if p.ws == "" {
-		return cdpCommand(p.port, method, params)
+		return cdpCommandContext(ctx, p.port, method, params)
 	}
-	return cdpDialAndSend(p.ws, method, params)
+	return cdpDialAndSendContext(ctx, p.ws, method, params)
 }
 
 // Call makes pin a cdpCaller that connects per call; budgeted actions use
@@ -1331,7 +1336,7 @@ func decodeExtractValue(selector string, val any) (ExtractResult, error) {
 	text, _ := obj["text"].(string)
 	truncated, _ := obj["truncated"].(bool)
 	dropped, _ := obj["dropped_nodes"].(float64)
-	result := ExtractResult{Text: text, Truncated: truncated, DroppedNodes: int(dropped)}
+	result := ExtractResult{Text: stripInvisibleText(text), Truncated: truncated, DroppedNodes: int(dropped)}
 	if rawAttrs, ok := obj["attrs"].(map[string]any); ok && len(rawAttrs) > 0 {
 		result.Attrs = make(map[string]string, len(rawAttrs))
 		for k, v := range rawAttrs {

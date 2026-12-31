@@ -66,9 +66,12 @@ type cdpClient struct {
 
 	// onFrame is invoked only after the frame worker verifies the captured DOM.
 	// It must not block for long (it feeds the coalescing single-slot holder).
-	onFrame       func(screencastFrame)
-	frameQueue    chan screencastFrame
-	unsafeCapture atomic.Bool
+	onFrame                func(screencastFrame)
+	frameQueue             chan screencastFrame
+	recorderGuardMu        sync.RWMutex
+	onRecorderNavigation   func(string, bool)
+	recorderCaptureAllowed func() bool
+	unsafeCapture          atomic.Bool
 	// captureUnavailable tells the viewer to clear its last verified image
 	// while a new frame cannot pass the mask guard.
 	captureUnavailable atomic.Bool
@@ -285,6 +288,10 @@ func (c *cdpClient) readLoop() {
 			go c.Close()
 			continue
 		}
+		if msg.Method == "Page.frameNavigated" {
+			c.handleRecorderNavigation(msg.Params)
+			continue
+		}
 		if msg.Method == "Page.javascriptDialogOpening" {
 			c.recordDialog(msg.Params)
 			continue
@@ -297,6 +304,42 @@ func (c *cdpClient) readLoop() {
 			continue // event we ignore
 		}
 		c.handleScreencastFrame(msg.Params)
+	}
+}
+
+func (c *cdpClient) setRecorderOriginGuard(onNavigation func(string, bool), captureAllowed func() bool) {
+	c.recorderGuardMu.Lock()
+	c.onRecorderNavigation = onNavigation
+	c.recorderCaptureAllowed = captureAllowed
+	c.recorderGuardMu.Unlock()
+}
+
+func (c *cdpClient) recorderAllowed() bool {
+	c.recorderGuardMu.RLock()
+	allowed := c.recorderCaptureAllowed
+	c.recorderGuardMu.RUnlock()
+	return allowed == nil || allowed()
+}
+
+func (c *cdpClient) handleRecorderNavigation(raw json.RawMessage) {
+	c.recorderGuardMu.RLock()
+	onNavigation := c.onRecorderNavigation
+	c.recorderGuardMu.RUnlock()
+	if onNavigation == nil {
+		return
+	}
+	var event struct {
+		Frame struct {
+			ParentID string `json:"parentId"`
+			URL      string `json:"url"`
+		} `json:"frame"`
+	}
+	if err := json.Unmarshal(raw, &event); err != nil {
+		onNavigation("", false)
+		return
+	}
+	if event.Frame.ParentID == "" {
+		onNavigation(event.Frame.URL, true)
 	}
 }
 
@@ -403,7 +446,7 @@ func (c *cdpClient) forwardVerifiedFrames() {
 		case <-c.done:
 			return
 		case frame := <-c.frameQueue:
-			if c.unsafeCapture.Load() {
+			if c.unsafeCapture.Load() || !c.recorderAllowed() {
 				continue
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -428,6 +471,10 @@ func (c *cdpClient) forwardVerifiedFrames() {
 			if remask {
 				err = guard.Verify(call)
 				if err == nil {
+					if !c.recorderAllowed() {
+						cancel()
+						continue
+					}
 					// The triggering screencast image predates the new mask.
 					// Capture a fresh image after verification so an open root
 					// does not leave the viewer waiting for another repaint.
@@ -470,7 +517,7 @@ func (c *cdpClient) forwardVerifiedFrames() {
 				}
 				continue
 			}
-			if !c.unsafeCapture.Load() && !c.needsMask.Load() {
+			if !c.unsafeCapture.Load() && !c.needsMask.Load() && c.recorderAllowed() {
 				failures = 0
 				c.captureUnavailable.Store(false)
 				c.onFrame(frame)

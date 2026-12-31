@@ -64,7 +64,7 @@ func CollapsePageText(raw string) string {
 			continue
 		}
 		// Cc (controls) and Cf (bidi marks, zero-width characters).
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) {
 			continue
 		}
 		if space {

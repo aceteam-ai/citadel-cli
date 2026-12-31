@@ -97,6 +97,16 @@ func invocationSummary(cmd *cobra.Command, args []string) string {
 	return fullCmd
 }
 
+// Only the root-owned firewall setup leaves can run before node startup.
+func isSandboxFirewallCommand(cmd *cobra.Command) bool {
+	switch cmd.CommandPath() {
+	case "citadel sandbox-firewall install", "citadel sandbox-firewall apply":
+		return true
+	default:
+		return false
+	}
+}
+
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
 	Use:   "citadel",
@@ -147,6 +157,10 @@ control center. All other subcommands are for scripting and advanced use.`,
 		// None of them may install CA trust, repair or check for an update, or
 		// touch node state (citadel-cli#1536).
 		if isCIRunnerCommand(cmd) {
+			return
+		}
+		// The root-owned sandbox firewall setup must work before node startup.
+		if isSandboxFirewallCommand(cmd) {
 			return
 		}
 		// The workspace helper runs inside an isolated container and has no

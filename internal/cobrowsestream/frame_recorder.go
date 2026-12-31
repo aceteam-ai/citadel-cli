@@ -164,6 +164,12 @@ func (r *FrameRecorder) Pause(reason string, now time.Time) error {
 func (r *FrameRecorder) pauseLocked(reason string, now time.Time) error {
 	r.hold.pause()
 	err := r.finish(false)
+	r.artifacts.mu.Lock()
+	paused := r.artifacts.state == recordingPaused
+	r.artifacts.mu.Unlock()
+	if paused {
+		return err
+	}
 	return errors.Join(err, r.artifacts.Pause(reason, now))
 }
 

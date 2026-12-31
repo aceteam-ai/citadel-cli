@@ -3,8 +3,24 @@ package platform
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 )
+
+// stripInvisibleText removes characters that cannot be seen in extracted text.
+// Line breaks and tabs remain available to callers that preserve whitespace.
+func stripInvisibleText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return r
+		}
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
 
 // visibleTextScript uses the same rendered-text checks as Snapshot for page
 // signals and extract. Keeping one visibility policy prevents the reads from
@@ -16,6 +32,9 @@ function visibleText(root, limit) {
   var walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (var node = walk.nextNode(); node; node = walk.nextNode()) {
     var value = perceivable.text(node);
+    value = value.replace(/[\p{Cc}\p{Cf}\p{Variation_Selector}]/gu,
+      function(ch) { return ch === "\n" || ch === "\r" || ch === "\t" ? ch : ""; });
+    if (!value) continue;
     if (out && !/\s$/.test(out) && !/^\s/.test(value)) value = " " + value;
     if (value.length > limit-out.length) truncated = true;
     if (out.length < limit) out += value.slice(0, limit-out.length);
