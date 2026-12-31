@@ -157,6 +157,11 @@ type fileInputFake struct {
 	// onFrameTree runs on every Page.getFrameTree.
 	onFrameTree func(n int)
 	trees       int
+	// resolveEmpty makes DOM.resolveNode find nothing, like a node lookup
+	// that fails for a reason other than the frame moving.
+	resolveEmpty bool
+	// onSetFiles runs while DOM.setFileInputFiles is in flight.
+	onSetFiles func()
 }
 
 func (ff *fileInputFake) install(f *fakeCDPServer) {
@@ -171,6 +176,7 @@ func (ff *fileInputFake) install(f *fakeCDPServer) {
 	f.custom = func(method string, params map[string]any) (map[string]any, bool) {
 		ff.mu.Lock()
 		frames, spoof, hook := ff.frames, ff.spoofURL, ff.onFrameTree
+		resolveEmpty, onSet := ff.resolveEmpty, ff.onSetFiles
 		ff.mu.Unlock()
 		switch method {
 		case "Page.getFrameTree":
@@ -205,8 +211,13 @@ func (ff *fileInputFake) install(f *fakeCDPServer) {
 			}
 		case "DOM.describeNode":
 			return map[string]any{"node": map[string]any{"backendNodeId": float64(7)}}, true
+		case "DOM.setFileInputFiles":
+			if onSet != nil {
+				onSet()
+				return map[string]any{}, true
+			}
 		case "DOM.resolveNode":
-			if params["executionContextId"] != float64(42) {
+			if resolveEmpty || params["executionContextId"] != float64(42) {
 				return map[string]any{}, true
 			}
 			return map[string]any{"object": map[string]any{"objectId": "obj1"}}, true
