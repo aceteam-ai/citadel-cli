@@ -203,7 +203,7 @@ func TestEffectProxyKeepsNodePublicOnlyPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if lo.ProxyServer != guard.ProxyURL() || lo.Detach || lo.UseContainer {
+		if lo.ProxyServer != guard.ProxyURL() || lo.Detach || lo.UseContainer || !lo.Quiet {
 			t.Fatalf("guarded launch options: %+v", lo)
 		}
 		guard.Close()
@@ -349,6 +349,55 @@ func TestLocalModeIgnoresNodeEgress(t *testing.T) {
 	}
 	if st.Egress != "" || len(e.guards) != 0 {
 		t.Fatalf("local mode got a node guard: egress=%q guards=%d", st.Egress, len(e.guards))
+	}
+}
+
+func TestLocalGuardCanaryPrecedesFirstPage(t *testing.T) {
+	e := newEgressEnv(t)
+	guard, err := browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	m.SetLaunchOptions(LaunchOptions{ProxyServer: guard.ProxyURL(), EgressGuard: guard, Quiet: true})
+	defer m.StopAll()
+	st, err := m.StartSession("https://example.com/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Egress != EgressPublicOnly || e.routed != 1 || len(e.guards) != 0 {
+		t.Fatalf("local guard status=%q checks=%d node guards=%d", st.Egress, e.routed, len(e.guards))
+	}
+	if got := e.events; len(got) < 3 || got[0] != "launch about:blank" || got[1] != "route-check" || got[2] != "navigate https://example.com/start" {
+		t.Fatalf("local route order = %v", got)
+	}
+	if !guardListening(guard) {
+		t.Fatal("manager took custody of the local owner's guard")
+	}
+}
+
+func TestLocalGuardCanaryFailureRefusesSession(t *testing.T) {
+	e := newEgressEnv(t)
+	e.routeErr = errEgressNotRouted
+	guard, err := browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	m.SetLaunchOptions(LaunchOptions{ProxyServer: guard.ProxyURL(), EgressGuard: guard, Quiet: true})
+	if _, err := m.StartSession("https://example.com/start"); !errors.Is(err, errEgressNotRouted) {
+		t.Fatalf("unrouted local browser start = %v", err)
+	}
+	if e.stops != 1 || len(m.List()) != 0 {
+		t.Fatalf("unrouted browser stops=%d sessions=%d", e.stops, len(m.List()))
+	}
+	if len(e.events) != 2 || e.events[0] != "launch about:blank" || e.events[1] != "route-check" {
+		t.Fatalf("unrouted local page was opened: %v", e.events)
+	}
+	if !guardListening(guard) {
+		t.Fatal("failed session closed the local owner's guard")
 	}
 }
 
@@ -752,16 +801,17 @@ func TestEgressPersistentProfileCannotRestoreTabs(t *testing.T) {
 	}
 }
 
-// TestStandbyRestoresTabsOnlyWithoutOtherPolicy: a standby session keeps its
-// saved tabs only when standby is the sole reason for its guard. With
-// download deny or a public-only node, a restored tab could load too early.
-func TestStandbyRestoresTabsOnlyWithoutOtherPolicy(t *testing.T) {
+// TestStandbyClearsRestoredTabsBeforeDownloadPolicy checks that a saved tab
+// cannot load before the standby browser's download policy is armed.
+func TestStandbyClearsRestoredTabsBeforeDownloadPolicy(t *testing.T) {
+	previousProof := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previousProof })
 	for _, tc := range []struct {
 		name                     string
 		publicOnly, downloadDeny bool
-		keepTabs                 bool
 	}{
-		{name: "standby only", keepTabs: true},
+		{name: "standby only"},
 		{name: "download deny", downloadDeny: true},
 		{name: "public only", publicOnly: true},
 		{name: "both", publicOnly: true, downloadDeny: true},
@@ -786,8 +836,8 @@ func TestStandbyRestoresTabsOnlyWithoutOtherPolicy(t *testing.T) {
 				t.Fatal("cookies removed")
 			}
 			for _, p := range []string{"Default/Sessions", "Default/Current Tabs", "Default/Last Session", "Profile 1/Sessions"} {
-				if seen[p] != tc.keepTabs {
-					t.Errorf("%s present=%v at launch, want %v", p, seen[p], tc.keepTabs)
+				if seen[p] {
+					t.Errorf("%s restored before launch policy", p)
 				}
 			}
 		})
@@ -1071,8 +1121,65 @@ func TestFirstNavigateFailsClosedAndNeverResends(t *testing.T) {
 	defer cancel2()
 	if err := firstNavigateWithRetry(ctx2, dropPin, "https://a.example/"); err == nil {
 		t.Fatal("a dropped reply should fail the navigation")
+	} else if errors.Is(err, errFirstLoadPending) {
+		t.Fatal("a dropped connection was reported as a slow page")
 	}
 	if sends.Load() != 1 {
 		t.Fatalf("Page.navigate sent %d times, want 1", sends.Load())
+	}
+}
+
+// TestGuardedSlowStartPageIsPending: the browser accepts Page.navigate but does
+// not answer until the server does. The session survives with a pending first
+// load, the start URL is sent once, and the marker clears when the page lands.
+func TestGuardedSlowStartPageIsPending(t *testing.T) {
+	realNavigate := egressFirstNavigate
+	newEgressEnv(t)
+	egressFirstNavigate = realNavigate // newEgressEnv's cleanup restores it
+	prevWait := egressFirstNavigateWait
+	egressFirstNavigateWait = 500 * time.Millisecond
+	t.Cleanup(func() { egressFirstNavigateWait = prevWait })
+
+	f := startFakeCDPServer(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var landed atomic.Bool
+	f.mu.Lock()
+	f.custom = func(method string, _ map[string]any) (map[string]any, bool) {
+		if method == "Page.navigate" {
+			<-release
+		}
+		return nil, false
+	}
+	f.listedURL = func() string {
+		if landed.Load() {
+			return slowStartURL
+		}
+		return "about:blank"
+	}
+	f.mu.Unlock()
+	installFixedPortLauncher(t, f.port)
+
+	guard, err := browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	m.SetLaunchOptions(LaunchOptions{ProxyServer: guard.ProxyURL(), EgressGuard: guard, Quiet: true})
+	defer m.StopAll()
+	st, err := m.StartSession(slowStartURL)
+	if err != nil {
+		t.Fatalf("a slow start page ended the session: %v", err)
+	}
+	if st.FirstLoad != FirstLoadPending || st.PendingOrigin != "https://slow.example:8443" {
+		t.Fatalf("first_load/origin = %q / %q, want pending + origin", st.FirstLoad, st.PendingOrigin)
+	}
+	landed.Store(true)
+	if got, ok := m.SessionStatus(st.ID); !ok || got.FirstLoad != "" || got.URL != slowStartURL {
+		t.Fatalf("after the page lands: %+v (found %v), want the marker cleared", got, ok)
+	}
+	if n := len(f.callsFor("Page.navigate")); n != 1 {
+		t.Fatalf("Page.navigate sent %d times, want 1", n)
 	}
 }

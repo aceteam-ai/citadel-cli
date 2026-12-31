@@ -16,8 +16,82 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  macos:
+    name: Build unsigned macOS release images
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'release/') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: [self-hosted, macOS, citadel-nosign]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.21.1'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Use pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Install desktop packages
+        working-directory: desktop
+        run: npm ci
+      - name: Build both disk images and their exact CLI archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          input_dir="$RUNNER_TEMP/citadel-macos-inputs"
+          mkdir -p "$input_dir"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            case "$target" in
+              aarch64-apple-darwin) arch=arm64 ;;
+              x86_64-apple-darwin) arch=amd64 ;;
+            esac
+            CITADEL_RELEASE_VERSION="$version" desktop/scripts/build-macos-dmg.sh "$target"
+            bundle="desktop/src-tauri/target/$target/release/bundle"
+            helper="desktop/src-tauri/binaries/citadel-$target"
+            cmp "$helper" "$bundle/macos/Citadel.app/Contents/MacOS/citadel"
+            dmgs=("$bundle"/dmg/*.dmg)
+            test "${#dmgs[@]}" -eq 1
+            cp "${dmgs[0]}" "$input_dir/citadel_v${version}_darwin_${arch}.dmg"
+            python3 - "$helper" "$input_dir/citadel_v${version}_darwin_${arch}.tar.gz" <<'PY'
+          import pathlib, sys, tarfile
+          helper, destination = map(pathlib.Path, sys.argv[1:])
+          with tarfile.open(destination, 'w:gz') as archive, helper.open('rb') as source:
+              member = tarfile.TarInfo('citadel')
+              member.size = helper.stat().st_size
+              member.mode = 0o755
+              archive.addfile(member, source)
+          PY
+          done
+      - name: Retain unsigned macOS release inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-release-inputs
+          path: ${{ runner.temp }}/citadel-macos-inputs/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   draft:
     name: Draft unsigned release
+    needs: macos
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -72,6 +146,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Download unsigned macOS release inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-release-inputs
+          path: /tmp/citadel-macos-inputs
       - name: Gate, build and draft (never sign or publish)
         id: draft
         env:
@@ -80,6 +159,7 @@ jobs:
           CI_RUN_ID: ${{ github.event.workflow_run.id }}
           DRAFT_RUN_ID: ${{ github.run_id }}
           CITADEL_CI_DARWIN_COPY_DIR: ${{ github.workspace }}/ci-darwin-originals
+          CITADEL_CI_MACOS_INPUT_DIR: /tmp/citadel-macos-inputs
           GOMAXPROCS: '4'
           GOFLAGS: '-p=4'
         run: >-

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -57,6 +59,31 @@ func TestSetContainerCredentialMergesAndTrimsEnvOnly(t *testing.T) {
 	}
 	if err := setContainerCredential(store, d, "gh", []byte("\n")); err == nil {
 		t.Error("empty credential accepted")
+	}
+}
+
+func TestDestroyRefusesADeclaredSession(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("declared session storage is Linux")
+	}
+	dir := declaredCommandTempDir(t)
+	if err := refuseDestroyDeclared(dir, "lane1"); err != nil {
+		t.Fatalf("node with no declarations: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sessions.yaml"), []byte(containerSessionFixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseDestroyDeclared(dir, "lane1"); err == nil || !strings.Contains(err.Error(), "still declared") {
+		t.Fatalf("declared session err = %v", err)
+	}
+	if err := refuseDestroyDeclared(dir, "lane2"); err != nil {
+		t.Fatalf("undeclared session: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sessions.yaml"), []byte("sessions: [unclosed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseDestroyDeclared(dir, "lane2"); err == nil {
+		t.Fatal("unreadable declarations did not refuse")
 	}
 }
 

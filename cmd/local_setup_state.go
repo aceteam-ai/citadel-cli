@@ -67,7 +67,7 @@ func workerCheckReason(what string, uw userWorkerState) string {
 // setupCheck adds the page's id and tone to a doctor line.
 func setupCheck(c localDoctorCheck) localviewer.SetupCheck {
 	return localviewer.SetupCheck{
-		Status: c.Status, What: c.What, Detail: c.Detail, Reason: c.Reason,
+		Status: c.Status, What: c.What, Detail: c.Detail, Display: c.Display, Reason: c.Reason,
 		ID:   strings.ReplaceAll(strings.ToLower(c.What), " ", "_"),
 		Tone: checkTone(c.Status, c.Reason),
 	}

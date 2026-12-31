@@ -90,12 +90,15 @@ type StatusMessage struct {
 // PermissionState mirrors config.Permissions for the heartbeat payload.
 // Kept separate to avoid coupling the heartbeat wire format to the config package.
 type PermissionState struct {
-	Console  bool `json:"console"`
-	Desktop  bool `json:"desktop"`
-	Files    bool `json:"files"`
-	Services bool `json:"services"`
-	SSH      bool `json:"ssh"`
-	Shell    bool `json:"shell"`
+	Browser       bool                 `json:"browser"`
+	ContainerHost bool                 `json:"container_host"`
+	ExpiresAt     map[string]time.Time `json:"expires_at,omitempty"`
+	Console       bool                 `json:"console"`
+	Desktop       bool                 `json:"desktop"`
+	Files         bool                 `json:"files"`
+	Services      bool                 `json:"services"`
+	SSH           bool                 `json:"ssh"`
+	Shell         bool                 `json:"shell"`
 
 	// HasPasscode reports whether the node currently has a passcode set
 	// (config.Permissions.HasPasscode), NOT the hash or plaintext itself
@@ -121,6 +124,7 @@ type PermissionState struct {
 type AppliedPermissionState struct {
 	Console  bool `json:"console"`
 	Desktop  bool `json:"desktop"`
+	Browser  bool `json:"browser"`
 	Files    bool `json:"files"`
 	Services bool `json:"services"`
 	SSH      bool `json:"ssh"`

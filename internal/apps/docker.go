@@ -35,6 +35,34 @@ func DockerAvailable(ctx context.Context, runner CommandRunner) error {
 	return nil
 }
 
+// ContainerAbsent reports whether a failed container inspect means the
+// container does not exist. It is the one absence check for app containers:
+// any other failure (daemon down, permission denied, a missing docker binary)
+// is not absence and must not be treated as such.
+func ContainerAbsent(output string, err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(output + " " + err.Error())
+	return strings.Contains(lower, "no such object") || strings.Contains(lower, "no such container")
+}
+
+// ContainerNameConflict reports whether a docker run failed because another
+// container already holds the name.
+func ContainerNameConflict(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "is already in use")
+}
+
+// ConflictGuidance tells the operator how to handle an unfamiliar container
+// that holds an app's name. It asks for an inspect before any removal and keeps
+// the app's data.
+func ConflictGuidance(appName string) string {
+	name := ContainerName(appName)
+	return fmt.Sprintf("a container named %s already exists and was not created by this install; "+
+		"inspect it first with: docker inspect %s; remove it only if it is not needed (docker rm -f %s), "+
+		"then retry; app data is kept", name, name, name)
+}
+
 // ContainerName returns the standardised container name for an app.
 func ContainerName(appName string) string {
 	return "citadel-app-" + appName

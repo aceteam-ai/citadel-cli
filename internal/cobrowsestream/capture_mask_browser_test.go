@@ -207,7 +207,7 @@ func TestCaptureMaskAllowsSameOriginObjectAndPDFEmbedInRealBrowser(t *testing.T)
 	if os.Getenv("CITADEL_COBROWSE_BROWSER_IT") == "" && os.Getenv("CITADEL_REAL_BROWSER_TESTS") == "" {
 		t.Skip("real browser test")
 	}
-	cdp, done := maskBrowserSession(t, `<!doctype html><body><object data="/synthetic-object" type="text/html"></object><embed src="/synthetic.pdf" type="application/pdf">`, nil)
+	cdp, done := maskBrowserSession(t, `<!doctype html><body><object data="/synthetic-object" type="text/html"></object>`, nil)
 	defer done()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -225,8 +225,19 @@ func TestCaptureMaskAllowsSameOriginObjectAndPDFEmbedInRealBrowser(t *testing.T)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	// Start the PDF only after the object is ready so the two load clocks
+	// cannot accidentally collapse into one on a fast test host.
+	if _, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+		"expression": `(() => { const embed = document.createElement('embed'); embed.src = '/synthetic.pdf'; embed.type = 'application/pdf'; document.body.append(embed); })()`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The object input and PDF plugin have separate load clocks. Wait for the
+	// PDF document's isolated world before asserting that a still is allowed.
+	waitForEmbeddedPDFReady(t, ctx, cdp)
 	if _, err := cdp.captureFirstFrame(ctx, 60); err != nil {
-		t.Fatalf("embedded document refused still capture: %v", err)
+		frameTree, frameErr := cdp.command(ctx, "Page.getFrameTree", nil)
+		t.Fatalf("embedded document refused still capture: %v; frame tree: %v (%v)", err, frameTree, frameErr)
 	}
 	if err := cdp.startScreencast(60, 800, 600, 1); err != nil {
 		t.Fatalf("embedded document refused viewer stream: %v", err)
@@ -247,6 +258,57 @@ func TestCaptureMaskAllowsSameOriginObjectAndPDFEmbedInRealBrowser(t *testing.T)
 	if inner["value"] != "rgba(0, 0, 0, 0)" {
 		t.Fatalf("same-origin object input was not masked: %v", inner)
 	}
+}
+
+func waitForEmbeddedPDFReady(t *testing.T, ctx context.Context, cdp *cdpClient) {
+	t.Helper()
+	if _, err := cdp.command(ctx, "Page.enable", nil); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		before, err := cdp.command(ctx, "Page.getFrameTree", nil)
+		if err == nil {
+			id, loader := embeddedPDFFrame(before)
+			if id != "" {
+				world, err := cdp.command(ctx, "Page.createIsolatedWorld", map[string]any{
+					"frameId": id, "worldName": "pdf-readiness-probe",
+				})
+				if err == nil && world["executionContextId"] != nil {
+					result, err := cdp.command(ctx, "Runtime.evaluate", map[string]any{
+						"contextId":  world["executionContextId"],
+						"expression": "document.readyState === 'complete'", "returnByValue": true,
+					})
+					value, _ := result["result"].(map[string]any)
+					if err == nil && value["value"] == true {
+						after, err := cdp.command(ctx, "Page.getFrameTree", nil)
+						if nextID, nextLoader := embeddedPDFFrame(after); err == nil && nextID == id && nextLoader == loader {
+							return
+						}
+					}
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			t.Fatal("PDF embed frame did not become ready")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func embeddedPDFFrame(response map[string]any) (string, string) {
+	tree, _ := response["frameTree"].(map[string]any)
+	children, _ := tree["childFrames"].([]any)
+	for _, child := range children {
+		row, _ := child.(map[string]any)
+		frame, _ := row["frame"].(map[string]any)
+		url, _ := frame["url"].(string)
+		id, _ := frame["id"].(string)
+		loader, _ := frame["loaderId"].(string)
+		if frame["mimeType"] == "application/pdf" && strings.HasSuffix(url, "/synthetic.pdf") && id != "" && loader != "" {
+			return id, loader
+		}
+	}
+	return "", ""
 }
 
 func captureMaskObserverCount(t *testing.T, ctx context.Context, cdp *cdpClient) int {

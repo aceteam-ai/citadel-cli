@@ -55,6 +55,7 @@ func TestApplyDeviceConfigRespectsSetupPosture(t *testing.T) {
 	for _, c := range []struct{ key, label string }{
 		{"consoleEnabled", "Console"},
 		{"desktopEnabled", "Desktop"},
+		{"browserEnabled", "Browser"},
 		{"filesEnabled", "Files"},
 		{"shellEnabled", "Shell"},
 	} {
@@ -68,7 +69,7 @@ func TestApplyDeviceConfigRespectsSetupPosture(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if p.Console || p.Desktop || p.Files || p.Shell || p.SetupPosture == "" || !p.CobrowsePublicOnly {
+			if p.Console || p.Desktop || p.Browser || p.Files || p.Shell || p.SetupPosture == "" || !p.CobrowsePublicOnly {
 				t.Fatalf("%s=true changed the posture: %+v", c.key, p)
 			}
 		})
@@ -85,14 +86,14 @@ func TestApplyDeviceConfigRespectsSetupPosture(t *testing.T) {
 	})
 	t.Run("turning off still applies", func(t *testing.T) {
 		base := setupPosturePerms()
-		base.Files, base.Shell = true, true // the human allowed them on the PC
+		base.Files, base.Shell, base.Browser = true, true, true // the human allowed them on the PC
 		h, dir := postureHandler(t, base)
-		out := runDeviceConfig(t, h, map[string]any{"deviceName": "pc", "filesEnabled": false, "shellEnabled": false})
+		out := runDeviceConfig(t, h, map[string]any{"deviceName": "pc", "filesEnabled": false, "shellEnabled": false, "browserEnabled": false})
 		if strings.Contains(out, "Refused") {
 			t.Fatalf("turning off was refused: %q", out)
 		}
 		p, _ := citadelconfig.LoadPermissionsStrict(dir)
-		if p.Files || p.Shell || p.SetupPosture == "" {
+		if p.Files || p.Shell || p.Browser || p.SetupPosture == "" {
 			t.Fatalf("turning off did not apply, or dropped the marker: %+v", p)
 		}
 	})

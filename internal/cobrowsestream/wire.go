@@ -56,12 +56,15 @@ func (m InitMessage) Marshal() ([]byte, error) { return json.Marshal(m) }
 
 // Input message "type" values a viewer sends as TEXT JSON frames.
 const (
-	InputTypeMouse       = "mouse"
-	InputTypeKey         = "key"
-	InputTypePaste       = "paste"
-	maxPasteTextBytes    = 4 * 1024
-	InputTypeSelectProbe = "select_probe"
-	InputTypeSelect      = "select"
+	InputTypeMouse         = "mouse"
+	InputTypeKey           = "key"
+	InputTypePaste         = "paste"
+	maxPasteTextBytes      = 4 * 1024
+	InputTypeSelectProbe   = "select_probe"
+	InputTypeSelect        = "select"
+	InputTypeSelectionRead = "selection_read"
+	SelectionResultType    = "selection_result"
+	maxSelectionBytes      = 4 * 1024
 	// InputTypeTargetSwitch and InputTypeTargetClose choose or close one of the
 	// session's open pages (tabs and popups). Both need the same live control
 	// as any other input.
@@ -236,15 +239,16 @@ type InputMessage struct {
 	DeltaY     float64 `json:"deltaY,omitempty"`     // wheel
 
 	// Key fields (Type == "key").
-	KeyEvent  string `json:"keyEvent,omitempty"`  // CDP: keyDown|keyUp|rawKeyDown|char
-	Key       string `json:"key,omitempty"`       // DOM key, e.g. "a", "Enter"
-	Code      string `json:"code,omitempty"`      // DOM code, e.g. "KeyA"
-	Text      string `json:"text,omitempty"`      // literal text for keyDown/char or paste (up to 4 KiB)
-	KeyCode   int    `json:"keyCode,omitempty"`   // windowsVirtualKeyCode
-	Modifiers int    `json:"modifiers,omitempty"` // CDP modifiers bitmask (alt=1,ctrl=2,meta=4,shift=8)
-	Value     string `json:"value,omitempty"`     // native select option value (select only)
-	ProbeID   string `json:"probe_id,omitempty"`  // viewer correlation for select_probe replies
-	Target    string `json:"target,omitempty"`    // page id for target_switch and target_close
+	KeyEvent  string `json:"keyEvent,omitempty"`   // CDP: keyDown|keyUp|rawKeyDown|char
+	Key       string `json:"key,omitempty"`        // DOM key, e.g. "a", "Enter"
+	Code      string `json:"code,omitempty"`       // DOM code, e.g. "KeyA"
+	Text      string `json:"text,omitempty"`       // literal text for keyDown/char or paste (up to 4 KiB)
+	KeyCode   int    `json:"keyCode,omitempty"`    // windowsVirtualKeyCode
+	Modifiers int    `json:"modifiers,omitempty"`  // CDP modifiers bitmask (alt=1,ctrl=2,meta=4,shift=8)
+	Value     string `json:"value,omitempty"`      // native select option value (select only)
+	ProbeID   string `json:"probe_id,omitempty"`   // viewer correlation for select_probe replies
+	RequestID string `json:"request_id,omitempty"` // viewer correlation for selection_read replies
+	Target    string `json:"target,omitempty"`     // page id for target_switch and target_close
 
 	// File attach fields (Type == "file_attach").
 	StagedName    string `json:"staged_name,omitempty"`     // a name from the last file_chooser frame
@@ -281,6 +285,10 @@ func parseInputMessage(data []byte) (InputMessage, bool) {
 	}
 	switch m.Type {
 	case InputTypeMouse, InputTypeKey, InputTypeSelectProbe, InputTypeSelect:
+	case InputTypeSelectionRead:
+		if !validSelectionRequestID(m.RequestID) {
+			return InputMessage{}, false
+		}
 	case InputTypePaste:
 		if len(m.Text) == 0 || len(m.Text) > maxPasteTextBytes {
 			return InputMessage{}, false
@@ -305,6 +313,20 @@ func parseInputMessage(data []byte) (InputMessage, bool) {
 		return InputMessage{}, false
 	}
 	return m, true
+}
+
+func validSelectionRequestID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // clamp01 bounds v to [0,1] so an out-of-range coordinate never dispatches an

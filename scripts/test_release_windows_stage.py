@@ -233,7 +233,7 @@ class WindowsStageTests(unittest.TestCase):
         fake = fake or self.fake
 
         def transform(_runner, directory, tag, _profile):
-            metadata = {}
+            metadata, dmgs = {}, {}
             for arch in ('amd64', 'arm64'):
                 binary = draft.darwin_pair(arch)[1]
                 (directory / f'citadel_{tag}_darwin_{arch}.tar.gz').write_bytes(draft.darwin_archive(binary))
@@ -242,9 +242,18 @@ class WindowsStageTests(unittest.TestCase):
                     notary_submission_id='11111111-2222-3333-4444-555555555555',
                     notary_status='Accepted', codesign_verified=True, hardened_runtime=True,
                     timestamp_requested=True, codesign_notarization_verified=True, team_id='TESTTEAM01')
-            return metadata
+                (directory / f'citadel_{tag}_darwin_{arch}.dmg').write_bytes(b'signed disk image')
+                dmgs[arch] = dict(
+                    bundled_binary_sha256=hashlib.sha256(binary).hexdigest(),
+                    app_notary_submission_id='11111111-2222-3333-4444-555555555555',
+                    dmg_notary_submission_id='11111111-2222-3333-4444-555555555555',
+                    app_notary_status='Accepted', dmg_notary_status='Accepted',
+                    app_codesign_verified=True, dmg_codesign_verified=True,
+                    app_stapled=True, dmg_stapled=True, app_assessed=True,
+                    hardened_runtime=True, timestamp_requested=True, team_id='TESTTEAM01')
+            return {'darwin': metadata, 'dmg': dmgs}
         output = io.StringIO()
-        with mock.patch.object(release.notary, 'notarize_archives', side_effect=transform), \
+        with mock.patch.object(release.notary, 'notarize_release_assets', side_effect=transform), \
                 mock.patch.object(release.sys, 'platform', 'darwin'), \
                 contextlib.redirect_stdout(output):
             release.sign_draft(fake, TAG, notarize=True)
