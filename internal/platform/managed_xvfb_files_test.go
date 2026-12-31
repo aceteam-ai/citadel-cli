@@ -8,13 +8,14 @@ import (
 
 func TestManagedXvfbFileCleanup(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		live, replaceLock bool
-		wantRemoved       bool
+		name                          string
+		live, replaceLock, removeLock bool
+		wantRemoved                   bool
 	}{
 		{name: "dead owner", wantRemoved: true},
 		{name: "live owner", live: true},
 		{name: "replaced lock", replaceLock: true},
+		{name: "lock removed but socket remains", removeLock: true, wantRemoved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -35,6 +36,11 @@ func TestManagedXvfbFileCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.WriteFile(lock, []byte("314159\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.removeLock {
+				if err := os.Remove(lock); err != nil {
 					t.Fatal(err)
 				}
 			}
