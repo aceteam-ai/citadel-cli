@@ -386,9 +386,7 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 	pipe.closeChild()
 	if err != nil {
 		pipe.Close()
-		if xvfb.Process != nil {
-			_ = xvfb.Process.Kill()
-		}
+		stopManagedXvfbBeforeReaper(xvfb, display)
 		return nil, fmt.Errorf("launch browser: %w", err)
 	}
 
@@ -433,7 +431,7 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 				serr = err
 			}
 		}
-		if err := stopBrowserProc(cmd, exited, xvfb, xvfbExited); err != nil {
+		if err := stopBrowserProc(cmd, exited, xvfb, xvfbExited, display); err != nil {
 			return err
 		}
 		return serr
