@@ -116,7 +116,7 @@ func TestArmEffectGuardRequiresProvenStandbyLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lo := e.last(); !lo.DownloadDeny || !lo.Quiet || !lo.NoExternalProtocols {
+	if lo := e.last(); !lo.DownloadDeny || !lo.Quiet || lo.NoExternalProtocols != hostBlocksExternalProtocols {
 		t.Fatalf("standby launch flags: download deny=%v quiet=%v no external protocols=%v", lo.DownloadDeny, lo.Quiet, lo.NoExternalProtocols)
 	}
 	externalProtocolLaunchProven = func() bool { return false }
@@ -127,14 +127,20 @@ func TestArmEffectGuardRequiresProvenStandbyLaunch(t *testing.T) {
 	m.mu.Lock()
 	s := m.sessions[st.ID]
 	m.mu.Unlock()
-	for _, tc := range []struct {
+	cases := []struct {
 		name                  string
 		deny, quiet, protocol bool
 	}{
 		{"downloads allowed", false, true, true},
 		{"background networking allowed", true, false, true},
-		{"external protocols allowed", true, true, false},
-	} {
+	}
+	if hostBlocksExternalProtocols {
+		cases = append(cases, struct {
+			name                  string
+			deny, quiet, protocol bool
+		}{"external protocols allowed", true, true, false})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s.mu.Lock()
 			s.downloadDeny, s.quietLaunch, s.noExternalProtocols = tc.deny, tc.quiet, tc.protocol
@@ -145,7 +151,7 @@ func TestArmEffectGuardRequiresProvenStandbyLaunch(t *testing.T) {
 		})
 	}
 	s.mu.Lock()
-	s.downloadDeny, s.quietLaunch, s.noExternalProtocols = true, true, true
+	s.downloadDeny, s.quietLaunch, s.noExternalProtocols = true, true, hostBlocksExternalProtocols
 	s.mu.Unlock()
 	public, err := m.StartSessionWithDownloadDeny("", nil, nil, 0, 0)
 	if err != nil {

@@ -1079,9 +1079,9 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// Standby sessions may arm interception later. These launch-only flags
 	// must already be active before the first page can load.
 	lo.Quiet = lo.Quiet || s.effectStandby
-	// The guard sees network requests only, so an effect-guard browser must
-	// not hand a page's external protocol link to another program.
-	lo.NoExternalProtocols = lo.NoExternalProtocols || s.effectWanted || s.effectStandby
+	// Linux requires the refusing launchers before an effect-guard page loads.
+	// Windows uses its separately proven headless browser launch path.
+	lo.NoExternalProtocols = lo.NoExternalProtocols || (hostBlocksExternalProtocols && (s.effectWanted || s.effectStandby))
 	// Guarded and download-deny browsers open on about:blank. The launcher
 	// arms their policies before the start URL is requested exactly once.
 	launchURL := startURL
