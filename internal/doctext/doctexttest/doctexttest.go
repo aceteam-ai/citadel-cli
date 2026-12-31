@@ -27,6 +27,21 @@ func ImagePDF() []byte {
 	return build([]string{"0 0 100 100 re f"})
 }
 
+// MixedPDF returns a valid PDF with one page per element of pages. A non-empty
+// element is that page's text, as in PDF; an empty element is an image-only
+// page with no text operators, like a scanned page in an otherwise typed file.
+func MixedPDF(pages ...string) []byte {
+	contents := make([]string, len(pages))
+	for i, t := range pages {
+		if t == "" {
+			contents[i] = "0 0 100 100 re f"
+			continue
+		}
+		contents[i] = fmt.Sprintf("BT /F1 12 Tf 72 720 Td (%s) Tj ET", t)
+	}
+	return build(contents)
+}
+
 // PDFBomb returns a valid PDF whose single content stream is FlateDecode and
 // inflates to about inflated bytes, all inside one string operand. The file is
 // roughly inflated/1000 bytes.

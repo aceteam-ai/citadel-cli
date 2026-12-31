@@ -161,6 +161,9 @@ func TestRecordingDriverLeaseRecoveryStopPaths(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.stop(t, m, id)
+			if _, err := m.BindRecordingDriver(id, DriverAI, func() {}); !errors.Is(err, ErrNotStarted) {
+				t.Fatalf("rebound recorder after unconfirmed stop: %v", err)
+			}
 			if stops != 1 || pauses.Load() != 1 || s.recordingDriver != nil {
 				t.Fatalf("recovery stop left recorder active: stops=%d pauses=%d lease=%v", stops, pauses.Load(), s.recordingDriver)
 			}
@@ -170,5 +173,51 @@ func TestRecordingDriverLeaseRecoveryStopPaths(t *testing.T) {
 				t.Fatal("recovery stop left the recording context live")
 			}
 		})
+	}
+}
+
+func TestRecordingDriverCannotBindDuringRecoveryStop(t *testing.T) {
+	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+	id := "cb-0123456789abcdef0123456789abcdef"
+	s := &cobrowseSession{id: id, state: SessionRunning}
+	m.sessions[id] = s
+	stopStarted := make(chan struct{})
+	finishStop := make(chan struct{})
+	var release sync.Once
+	releaseStop := func() { release.Do(func() { close(finishStop) }) }
+	defer releaseStop()
+	s.proc = &cobrowseProc{exited: make(chan struct{}), stop: func() error {
+		close(stopStarted)
+		<-finishStop
+		return errors.New("synthetic stop failure")
+	}}
+	var pauses atomic.Int32
+	lease, err := m.BindRecordingDriver(id, DriverAI, func() { pauses.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() {
+		_, err := s.recoveryStop()
+		stopped <- err
+	}()
+	<-stopStarted
+	if _, err := m.BindRecordingDriver(id, DriverAI, func() {}); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("bound recorder while recovery stop was in progress: %v", err)
+	}
+	releaseStop()
+	if err := <-stopped; err == nil {
+		t.Fatal("unconfirmed stop was reported as complete")
+	}
+	if _, err := m.BindRecordingDriver(id, DriverAI, func() {}); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("bound recorder after unconfirmed recovery stop: %v", err)
+	}
+	select {
+	case <-lease.Context().Done():
+	default:
+		t.Fatal("recovery stop left the original lease live")
+	}
+	if pauses.Load() != 1 {
+		t.Fatalf("recovery stop signaled %d pauses, want 1", pauses.Load())
 	}
 }

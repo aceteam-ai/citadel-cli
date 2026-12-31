@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
+	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
@@ -13,6 +14,9 @@ func init() {
 	// session start (citadel-cli#1867 C4b), in every worker this binary runs
 	// (citadel work and the control center). Resolved lazily, never at init.
 	platform.SetNodeCobrowseEgressSource(nodeCobrowsePublicOnly)
+	// The same setting keeps HTTP_PROXY and WEB_FETCH off private, mesh and
+	// on-link destinations, read at every job (citadel-cli#1881).
+	jobs.SetNodePublicOnlySource(nodeCobrowsePublicOnly)
 }
 
 func nodeCobrowsePublicOnly() bool {

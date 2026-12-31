@@ -51,7 +51,7 @@ func housekeepingDoctorFromPolicy(path string) *housekeepingPolicyDoctorStatus {
 		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
 	}
 	opened, statErr := file.Stat()
-	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+	if statErr != nil || !housekeepingPolicyTrusted(opened) || !os.SameFile(info, opened) {
 		_ = file.Close()
 		return &housekeepingPolicyDoctorStatus{State: "unavailable"}
 	}

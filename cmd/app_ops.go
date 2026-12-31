@@ -335,16 +335,12 @@ func exposedAppRoutePorts(configDir string) map[int]bool {
 // compares the receipt against that serving id, so the fabric node id is not
 // used here even when one has been echoed. Empty falls back to the signer's key
 // fingerprint in aep.ResolveNodeID.
-func signAppDeployReceipt(req worker.AppDeployRequest, dep *jobs.AppPodDeployResult, servingNodeID ...string) map[string]any {
+func signAppDeployReceipt(req worker.AppDeployRequest, dep *jobs.AppPodDeployResult, servingNodeID string) map[string]any {
 	if !update.IsTruthy(os.Getenv("CITADEL_SIGN_AEP_RECEIPTS")) {
 		return nil
 	}
-	node := ""
-	if len(servingNodeID) > 0 {
-		node = servingNodeID[0]
-	}
 	signer := nodeidentity.Convergent(network.GetNodeConfigDir())
-	nodeID, err := aep.ResolveNodeID(signer, node)
+	nodeID, err := aep.ResolveNodeID(signer, servingNodeID)
 	if err != nil {
 		Log("app %q: AEP receipt not signed (node id unresolved): %v", req.ShortCode, err)
 		return nil

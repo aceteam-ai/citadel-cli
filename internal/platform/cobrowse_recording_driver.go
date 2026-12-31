@@ -49,7 +49,7 @@ func (m *CobrowseSessionManager) BindRecordingDriver(id string, required Cobrows
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.proc == nil {
+	if s.recordingClosed || s.proc == nil {
 		return nil, ErrNotStarted
 	}
 	select {

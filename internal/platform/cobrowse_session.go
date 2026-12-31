@@ -452,6 +452,9 @@ type cobrowseSession struct {
 	explicitHandoff bool
 	// recordingDriver is revoked under mu on handoff or any viewer input.
 	recordingDriver *RecordingDriverLease
+	// recordingClosed stays set once teardown begins, including a recovery stop
+	// whose process or profile cleanup needs a later retry.
+	recordingClosed bool
 	// persistent marks a session launched with an encrypted profile. A
 	// re-adopted one has lost its unlocked key, so teardown cannot re-seal it.
 	persistent bool
@@ -466,6 +469,8 @@ type cobrowseSession struct {
 	policy       TargetPolicy
 	expectTarget string
 	formWorld    formSnapshotWorld
+	// signalsWorld is the page-signals read's cached isolated world.
+	signalsWorld formSnapshotWorld
 
 	// stageMu serializes writes into the staging dir (count check and create).
 	stageMu     sync.Mutex
@@ -1245,6 +1250,7 @@ func (s *cobrowseSession) teardown() error {
 	s.teardownMu.Lock()
 	defer s.teardownMu.Unlock()
 	s.mu.Lock()
+	s.recordingClosed = true
 	if l := s.recordingDriver; l != nil {
 		s.recordingDriver = nil
 		l.revokeLocked()

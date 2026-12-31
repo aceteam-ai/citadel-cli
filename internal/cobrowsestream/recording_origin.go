@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,6 +17,15 @@ func recordingOrigin(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" {
 		return ""
+	}
+	if u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return ""
+		}
 	}
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
@@ -31,8 +41,8 @@ func validateRecordingOrigin(raw string) (string, error) {
 // verifyRecordingOrigin reads the top frame from the same CDP target used for
 // capture. It never trusts a subframe URL, screencast metadata or a stale
 // session status. A missing or malformed reply fails closed.
-func verifyRecordingOrigin(c *cdpClient, allowed string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+func verifyRecordingOrigin(parent context.Context, c *cdpClient, allowed string) error {
+	ctx, cancel := context.WithTimeout(parent, 750*time.Millisecond)
 	defer cancel()
 	result, err := c.command(ctx, "Page.getFrameTree", nil)
 	if err != nil {

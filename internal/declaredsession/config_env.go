@@ -28,7 +28,7 @@ type SpawnSpec struct {
 // Absent command_restart reuses command; it invents no harness resume argument.
 // The holder may add one per spawn for Claude Code (planClaudeResume, #1715).
 func (s *Store) BuildSpawn(d Declaration, restart bool, owner OwnerContext, essential map[string]string) (SpawnSpec, error) {
-	if d.Mode != "interactive" {
+	if !launchableMode(d) {
 		return SpawnSpec{}, ErrUnsupported
 	}
 	encoded, err := json.Marshal(d)

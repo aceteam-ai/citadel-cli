@@ -287,7 +287,7 @@ func rollbackEnrollmentCredentials(configFile string, token *nexus.TokenResponse
 // saveRedisURLToDir may set or delete.
 var enrollmentSavedKeys = []string{
 	"device_api_token", "api_base_url", "org_id", "org_name",
-	"user_email", "user_name", "fabric_node_id", "redis_url",
+	"user_email", "user_name", "fabric_node_id", "redis_url", "owner_user_id",
 }
 
 // snapshotEnrollmentFields reads the values of enrollmentSavedKeys from
@@ -349,6 +349,7 @@ func rollbackEnrollmentCredentialsRestoring(configFile string, token *nexus.Toke
 				"user_email":     token.UserEmail,
 				"user_name":      token.UserName,
 				"fabric_node_id": token.FabricNodeID,
+				"owner_user_id":  token.OwnerUserID,
 			} {
 				if holds(key, want) {
 					remove = append(remove, key)

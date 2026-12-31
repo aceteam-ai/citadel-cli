@@ -217,6 +217,7 @@ func (s *cobrowseSession) recoveryStop() (bool, error) {
 	s.teardownMu.Lock()
 	defer s.teardownMu.Unlock()
 	s.mu.Lock()
+	s.recordingClosed = true
 	if l := s.recordingDriver; l != nil {
 		s.recordingDriver = nil
 		l.revokeLocked()
