@@ -730,7 +730,13 @@ running session: it ends admitted work on both the upstream and the browser
 side, so a page that stops reading cannot stall the arm, and waits at most
 `HoldWait`. A hold that fails closes the guard for good (`AllowTraffic` is then
 a no-op) and `ArmEffectGuard` stops the session (`TestHoldTraffic*`,
-`TestArmEffectGuardFailureEndsTheSession`). A
+`TestArmEffectGuardFailureEndsTheSession`). `externalProtocolLaunchProven`
+decides which hosts may start or arm an effect guard at all: only one whose
+native fixture proves the browser never hands an external protocol to the OS.
+macOS sets it in `cobrowse_runner_darwin.go`, backed by
+`TestDarwinEffectGuardBlocksExternalProtocolLaunch` (a test-owned Launch
+Services handler with a positive control, run on macOS CI); every other host
+is refused until it has its own. A
 proxied browser also gets `--disable-extensions`, `--disable-quic`,
 `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` and BOTH
 WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`

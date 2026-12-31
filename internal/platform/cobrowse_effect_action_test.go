@@ -3,6 +3,7 @@ package platform
 import (
 	"errors"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -39,6 +40,15 @@ func TestEffectGuardRefusesHostWithoutExternalProtocolProof(t *testing.T) {
 	}
 	if f.n != 0 {
 		t.Fatalf("unproven host launched %d browsers", f.n)
+	}
+}
+
+// Only a host whose native blocked external-protocol fixture runs in CI may
+// report proof: macOS (citadel-cli#2544). Linux and Windows stay refused.
+func TestEffectGuardExternalProtocolProofByHost(t *testing.T) {
+	want := runtime.GOOS == "darwin"
+	if got := externalProtocolLaunchProven(); got != want {
+		t.Fatalf("%s external-protocol proof = %v, want %v", runtime.GOOS, got, want)
 	}
 }
 
