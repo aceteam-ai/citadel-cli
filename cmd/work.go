@@ -4394,6 +4394,7 @@ type DeviceConfig struct {
 	BrowserSlots      int    `yaml:"browser_slots"`
 	BrowserAppliance  bool   `yaml:"browser_appliance"`
 	BrowserWindowSize string `yaml:"browser_window_size"`
+	DesktopVirtual    bool   `yaml:"desktop_virtual"`
 }
 
 // sessionSearchPinnedOwner reads the owner pin without mutating the device
