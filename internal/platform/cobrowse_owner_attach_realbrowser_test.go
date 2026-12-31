@@ -159,6 +159,10 @@ func runOwnerAttachRealBrowser(t *testing.T, m *CobrowseSessionManager) {
 	if _, err := m.Click(st.ID, "#rm", nil, nil); err != nil {
 		t.Fatalf("click remove: %v", err)
 	}
+	waitCond(t, 10*time.Second, "the file input to be removed", func() bool {
+		_, err := m.Extract(st.ID, "#f", nil)
+		return err != nil
+	})
 	still, err := m.RevalidateChooser(context.Background(), st.ID)
 	if err != nil || still {
 		t.Fatalf("RevalidateChooser after removal: still=%v err=%v", still, err)

@@ -460,6 +460,17 @@ func TestRevalidateChooser(t *testing.T) {
 			}
 			e.f.mu.Unlock()
 		},
+		"detached file input": func(e *ownerAttachEnv) {
+			e.f.mu.Lock()
+			inner := e.f.custom
+			e.f.custom = func(method string, params map[string]any) (map[string]any, bool) {
+				if method == "Runtime.callFunctionOn" {
+					return map[string]any{"result": map[string]any{"value": map[string]any{"file": true, "connected": false}}}, true
+				}
+				return inner(method, params)
+			}
+			e.f.mu.Unlock()
+		},
 		"frame reloaded": func(e *ownerAttachEnv) {
 			e.ff.mu.Lock()
 			e.ff.frames[0].LoaderID = "load-2"

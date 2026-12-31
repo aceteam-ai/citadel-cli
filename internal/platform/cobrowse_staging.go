@@ -364,12 +364,12 @@ func redactPath(err error, path, name string) error {
 	return &pathRedacted{err: err, text: strings.ReplaceAll(err.Error(), path, name)}
 }
 
-// checkFileInput proves objectID is an enabled <input type=file>.
+// checkFileInput proves objectID is a connected, enabled <input type=file>.
 func checkFileInput(c cdpCaller, objectID string) error {
 	info, err := c.Call("Runtime.callFunctionOn", map[string]any{
 		"objectId":            objectID,
 		"returnByValue":       true,
-		"functionDeclaration": `function(){return {file: this instanceof HTMLInputElement && this.type === "file", disabled: !!this.disabled}}`,
+		"functionDeclaration": `function(){return {file: this instanceof HTMLInputElement && this.type === "file", disabled: !!this.disabled, connected: this.isConnected}}`,
 	})
 	if err != nil {
 		return err
@@ -381,6 +381,9 @@ func checkFileInput(c cdpCaller, objectID string) error {
 	}
 	if disabled, _ := v["disabled"].(bool); disabled {
 		return errors.New("the file input is disabled")
+	}
+	if connected, _ := v["connected"].(bool); !connected {
+		return errors.New("the file input is detached")
 	}
 	return nil
 }
