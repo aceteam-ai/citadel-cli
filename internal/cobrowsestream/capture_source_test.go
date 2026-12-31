@@ -39,7 +39,7 @@ func TestFrameCaptureUsesDedicatedCDPAndHoldback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			source, err := StartFrameCapture(context.Background(), chrome.wsURL(), recorder)
+			source, err := StartFrameCapture(context.Background(), chrome.wsURL(), "http://fixture.test", recorder)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,7 +84,7 @@ func TestFrameCaptureUsesDedicatedCDPAndHoldback(t *testing.T) {
 }
 
 func TestFrameCaptureRefusesInvalidTarget(t *testing.T) {
-	if _, err := StartFrameCapture(context.Background(), "", nil); err == nil {
+	if _, err := StartFrameCapture(context.Background(), "", "", nil); err == nil {
 		t.Fatal("accepted missing target and recorder")
 	}
 	for _, target := range []string{
@@ -130,7 +130,7 @@ func TestFrameCaptureCloseDropsDetachedFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), recorder)
+	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), "http://fixture.test", recorder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestFrameCaptureCloseReportsPauseFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), recorder)
+	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), "http://fixture.test", recorder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestFrameCaptureReportsBrowserDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), recorder)
+	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), "http://fixture.test", recorder)
 	if err != nil {
 		t.Fatal(err)
 	}
