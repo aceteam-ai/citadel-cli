@@ -640,6 +640,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	defer stopPermissionExpiryMonitor()
 	workAppliedPermissions := loadNodePermissions()
 	desktopApplied := &atomic.Bool{}
+	desktopReadiness := &atomic.Pointer[heartbeat.DesktopReadiness]{}
 	if warning := sensitiveCapabilityPasscodeWarning(workAppliedPermissions); warning != "" {
 		fmt.Fprintln(os.Stderr, warning)
 	}
@@ -2430,7 +2431,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				} else {
 					// Include current permissions in heartbeat
 					apiPublisher.SetPermissionsProvider(func() *heartbeat.PermissionState {
-						return currentPermissionsForHeartbeatLiveDesktop(workAppliedPermissions, desktopApplied, nodeDesktopAllowed)
+						return currentPermissionsForHeartbeatDesktopReadiness(workAppliedPermissions, desktopApplied, nodeDesktopAllowed, desktopReadiness)
 					})
 					if autoStop != nil {
 						apiPublisher.SetOnStatus(func(s *status.NodeStatus) { autoStop.Reconcile(s) })
@@ -2530,7 +2531,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			} else {
 				// Include current permissions in heartbeat
 				redisPublisher.SetPermissionsProvider(func() *heartbeat.PermissionState {
-					return currentPermissionsForHeartbeatLiveDesktop(workAppliedPermissions, desktopApplied, nodeDesktopAllowed)
+					return currentPermissionsForHeartbeatDesktopReadiness(workAppliedPermissions, desktopApplied, nodeDesktopAllowed, desktopReadiness)
 				})
 				if autoStop != nil {
 					redisPublisher.SetOnStatus(func(s *status.NodeStatus) { autoStop.Reconcile(s) })
@@ -3085,9 +3086,23 @@ func runWork(cmd *cobra.Command, args []string) {
 		}()
 	}
 	if desktopStatusAvailable || workGateway {
+		virtualDesktop := platform.NewVirtualDesktop()
+		virtualEnabled := func() bool {
+			dc := getDeviceConfigFromFile()
+			return dc != nil && dc.DesktopVirtual
+		}
 		desktopWatcher := &workDesktopPermissionWatcher{
-			allowed:         nodeDesktopAllowed,
-			ensureVNC:       func() error { return platform.EnsureGatewayVNC(platform.DefaultVNCPort) },
+			allowed: nodeDesktopAllowed,
+			ensureVNC: func() error {
+				state, err := prepareDesktopVNC(runtime.GOOS != "linux" || platform.DesktopDisplayActive(), virtualEnabled(),
+					func() error { return virtualDesktop.Start(platform.DefaultVNCPort) },
+					func() error { return platform.EnsureGatewayVNC(platform.DefaultVNCPort) })
+				desktopReadiness.Store(state)
+				return err
+			},
+			stopVNC:         virtualDesktop.Stop,
+			reconcileKey:    func() string { return fmt.Sprint(virtualEnabled()) },
+			readiness:       desktopReadiness,
 			statusAvailable: desktopStatusAvailable,
 			applied:         desktopApplied,
 			onError: func(err error) {
@@ -4670,6 +4685,14 @@ func currentPermissionsForHeartbeat(applied *config.Permissions) *heartbeat.Perm
 
 func currentPermissionsForHeartbeatLiveDesktop(applied *config.Permissions, desktopApplied *atomic.Bool, allowed func() bool) *heartbeat.PermissionState {
 	return permissionsToHeartbeatWithAppliedLiveDesktop(loadNodePermissions(), applied, desktopApplied.Load() && allowed())
+}
+
+func currentPermissionsForHeartbeatDesktopReadiness(applied *config.Permissions, desktopApplied *atomic.Bool, allowed func() bool, readiness *atomic.Pointer[heartbeat.DesktopReadiness]) *heartbeat.PermissionState {
+	state := currentPermissionsForHeartbeatLiveDesktop(applied, desktopApplied, allowed)
+	if state != nil && allowed() {
+		state.DesktopReadiness = readiness.Load()
+	}
+	return state
 }
 
 func permissionsToHeartbeatWithAppliedLiveDesktop(desired, applied *config.Permissions, desktopApplied bool) *heartbeat.PermissionState {
