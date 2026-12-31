@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/agentsprobe"
 	"github.com/aceteam-ai/citadel-cli/internal/declaredsession"
+	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
@@ -161,7 +161,7 @@ func nativeAceDeps() aceDeps {
 		},
 		openStore:   declaredsession.OpenStore,
 		openManager: nativeDeclaredManager,
-		homeDir:     os.UserHomeDir,
+		homeDir:     platform.UserHomeDir,
 	}
 }
 
