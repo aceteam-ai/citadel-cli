@@ -11,9 +11,10 @@ const maxFlows = 256
 
 type flow struct{ local, remote netip.AddrPort }
 type policy struct {
-	peers map[netip.Addr]uint16 // immutable snapshot
-	mu    sync.Mutex
-	flows map[flow]time.Time
+	peers  map[netip.Addr]uint16 // immutable snapshot
+	mu     sync.Mutex
+	flows  map[flow]time.Time
+	closed bool
 }
 
 func newPolicy(peers map[netip.Addr]uint16) *policy {
@@ -34,7 +35,7 @@ func tcpPacket(b []byte) (src, dst netip.AddrPort, flags byte, ok bool) {
 			return
 		}
 		off = int(b[0]&15) * 4
-		if off < 20 || off+20 > len(b) {
+		if off != 20 || off+20 > len(b) {
 			return
 		}
 		s = netip.AddrFrom4([4]byte(b[12:16]))
@@ -74,6 +75,9 @@ func (p *policy) allow(b []byte, outbound bool) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
 	f := flow{local, remote}
 	now := time.Now()
 	if !outbound {
@@ -94,4 +98,11 @@ func (p *policy) allow(b []byte, outbound bool) bool {
 	}
 	p.flows[f] = now.Add(5 * time.Minute)
 	return true
+}
+
+func (p *policy) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	clear(p.flows)
 }

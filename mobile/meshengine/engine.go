@@ -7,7 +7,9 @@ import (
 	"sync"
 
 	"tailscale.com/feature/buildfeatures"
+	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/tsconst"
 )
 
 const (
@@ -34,9 +36,11 @@ type Engine struct {
 	factory                                func(*Engine) (sessionCore, error)
 	started, ended, revoked                bool
 	backendRunning, routesReady, reachable bool
+	healthOffline                          bool
 	state                                  string
 	previousLimit                          int64
 	ownsRuntime                            bool
+	cleanupPending                         bool
 }
 
 type sessionCore interface {
@@ -97,7 +101,7 @@ func (e *Engine) Start(joinKey string) error {
 		err = core.start(joinKey)
 	}
 	if err != nil {
-		e.finish(false)
+		_ = e.finish(false)
 		// Core and control errors can contain enrollment material. Keep the public
 		// error independent of upstream diagnostics.
 		return errors.New("mesh enrollment failed")
@@ -106,18 +110,21 @@ func (e *Engine) Start(joinKey string) error {
 }
 
 // Stop drains queues, closes sockets and clears platform routes. It is idempotent.
-func (e *Engine) Stop() { e.op.Lock(); defer e.op.Unlock(); e.finish(false) }
+func (e *Engine) Stop() error { e.op.Lock(); defer e.op.Unlock(); return e.finish(false) }
 
 // Revoke closes the session and prevents reuse. Enrollment must approve a new one.
-func (e *Engine) Revoke() { e.op.Lock(); defer e.op.Unlock(); e.finish(true) }
+func (e *Engine) Revoke() error { e.op.Lock(); defer e.op.Unlock(); return e.finish(true) }
 
-func (e *Engine) finish(revoke bool) {
+func (e *Engine) finish(revoke bool) error {
 	e.mu.Lock()
 	if e.ended {
 		e.revoked = e.revoked || revoke
 		e.mu.Unlock()
 		e.emit()
-		return
+		if e.cleanupPending {
+			return e.clearRoutes()
+		}
+		return nil
 	}
 	e.ended = true
 	e.revoked = e.revoked || revoke
@@ -130,16 +137,26 @@ func (e *Engine) finish(revoke bool) {
 		e.core.close()
 		e.core = nil
 	}
-	e.callbacks.SetRoutes("", "")
-	e.policy.mu.Lock()
-	clear(e.policy.flows)
-	e.policy.mu.Unlock()
+	var routeErr error
+	if t != nil {
+		routeErr = e.clearRoutes()
+	}
+	e.policy.close()
 	if e.ownsRuntime {
 		debug.SetMemoryLimit(e.previousLimit)
 		e.ownsRuntime = false
 		processSession.Unlock()
 	}
 	e.emit()
+	return routeErr
+}
+
+func (e *Engine) clearRoutes() error {
+	e.cleanupPending = e.callbacks.SetRoutes("", "") != nil
+	if e.cleanupPending {
+		return errors.New("clear platform tunnel settings failed")
+	}
+	return nil
 }
 
 // ReportReachable is called after the platform's pinned target probe. A backend
@@ -147,7 +164,7 @@ func (e *Engine) finish(revoke bool) {
 func (e *Engine) ReportReachable(reachable bool) {
 	e.mu.Lock()
 	if !e.ended {
-		e.reachable = reachable
+		e.reachable = reachable && e.backendRunning && e.routesReady && !e.healthOffline
 	}
 	e.mu.Unlock()
 	e.emit()
@@ -163,7 +180,7 @@ func (e *Engine) emit() {
 	switch {
 	case e.revoked:
 		s = StateRevoked
-	case e.ended:
+	case e.ended || e.healthOffline:
 		s = StateOffline
 	case e.backendRunning && e.routesReady && e.reachable:
 		s = StateConnected
@@ -182,9 +199,26 @@ func (e *Engine) emit() {
 
 func (e *Engine) notify(n ipn.Notify) {
 	e.mu.Lock()
-	if e.ended {
+	if e.ended || e.revoked {
 		e.mu.Unlock()
 		return
+	}
+	revokeNow := false
+	if n.Health != nil {
+		_, removed := n.Health.Warnings[tsconst.HealthWarnableNodeRemoved]
+		if removed {
+			e.revoked = true
+			revokeNow = true
+		}
+		e.healthOffline = false
+		for _, code := range []string{tsconst.HealthWarnableNetworkStatus, tsconst.HealthWarnableNotInMapPoll, tsconst.HealthWarnableMapResponseTimeout, tsconst.HealthWarnableTLSConnectionFailed} {
+			if _, unhealthy := n.Health.Warnings[health.WarnableCode(code)]; unhealthy {
+				e.healthOffline = true
+			}
+		}
+		if e.healthOffline {
+			e.reachable = false
+		}
 	}
 	if n.State != nil {
 		e.backendRunning = *n.State == ipn.Running
@@ -205,6 +239,9 @@ func (e *Engine) notify(n ipn.Notify) {
 	}
 	e.mu.Unlock()
 	e.emit()
+	if revokeNow {
+		go func() { _ = e.Revoke() }()
+	}
 }
 
 // WritePacket copies one outbound IP packet. ErrWouldBlock means the platform
@@ -213,10 +250,10 @@ func (e *Engine) WritePacket(packet []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	t := e.tun
-	if t == nil || e.ended {
+	if t == nil || e.ended || e.revoked {
 		return ErrClosed
 	}
-	if !e.backendRunning || !e.routesReady {
+	if !e.backendRunning || !e.routesReady || e.healthOffline {
 		return ErrDenied
 	}
 	if !e.policy.allow(packet, true) {
@@ -229,7 +266,7 @@ func (e *Engine) WritePacket(packet []byte) error {
 // Supply an MTU-sized buffer; a short buffer leaves the queued packet intact.
 func (e *Engine) ReadPacket(buffer []byte) (int, error) {
 	e.mu.Lock()
-	t, closed := e.tun, e.ended
+	t, closed := e.tun, e.ended || e.revoked
 	e.mu.Unlock()
 	if t == nil || closed {
 		return 0, ErrClosed
@@ -240,5 +277,5 @@ func (e *Engine) ReadPacket(buffer []byte) (int, error) {
 func (e *Engine) canForward() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return !e.ended && e.backendRunning && e.routesReady
+	return !e.ended && !e.revoked && !e.healthOffline && e.backendRunning && e.routesReady
 }

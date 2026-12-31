@@ -121,6 +121,10 @@ func (*platformRouter) Up() error { return nil }
 func (r *platformRouter) Set(cfg *router.Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.owner.mu.Lock()
+	r.owner.routesReady = false
+	r.owner.reachable = false
+	r.owner.mu.Unlock()
 	var locals, routes []string
 	if cfg != nil {
 		for _, a := range cfg.LocalAddrs {
@@ -144,9 +148,7 @@ func (r *platformRouter) Set(cfg *router.Config) error {
 	err := r.owner.callbacks.SetRoutes(strings.Join(locals, "\n"), strings.Join(routes, "\n"))
 	r.owner.mu.Lock()
 	r.owner.routesReady = err == nil && len(locals) != 0 && len(routes) != 0
-	if !r.owner.routesReady {
-		r.owner.reachable = false
-	}
+	r.owner.reachable = false
 	r.owner.mu.Unlock()
 	r.owner.emit()
 	return err

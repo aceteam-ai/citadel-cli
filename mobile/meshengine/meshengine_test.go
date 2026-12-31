@@ -16,8 +16,11 @@ import (
 
 	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/control/controlclient"
+	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/store/mem"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tsconst"
 	"tailscale.com/types/key"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/router"
@@ -167,14 +170,10 @@ func TestPacketPolicy(t *testing.T) {
 	good := tcp("100.64.0.1", "100.64.0.2", 50000, 8443, 2)
 	for _, mutate := range []func([]byte){
 		func(b []byte) { b[9] = 17 }, func(b []byte) { b[6] = 0x20 }, func(b []byte) { b[7] = 1 },
-		func(b []byte) { b[2] = 0 }, func(b []byte) { b[0] = 0x44 }, func(b []byte) { b[32] = 0x40 },
+		func(b []byte) { b[3]-- }, func(b []byte) { b[0] = 0x44 }, func(b []byte) { b[32] = 0x40 },
 	} {
 		b := append([]byte(nil), good...)
 		mutate(b)
-		// Corrupt the total length rather than writing its already-zero high byte.
-		if reflect.DeepEqual(b, good) {
-			b[3]--
-		}
 		if p.allow(b, true) {
 			t.Fatal("malformed/non-TCP packet accepted")
 		}
@@ -332,6 +331,7 @@ func TestLifecycle(t *testing.T) {
 	before := debug.SetMemoryLimit(-1)
 	cb := new(callbacks)
 	e, _ := New(testConfig(t), cb)
+	defer e.Stop()
 	f := &fakeCore{engine: e}
 	e.factory = func(*Engine) (sessionCore, error) { return f, nil }
 	if err := e.Start("test-join-secret"); err != nil {
@@ -372,6 +372,9 @@ func TestLifecycle(t *testing.T) {
 	if e.State() != StateRevoked || !f.closed || f.key != "" || debug.SetMemoryLimit(-1) != before {
 		t.Fatal("revocation did not release session")
 	}
+	if !reflect.DeepEqual(cb.states, []string{StateEnrolling, StateNodeUnreachable, StateConnected, StateNodeUnreachable, StateOffline, StateRevoked}) {
+		t.Fatalf("callbacks: %v", cb.states)
+	}
 	if err := e.Start("key"); err == nil {
 		t.Fatal("revoked session restarted")
 	}
@@ -386,6 +389,7 @@ func TestLifecycle(t *testing.T) {
 func TestStartFailureRedactsKey(t *testing.T) {
 	requireMobileBuild(t)
 	e, _ := New(testConfig(t), new(callbacks))
+	defer e.Stop()
 	f := &fakeCore{err: errors.New("test-secret")}
 	e.factory = func(*Engine) (sessionCore, error) { return f, nil }
 	err := e.Start("test-secret")
@@ -400,6 +404,7 @@ func TestRealCoreStartStop(t *testing.T) {
 	requireMobileBuild(t)
 	cb := new(callbacks)
 	e, _ := New(testConfig(t), cb)
+	defer e.Stop()
 	e.factory = func(owner *Engine) (sessionCore, error) {
 		s, err := newCore(owner)
 		if err != nil {
@@ -417,7 +422,12 @@ func TestRealCoreStartStop(t *testing.T) {
 	if err := e.Start("test-memory-only-key"); err != nil {
 		t.Fatal(err)
 	}
-	prefs := e.core.(*core).lb.Prefs()
+	core := e.core.(*core)
+	stateJSON, err := core.sys.StateStore.Get().(*mem.Store).ExportToJSON()
+	if err != nil || strings.Contains(string(stateJSON), "test-memory-only-key") {
+		t.Fatal("join key reached state store", err)
+	}
+	prefs := core.lb.Prefs()
 	if prefs.CorpDNS() || prefs.RouteAll() || !prefs.ShieldsUp() || prefs.RunSSH() || prefs.ExitNodeID() != "" || prefs.AdvertiseRoutes().Len() != 0 {
 		t.Fatal("unsafe backend preferences")
 	}
@@ -427,7 +437,7 @@ func TestRealCoreStartStop(t *testing.T) {
 	}
 }
 
-type controlStub struct{ controlclient.Client }
+type controlStub struct{}
 
 func (*controlStub) Shutdown()                      {}
 func (*controlStub) Login(controlclient.LoginFlags) {}
@@ -450,5 +460,85 @@ func TestUnsafeBuildCannotStart(t *testing.T) {
 	e, _ := New(testConfig(t), new(callbacks))
 	if err := e.Start("test-secret"); err == nil || e.tun != nil {
 		t.Fatal("unsafe build started a session")
+	}
+}
+
+func TestHealthAndPacketAdmission(t *testing.T) {
+	cb := new(callbacks)
+	e, _ := New(testConfig(t), cb)
+	e.tun = newTUN()
+	defer e.Stop()
+	state := ipn.Running
+	e.notify(ipn.Notify{State: &state})
+	packet := tcp("100.64.0.1", "100.64.0.2", 50000, 8443, 2)
+	if err := e.WritePacket(packet); !errors.Is(err, ErrDenied) {
+		t.Fatal("forwarded before routes", err)
+	}
+	r := &platformRouter{owner: e}
+	cfg := &router.Config{LocalAddrs: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")}, Routes: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")}}
+	if err := r.Set(cfg); err != nil {
+		t.Fatal(err)
+	}
+	e.ReportReachable(true)
+	if e.State() != StateConnected {
+		t.Fatal(e.State())
+	}
+	for i := 0; i < QueueDepth; i++ {
+		if err := e.WritePacket(packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.WritePacket(packet); !errors.Is(err, ErrWouldBlock) {
+		t.Fatal("platform did not receive backpressure", err)
+	}
+	e.notify(ipn.Notify{Health: &health.State{Warnings: map[health.WarnableCode]health.UnhealthyState{tsconst.HealthWarnableNotInMapPoll: {}}}})
+	if e.State() != StateOffline || e.canForward() {
+		t.Fatal("control loss left traffic active")
+	}
+	e.ReportReachable(true)
+	if e.State() != StateOffline {
+		t.Fatal("stale probe bypassed offline state")
+	}
+	e.notify(ipn.Notify{Health: &health.State{}})
+	if e.State() != StateNodeUnreachable {
+		t.Fatal("recovery reused a stale probe")
+	}
+	e.ReportReachable(true)
+	if e.State() != StateConnected {
+		t.Fatal(e.State())
+	}
+	cb.routeError = errors.New("route failure")
+	if err := r.Set(cfg); err == nil || e.canForward() {
+		t.Fatal("route failure left forwarding active")
+	}
+	cb.routeError = nil
+	r.Set(cfg)
+	if e.State() == StateConnected {
+		t.Fatal("route change reused stale probe")
+	}
+	e.notify(ipn.Notify{Health: &health.State{Warnings: map[health.WarnableCode]health.UnhealthyState{tsconst.HealthWarnableNodeRemoved: {}}}})
+	if e.State() != StateRevoked || e.canForward() {
+		t.Fatal("confirmed revocation left traffic active")
+	}
+	if err := e.WritePacket(packet); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestStopReportsRouteCleanupFailure(t *testing.T) {
+	cb := &callbacks{routeError: errors.New("private diagnostic")}
+	e, _ := New(testConfig(t), cb)
+	e.tun = newTUN()
+	err := e.Stop()
+	if err == nil || strings.Contains(err.Error(), "private diagnostic") {
+		t.Fatal("cleanup error lost or leaked details", err)
+	}
+	cb.routeError = nil
+	if err := e.Stop(); err != nil {
+		t.Fatal("cleanup retry failed", err)
+	}
+	cb.locals, cb.routes = "new session", "new routes"
+	if err := e.Stop(); err != nil || cb.routes != "new routes" {
+		t.Fatal("idempotent stop changed later settings", err)
 	}
 }

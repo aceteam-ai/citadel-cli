@@ -38,7 +38,8 @@ previous limit on stop. This is a GC target, not a physical footprint guarantee.
   `ErrWouldBlock`, pause native TUN reads and retry; do not spin or accumulate an
   unbounded native queue. Packets must fit the fixed 1280-byte MTU.
 - Drain inbound packets with `ReadPacket` into an MTU-sized buffer. Stop releases
-  blocked reads and core writes. Both packet rings have 64 slots, reserve about
+  blocked reads and core writes. Check its error and retry platform route
+  cleanup on failure. Both packet rings have 64 slots, reserve about
   160 KiB total, wipe consumed buffers, and never grow a pool under congestion.
 - Only TCP to the approved address and port can leave. Only replies to bounded,
   recently initiated flows can enter. Fragments and IPv6 extension headers are
@@ -46,8 +47,10 @@ previous limit on stop. This is a GC target, not a physical footprint guarantee.
   Broad peer advertisements cannot become WireGuard allowed IPs.
 - Backend Running reports `node unreachable` until platform settings succeed and
   a certificate-pinned target probe calls `ReportReachable(true)`. A failed
-  probe calls `ReportReachable(false)`. Backend stop/control errors report
-  `offline`. Enrollment's revocation notification must call `Revoke`, which
+  probe calls `ReportReachable(false)`. Backend stop, control errors and network/control health failures report
+  `offline` and block forwarding until recovery. A confirmed node-removal health
+  notification revokes automatically. Enrollment's revocation notification also
+  calls `Revoke`, which
   closes the engine and prevents restarting that instance.
 
 The packet TUN is also the fake TUN: tests drive the same bounded queues without
