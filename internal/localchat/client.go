@@ -123,6 +123,17 @@ type Client struct {
 	BaseURL string
 	Model   string
 	HTTP    *http.Client
+	// APIKey is sent as a bearer token when set (the local model host needs one).
+	APIKey string
+	// Prepare, when set, runs before each request, e.g. to wait for a model that
+	// left memory while the user was reading.
+	Prepare func(context.Context) error
+}
+
+func (c *Client) authorize(req *http.Request) {
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
 }
 
 var resolveVLLMEndpoint = externalengine.VLLMEndpoint
@@ -157,6 +168,11 @@ func NewClient(engine string, port int, model string) (*Client, error) {
 // as the error (a bad request comes back as plain JSON, not an SSE stream, so a
 // naive line-loop would otherwise show nothing).
 func (c *Client) Stream(ctx context.Context, messages []Message, maxTokens int, onChunk func(StreamChunk)) error {
+	if c.Prepare != nil {
+		if err := c.Prepare(ctx); err != nil {
+			return err
+		}
+	}
 	body, err := BuildRequestBody(c.Model, messages, maxTokens)
 	if err != nil {
 		return err
@@ -168,6 +184,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, maxTokens int, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
+	c.authorize(req)
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -216,6 +233,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	c.authorize(req)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return err

@@ -325,26 +325,15 @@ func (m *SwapManager) ComposeDir() string {
 }
 
 // defaultLoadEstimate is a coarse per-engine cold-start estimate for the warming
-// ETA. Bonsai can build its image on first start (~7min per CLAUDE.md); the
-// others are cached-image loads of tens of seconds to a couple minutes.
+// ETA, used until this node has measured a real load. The per-engine values are
+// owned by internal/engine (engine.LoadEstimate, citadel #685 slice 3); an
+// unknown backend gets engine.FallbackLoadEstimate.
 func defaultLoadEstimate(backend string) time.Duration {
-	switch backend {
-	case "bonsai", "basalt":
-		return 3 * time.Minute
-	case "vllm", "sglang", "unlimited-ocr", "granite-docling", "llamampere":
-		return 90 * time.Second
-	default:
-		return 60 * time.Second
-	}
+	return engine.LoadEstimate(backend)
 }
 
 // DefaultLoadEstimate exposes defaultLoadEstimate to callers outside this
-// package. Exported so internal/engine's registry equivalence test (citadel
-// #685 slice 1) can verify its own literal copy of this table against the
-// real one -- internal/engine cannot import internal/worker in production
-// code (it must stay a leaf importable by internal/status without a cycle),
-// so its LoadEstimate field is a literal translation of this switch, checked
-// here.
+// package.
 func DefaultLoadEstimate(backend string) time.Duration {
 	return defaultLoadEstimate(backend)
 }

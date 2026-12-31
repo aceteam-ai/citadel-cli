@@ -18,7 +18,10 @@ func resetBareDispatchState(t *testing.T) {
 	origEnrollCommand := bareRunEnrollCommandFn
 	origEnroll := bareRunGuidedEnrollFn
 	origSession := bareRunSessionDispatchStubFn
+	origOffer := bareOfferPersistenceFn
+	bareOfferPersistenceFn = func(enrollmentTier) {}
 	t.Cleanup(func() {
+		bareOfferPersistenceFn = origOffer
 		bareStdoutIsTTYFn = origStdoutTTY
 		bareStdinIsTTYFn = origStdinTTY
 		bareHasMeshStateFn = origState
@@ -39,13 +42,24 @@ func TestRunExistingGuidedEnrollReusesEnrollCommandThenSessionSeam(t *testing.T)
 	bareResolveControlURLFn = func() string { return "https://self-hosted.example" }
 	var gotTier enrollmentTier
 	var gotURL string
+	var order []string
+	bareOfferPersistenceFn = func(tier enrollmentTier) {
+		if tier != enrollmentPlatform {
+			t.Fatalf("persistence offer tier = %q, want %q", tier, enrollmentPlatform)
+		}
+		order = append(order, "offer")
+	}
 	bareRunSessionDispatchStubFn = func(tier enrollmentTier, url string) {
 		gotTier, gotURL = tier, url
+		order = append(order, "session")
 	}
 
 	runExistingGuidedEnroll()
 	if calledEnroll != 1 {
 		t.Fatalf("existing enroll command called %d times, want 1", calledEnroll)
+	}
+	if strings.Join(order, ",") != "offer,session" {
+		t.Fatalf("post-enroll order = %v, want offer once then session", order)
 	}
 	if gotTier != enrollmentPlatform || gotURL != "https://self-hosted.example" {
 		t.Fatalf("post-enroll session dispatch = (%q, %q), want (%q, persisted URL)", gotTier, gotURL, enrollmentPlatform)
@@ -144,6 +158,9 @@ func TestRunBareCitadelEnrolledUsesSessionSeamAndPersistedControlURL(t *testing.
 	bareHasDeviceCredentialsFn = func() bool { return false }
 	bareResolveControlURLFn = func() string { return "https://self-hosted.example" }
 	bareRunGuidedEnrollFn = func() { t.Fatal("enrolled node must not restart enrollment") }
+	bareOfferPersistenceFn = func(enrollmentTier) {
+		t.Fatal("persistence is offered only after a fresh enroll, not on every bare run")
+	}
 	var gotTier enrollmentTier
 	var gotURL string
 	bareRunSessionDispatchStubFn = func(tier enrollmentTier, controlURL string) {

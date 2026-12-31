@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"os"
@@ -192,6 +195,92 @@ func TestControlWorkerIdentityPreflight(t *testing.T) {
 	calls = 0
 	if _, err := controlWorkerIdentityFrom(ctx, "fixture-org", lookup, pause); err == nil || calls != 0 {
 		t.Fatal("cancelled lookup must not select a source")
+	}
+}
+
+func TestControlWorkerConnectBeforeIdentity(t *testing.T) {
+	var calls []string
+	identity := func() (string, error) {
+		calls = append(calls, "identity")
+		return controlWorkerIdentityFrom(context.Background(), "fixture-org", func(context.Context) string {
+			calls = append(calls, "lookup")
+			return "4321"
+		}, func(context.Context, time.Duration) bool { return false })
+	}
+	id, connected, err := connectControlWorkerBeforeSource(func() bool {
+		calls = append(calls, "connect")
+		return true
+	}, identity)
+	if err != nil || !connected || id != "4321" || !reflect.DeepEqual(calls, []string{"connect", "identity", "lookup"}) {
+		t.Fatalf("id=%q connected=%t err=%v calls=%v", id, connected, err, calls)
+	}
+	calls = nil
+	id, connected, err = connectControlWorkerBeforeSource(func() bool {
+		calls = append(calls, "connect")
+		return false
+	}, identity)
+	if err == nil || connected || id != "" || !reflect.DeepEqual(calls, []string{"connect"}) {
+		t.Fatalf("disconnected startup built identity: id=%q connected=%t err=%v calls=%v", id, connected, err, calls)
+	}
+}
+
+func TestControlCenterDisconnectedBeforeIdentity(t *testing.T) {
+	identityCalls := 0
+	identity := func(context.Context, config.WorkerRole, *DeviceConfig) (string, error) {
+		identityCalls++
+		return "1001", nil
+	}
+	id, err := controlCenterWorkerIdentity(context.Background(), config.WorkerRoleControl, &DeviceConfig{OrgID: "fixture-org"}, func() bool { return false }, identity)
+	if err == nil || id != "" || identityCalls != 0 {
+		t.Fatalf("disconnected control worker selected identity: id=%q err=%v calls=%d", id, err, identityCalls)
+	}
+	id, err = controlCenterWorkerIdentity(context.Background(), config.WorkerRoleControl, &DeviceConfig{OrgID: "fixture-org"}, func() bool { return true }, identity)
+	if err != nil || id != "1001" || identityCalls != 1 {
+		t.Fatalf("connected control worker identity: id=%q err=%v calls=%d", id, err, identityCalls)
+	}
+}
+
+func TestRunWorkControlPreflightBeforeJobSources(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "work.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runWork *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "runWork" {
+			runWork = fn
+			break
+		}
+	}
+	if runWork == nil {
+		t.Fatal("runWork not found")
+	}
+	var preflight token.Pos
+	var sources []token.Pos
+	ast.Inspect(runWork.Body, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fn := call.Fun.(type) {
+		case *ast.Ident:
+			if fn.Name == "connectControlWorkerBeforeSource" {
+				preflight = call.Pos()
+			}
+		case *ast.SelectorExpr:
+			if fn.Sel.Name == "NewAPISource" || fn.Sel.Name == "NewRedisSource" {
+				sources = append(sources, call.Pos())
+			}
+		}
+		return true
+	})
+	if !preflight.IsValid() || len(sources) != 2 {
+		t.Fatalf("preflight=%v source constructors=%d", preflight, len(sources))
+	}
+	for _, source := range sources {
+		if source <= preflight {
+			t.Fatal("job source can be built before control network and identity preflight")
+		}
 	}
 }
 

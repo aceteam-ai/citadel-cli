@@ -1,6 +1,9 @@
 package laneop
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Synthetic fixtures for the recognizer. They pin layout only; native
 // acceptance against each live harness is a post-merge gate.
@@ -37,11 +40,26 @@ func TestReadScreenFixtures(t *testing.T) {
 }
 
 func TestDraftHolds(t *testing.T) {
-	if !draftHolds("first\nsecond", "first second") || !draftHolds("[Pasted text #2 +14 lines]", "anything") {
+	fifteen := strings.Repeat("line\n", 14) + "last"
+	if !draftHolds("first\nsecond", "first second") || !draftHolds("[Pasted text #2 +14 lines]", fifteen) {
 		t.Fatal("expected match")
 	}
 	if draftHolds("", "") || draftHolds("prefix first", "first") || draftHolds("[Pasted text #2] extra", "x") {
 		t.Fatal("unexpected match")
+	}
+	// A placeholder hides the text: it holds only for a multi-line message
+	// whose line count it names.
+	for _, tc := range []struct{ draft, message string }{
+		{"[Pasted text #2 +14 lines]", "anything"},
+		{"[Pasted text #2 +13 lines]", fifteen},
+		{"[Pasted text #2 +15 lines]", fifteen},
+		{"[Pasted text #2]", fifteen},
+		{"[Pasted text #2]", "a long single line"},
+		{"[Pasted text #2 +0 lines]", "single"},
+	} {
+		if draftHolds(tc.draft, tc.message) {
+			t.Fatalf("placeholder %q held for %q", tc.draft, tc.message)
+		}
 	}
 }
 

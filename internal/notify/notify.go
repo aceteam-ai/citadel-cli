@@ -8,9 +8,20 @@
 //	X-Fabric-Source: citadel-cli
 //	Content-Type: application/json
 //
-// The JSON body has required title and body fields, optional channel and
-// severity fields, and optional push deep-link fields. The backend defaults
-// channel to push and severity to info when they are omitted.
+// Request contract (keep in step with the backend route):
+//
+//   - title (string, required, non-blank)
+//   - body (string, required, non-blank)
+//   - target (string, optional): chat, nodes, terminal or settings
+//   - conversation_id (string, optional): push deep link
+//   - channel (string, optional): push or telegram; omitted means push
+//   - severity (string, optional): info, warning or critical; omitted means info
+//
+// Optional fields are omitted from the JSON when empty, so the backend's
+// defaults apply. Send refuses a channel or severity outside these sets before
+// any request is made. A 2xx response means the backend accepted the handoff;
+// any other status is returned as an error carrying the status and the
+// backend's reason text.
 package notify
 
 import (
@@ -48,6 +59,12 @@ const (
 	ChannelTelegram Channel = "telegram"
 )
 
+// Valid reports whether c is a channel the backend accepts. Empty is not
+// valid here; callers omit the field to get the backend default.
+func (c Channel) Valid() bool {
+	return c == ChannelPush || c == ChannelTelegram
+}
+
 // Severity describes how urgent the notification is. Empty defaults to info.
 type Severity string
 
@@ -56,6 +73,12 @@ const (
 	SeverityWarning  Severity = "warning"
 	SeverityCritical Severity = "critical"
 )
+
+// Valid reports whether s is a severity the backend accepts. Empty is not
+// valid here; callers omit the field to get the backend default.
+func (s Severity) Valid() bool {
+	return s == SeverityInfo || s == SeverityWarning || s == SeverityCritical
+}
 
 const (
 	TargetChat     Target = "chat"
@@ -146,6 +169,12 @@ func (c *Client) Send(ctx context.Context, n Notification) (*Result, error) {
 	}
 	if strings.TrimSpace(n.Body) == "" {
 		return nil, fmt.Errorf("notify: body is required")
+	}
+	if n.Channel != "" && !n.Channel.Valid() {
+		return nil, fmt.Errorf("notify: channel must be push or telegram")
+	}
+	if n.Severity != "" && !n.Severity.Valid() {
+		return nil, fmt.Errorf("notify: severity must be info, warning, or critical")
 	}
 
 	payload, err := json.Marshal(n)

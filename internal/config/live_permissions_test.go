@@ -63,18 +63,20 @@ func TestLivePolicyWatchCancellation(t *testing.T) {
 }
 
 func TestLivePolicyCapabilities(t *testing.T) {
-	for _, category := range []string{"console", "desktop", "files", "services", "ssh", "provision", "shell"} {
+	for _, category := range []string{"console", "desktop", "browser", "files", "services", "ssh", "provision", "shell"} {
 		t.Run(category, func(t *testing.T) {
 			if CapabilityEnabled(nil, category) || CapabilityEnabled(&Permissions{}, category) {
 				t.Fatal("disabled capability permitted")
 			}
-			p := &Permissions{Console: true, Desktop: true, Files: true, Services: true, SSH: true, Provision: true, Shell: true}
+			p := &Permissions{Console: true, Desktop: true, Browser: true, Files: true, Services: true, SSH: true, Provision: true, Shell: true}
 			if !CapabilityEnabled(p, category) {
 				t.Fatal("enabled capability refused")
 			}
 		})
 	}
-	if !CapabilityEnabled(&Permissions{}, "") {
-		t.Fatal("uncategorized route changed")
+	for _, category := range []string{"", "unknown", "Shell"} {
+		if CapabilityEnabled(&Permissions{Shell: true}, category) {
+			t.Fatalf("unknown category %q permitted", category)
+		}
 	}
 }

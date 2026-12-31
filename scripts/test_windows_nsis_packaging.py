@@ -61,6 +61,11 @@ class NSISPackagingTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('makensis') and shutil.which('7z'),
                          'NSIS and 7-Zip are installed by CI')
     def test_signed_inputs_survive_setup_packaging(self):
+        for desktop in (False, True):
+            with self.subTest(desktop=desktop):
+                self.check_setup_packaging(desktop)
+
+    def check_setup_packaging(self, desktop):
         makensis = shutil.which('makensis')
         seven_zip = shutil.which('7z')
         with tempfile.TemporaryDirectory(prefix='citadel-nsis-test-') as temporary:
@@ -71,6 +76,10 @@ class NSISPackagingTests(unittest.TestCase):
             environment = dict(os.environ, TMPDIR=str(work), CITADEL_NSIS_EXPORT=str(uninstaller))
             first = work / 'export-setup.exe'
             common = [f'-DSOURCE_EXE={signed_cli}', '-DVERSION=0.0.0']
+            app = work / 'app.exe'
+            app.write_bytes(FIXTURES.pe(b'desktop', signed=True))
+            if desktop:
+                common.append(f'-DDESKTOP_EXE={app}')
             self.run_packaging_command(
                 [makensis, '-V2', f'-DOUTPUT_FILE={first}', *common,
                  '-DEXPORT_UNINSTALLER', 'windows/installer.nsi'],
@@ -93,8 +102,12 @@ class NSISPackagingTests(unittest.TestCase):
             extracted.mkdir()
             self.run_packaging_command(
                 [seven_zip, 'e', '-y', f'-o{extracted}', str(final),
-                 'citadel.exe', 'Uninstall.exe'],
+                 'citadel.exe', 'Uninstall.exe', 'citadel-desktop.exe'],
             )
+            packaged = extracted / 'citadel-desktop.exe'
+            self.assertEqual(packaged.exists(), desktop)
+            if desktop:
+                self.assertEqual(packaged.read_bytes(), app.read_bytes())
             self.assertEqual((extracted / 'citadel.exe').read_bytes(), signed_cli.read_bytes())
             self.assertEqual((extracted / 'Uninstall.exe').read_bytes(), uninstaller.read_bytes())
 

@@ -173,14 +173,17 @@ payload. Windows refuses because this slice cannot prove the same-user tmux
 process boundary there. On macOS, the pinned gopsutil v3.24.5 process reader
 does not implement TTY observation, so the pane TTY check refuses every pane:
 the report has no pane rows and marks `pane_process` unavailable rather than
-claiming native macOS support. On Linux, that reader maps `/dev/pts` devices;
-console `/dev/ttyN` panes are likewise unavailable. Declared-state verification
+claiming native macOS support. On Linux, `nativeTerminalLookup` replaces that
+reader's terminal lookup: it builds one device map per collection
+(`linuxTerminals`: `/dev/pts/N` and console `/dev/ttyN` character devices, no
+symlinks, a device number seen under two names dropped) and reads each process's
+`tty_nr` from `/proc/<pid>/stat`, so console panes match too. A terminal created
+after the map was built reports none, which leaves its pane unmatched. Declared-state verification
 uses the existing Linux process identity boundary; another platform reports
 that component unavailable.
 
 Discovery issues one tmux metadata command per pane for session classification,
-plus two per displayed non-terminal pane. Process TTY observation also scans the
-terminal map. On busy hosts, these reads can reach the fifteen-second collection
+plus two per displayed non-terminal pane. On busy hosts, these reads can reach the fifteen-second collection
 deadline and refuse with unavailable instead of returning an incomplete result
 as a complete inventory.
 

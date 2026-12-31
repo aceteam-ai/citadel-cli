@@ -70,6 +70,9 @@ func (c *hfClient) resolveGGUF(ctx context.Context, ref HFModelRef, quant string
 // It is called by a typed local command, never by a background poller.
 func PlanHFGGUF(ctx context.Context, ref HFModelRef, quant string, hardware GGUFHardware,
 	contextTokens uint64, images bool) (HFModelFitPlan, error) {
+	if err := requireExplicitNetworkRequest(ctx); err != nil {
+		return HFModelFitPlan{}, err
+	}
 	client := productionHFClient()
 	return client.planGGUF(ctx, ref, quant, hardware, contextTokens, images)
 }

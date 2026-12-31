@@ -375,6 +375,67 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // never reads or initializes it.
 const workSessionMode = nodesession.Worker
 
+// connectControlWorkerBeforeSource ensures a control worker has a live mesh
+// identity before either job source can be constructed. The callbacks keep
+// startup ordering testable without opening a network connection.
+func connectControlWorkerBeforeSource(connect func() bool, identity func() (string, error)) (string, bool, error) {
+	if !connect() {
+		return "", false, fmt.Errorf("control worker network unavailable; refusing shared queue fallback")
+	}
+	id, err := identity()
+	return id, true, err
+}
+
+// verifyWorkNetwork keeps the existing best-effort reconnect policy for full
+// workers. Control workers require a true result before identity resolution.
+func verifyWorkNetwork(ctx context.Context, deviceConfig *DeviceConfig) bool {
+	// Uses the shared stale-state recovery policy, including IP-preserving
+	// reconnect. The caller decides whether a failed connection is fatal.
+	Log("verifying network connection (state_dir=%s, has_state=%v)...",
+		network.GetStateDir(), network.HasState())
+	connected, err := network.VerifyOrReconnect(ctx)
+	if err != nil && errors.Is(err, network.ErrStaleState) {
+		Log("network state is stale after retries, attempting auto-recovery...")
+		fmt.Println("   - VPN state is stale, attempting auto-recovery...")
+
+		apiBaseURL := ""
+		if deviceConfig != nil {
+			apiBaseURL = deviceConfig.APIBaseURL
+		}
+		if apiBaseURL == "" {
+			apiBaseURL = authServiceURL
+		}
+
+		result := recoverStaleVPN(ctx, deviceConfig, getWorkHostname(), apiBaseURL, false)
+		connected = result.Connected
+		if result.Connected {
+			if result.IPPreserved {
+				Log("VPN reconnected (IP preserved)")
+				fmt.Println("   - VPN reconnected (IP preserved)")
+			} else {
+				Log("VPN reconnected (fresh state, new IP)")
+				fmt.Println("   - VPN reconnected (fresh state)")
+			}
+		} else {
+			if result.Err != nil {
+				Log("VPN auto-recovery failed: %v", result.Err)
+				fmt.Fprintf(os.Stderr, "   - Warning: VPN auto-recovery failed: %v\n", result.Err)
+			}
+			Log("VPN connection could not be restored automatically")
+			fmt.Fprintln(os.Stderr, "   - Warning: VPN connection could not be restored automatically.")
+			fmt.Fprintln(os.Stderr, "     Run 'citadel reconnect' or 'citadel login --authkey <key>' to fix.")
+		}
+	} else if err != nil {
+		connected = false
+		Log("network reconnect failed: %v", err)
+	} else if connected {
+		Log("network connected")
+	} else {
+		Log("network not configured (no saved state)")
+	}
+	return connected
+}
+
 func runWork(cmd *cobra.Command, args []string) {
 	ownServerCommand = "work"
 	// #2067: publish the --workspace flag into the process environment before
@@ -476,7 +537,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				// Under the per-user supervisor (citadel-cli#1867), another worker
 				// already serving this node is the intended outcome, so exit 0 and
 				// let the supervisor stop, whatever the holder probe says (on
-				// Windows it cannot always read the holder, #1875).
+				// Windows a holder from an older build may be unreadable, #1875).
 				fmt.Fprintf(os.Stderr, "Another citadel worker already serves this node (lock %s, PID %d); the background supervisor will stop.\n", running.Path, running.PID)
 				os.Exit(0)
 			}
@@ -526,6 +587,11 @@ func runWork(cmd *cobra.Command, args []string) {
 			workerLockHeld = true
 		}
 	}
+	// Before any service start: a public workspace starts only in the process
+	// that owns its egress guard.
+	if workerLockHeld {
+		nodeWorkspaceEgress.enable(ctx)
+	}
 
 	// Managed services this worker started (populated by the async startup
 	// goroutine below, read by the shutdown hook). Guarded by a mutex because
@@ -570,6 +636,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Capture the permission set used for construction-time gates once. The
 	// heartbeat reports this separately from the live persisted intent so the
 	// control plane never calls a restart-bound change applied prematurely.
+	stopPermissionExpiryMonitor := startPermissionExpiryMonitor(ctx, nodePermissionsDir())
+	defer stopPermissionExpiryMonitor()
 	workAppliedPermissions := loadNodePermissions()
 	if warning := sensitiveCapabilityPasscodeWarning(workAppliedPermissions); warning != "" {
 		fmt.Fprintln(os.Stderr, warning)
@@ -739,6 +807,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	// no live resources until a method is called) so the later heartbeat
 	// closure always has something to call, even when workConfigDir is empty.
 	reservationHandler := jobs.NewServiceHandlerWithWorkspace(workConfigDir, resolveWorkspaceDir())
+	var containerSessionsFn func() []declaredsession.SessionReport
 	if workConfigDir != "" {
 		// Restore anything still tagged evicted_by_job from a previous process
 		// invocation that crashed or was killed before releasing it (#832's
@@ -773,7 +842,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Wake declared container sessions a reboot interrupted (#1533). Same
 		// single-worker precondition: two workers must not race one wake.
 		if workerLockHeld {
-			reconcileContainerSessions(network.GetNodeConfigDir())
+			containerSessionsFn = reconcileContainerSessions(network.GetNodeConfigDir())
 		}
 
 		// Default-serve reconcile (citadel-cli#628, appliance-mode opt-in):
@@ -803,7 +872,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// but independent of a service manifest: a node may only host sessions.
 	var declaredSessionsFn func() *declaredsession.Report
 	if workerLockHeld {
-		declaredSessionsFn = startDeclaredReconciler(ctx, network.GetNodeConfigDir())
+		// Container sessions (#1165) are reported in the same block.
+		declaredSessionsFn = mergeDeclaredReports(startDeclaredReconciler(ctx, network.GetNodeConfigDir()), containerSessionsFn)
 	}
 
 	// Pairing-display manager (citadel #659 P0): render a platform-pushed
@@ -925,7 +995,17 @@ func runWork(cmd *cobra.Command, args []string) {
 		fmt.Fprintln(os.Stderr, "Error:", roleErr)
 		os.Exit(2)
 	}
-	controlNodeID, roleErr := controlWorkerIdentity(ctx, role, deviceConfig)
+	// Control sources require a per-node queue. Bring up the network first so
+	// the identity lookup sees the live node ID, then refuse if it is absent.
+	// Full workers retain their later best-effort network verification.
+	connected := false
+	controlNodeID := ""
+	if role == config.WorkerRoleControl {
+		controlNodeID, connected, roleErr = connectControlWorkerBeforeSource(
+			func() bool { return verifyWorkNetwork(ctx, deviceConfig) },
+			func() (string, error) { return controlWorkerIdentity(ctx, role, deviceConfig) },
+		)
+	}
 	if roleErr != nil {
 		fmt.Fprintln(os.Stderr, "Error:", roleErr)
 		os.Exit(1)
@@ -1016,6 +1096,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	// goroutines while the single Store below happens later on the main
 	// goroutine, so an unsynchronized plain var would be a genuine data race.
 	var nodeRunner atomic.Pointer[worker.Runner]
+	var agentIntake agentIntakeFence
 	// cacheGCReconciler is P5 disk-pressure GC (citadel #682 P5, design doc
 	// §10), constructed later (inside the `if workRedisStatus` block,
 	// alongside autoStop/cacheIndexMarkUsedReconciler) -- nil when
@@ -1292,50 +1373,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Create worker ID
 	workerID := fmt.Sprintf("citadel-%s", uuid.New().String()[:8])
 
-	// Ensure network connection is established (reconnects if state exists).
-	// Uses attemptVPNRecovery (shared with 'citadel reconnect') to handle
-	// stale state: IP-preserving reconnect first, then clear + fresh connect.
-	// (network.SetLogf is wired once in root.go's PersistentPreRun -- #662.)
-	Log("verifying network connection (state_dir=%s, has_state=%v)...",
-		network.GetStateDir(), network.HasState())
-	connected, err := network.VerifyOrReconnect(ctx)
-	if err != nil && errors.Is(err, network.ErrStaleState) {
-		Log("network state is stale after retries, attempting auto-recovery...")
-		fmt.Println("   - VPN state is stale, attempting auto-recovery...")
-
-		apiBaseURL := ""
-		if deviceConfig != nil {
-			apiBaseURL = deviceConfig.APIBaseURL
-		}
-		if apiBaseURL == "" {
-			apiBaseURL = authServiceURL
-		}
-
-		result := recoverStaleVPN(ctx, deviceConfig, getWorkHostname(), apiBaseURL, false)
-		connected = result.Connected
-		if result.Connected {
-			if result.IPPreserved {
-				Log("VPN reconnected (IP preserved)")
-				fmt.Println("   - VPN reconnected (IP preserved)")
-			} else {
-				Log("VPN reconnected (fresh state, new IP)")
-				fmt.Println("   - VPN reconnected (fresh state)")
-			}
-		} else {
-			if result.Err != nil {
-				Log("VPN auto-recovery failed: %v", result.Err)
-				fmt.Fprintf(os.Stderr, "   - Warning: VPN auto-recovery failed: %v\n", result.Err)
-			}
-			Log("VPN connection could not be restored automatically")
-			fmt.Fprintln(os.Stderr, "   - Warning: VPN connection could not be restored automatically.")
-			fmt.Fprintln(os.Stderr, "     Run 'citadel reconnect' or 'citadel login --authkey <key>' to fix.")
-		}
-	} else if err != nil {
-		Log("network reconnect failed: %v", err)
-	} else if connected {
-		Log("network connected")
-	} else {
-		Log("network not configured (no saved state)")
+	if role != config.WorkerRoleControl {
+		connected = verifyWorkNetwork(ctx, deviceConfig)
 	}
 	// Display only, once after live mesh identity resolution; never on the
 	// heartbeat/retry path and never a condition for starting the worker.
@@ -1640,6 +1679,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Open usage store for per-job compute tracking
 	var usageStore *usage.Store
+	var usageTrack *usageTracking
 	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
 		fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled (no node dir): %v\n", err)
 	} else {
@@ -1649,7 +1689,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled: %v\n", err)
 		} else {
 			usageStore = store
-			defer usageStore.Close()
+			// Close stops the syncer and waits for its final drain before
+			// closing the store (citadel-cli#2130).
+			usageTrack = newUsageTracking(store)
+			defer usageTrack.Close()
 			Debug("usage store: %s", usageDBPath)
 			// A reservation left held by a previous process is a mesh call that
 			// may have been served; the sweep makes it visible once it is old
@@ -1869,6 +1912,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			CacheReport:         cacheReportFn,
 			JobTypes:            jobTypesFn,
 			CobrowseJobRecovery: cobrowseRecoveryFn,
+			BrowserRuntime:      platform.BrowserRuntimeSnapshot,
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
@@ -1921,8 +1965,10 @@ func runWork(cmd *cobra.Command, args []string) {
 	agentProviders := buildAgentProviders(ctx, agentProviderDeps{
 		state:                  workerState,
 		source:                 source,
+		intakeFence:            &agentIntake,
 		nodeName:               nodeName,
 		headscaleNodeID:        headscaleNodeID,
+		role:                   role,
 		baseURL:                baseURL,
 		deviceConfig:           deviceConfig,
 		agentsProbe:            agentsProbeSvc,
@@ -1947,6 +1993,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			// The control listener's SSH-key deployment honors the operator's
 			// live SSH permission, read strictly per request.
 			SSHDeployAllowed: nodeSSHDeployAllowed,
+			DesktopAllowed:   nodeDesktopAllowed,
 			// Loopback + mesh by default; a LAN bind is an explicit opt-in.
 			BindLAN: statusBindLAN(workStatusBindLAN),
 			// Read-only /agent/* routes admit only a verified same-owner peer.
@@ -2098,33 +2145,6 @@ func runWork(cmd *cobra.Command, args []string) {
 		// permission; the plaintext listener serves fail-closed stubs.
 		registerRAGControlAPI(statusServer, rag.NewServer(rag.New(wsDir, "")), nodePermissionsDir)
 
-		// Local semantic-search file watcher (citadel-cli#617-619): if the
-		// operator has authorized any search roots, watch them and keep the
-		// node-local index current (index-on-startup + incremental on change).
-		// Best-effort and roots-scoped — a watcher failure must never take down
-		// the worker, and it enforces the roots allowlist (NOT the mesh workspace
-		// boundary used by the /rag HTTP routes above), so it stays a LOCAL surface.
-		if searchRoots := loadConvergedRoots().Roots; len(searchRoots) > 0 {
-			if w, werr := rag.NewWatcher(searchRoots, wsDir, ""); werr != nil {
-				Log("search watcher init failed (auto-indexing disabled): %v", werr)
-			} else {
-				// Each watcher re-index lands an origin=watcher usage record in the
-				// same ledger a dispatched FILE_INDEX / `citadel rag index` writes
-				// (aceteam#10876 C6). Best-effort, like the local-CLI record.
-				watcherNodeName := nodeName
-				w.SetUsageSink(func(root string, res rag.IndexResult, start time.Time) {
-					recordWatcherIndexUsage(res, watcherNodeName, start)
-				})
-				// Stop the watcher from re-indexing on its OWN usage.db writes when
-				// an operator authorized a root that contains the node dir.
-				if nodeDir, derr := platform.DefaultNodeDir(""); derr == nil {
-					w.IgnorePath(filepath.Join(nodeDir, "usage.db"))
-				}
-				w.Start(ctx)
-				fmt.Printf("   - Local search watcher active over %d authorized root(s)\n", len(searchRoots))
-			}
-		}
-
 		// Add VPN listener so the status server is reachable over the tsnet VPN.
 		// Bind to the explicit assigned VPN IP (not ":port"); see network.ListenVPN
 		// and issue #286.
@@ -2176,6 +2196,13 @@ func runWork(cmd *cobra.Command, args []string) {
 			}
 		}()
 	}
+
+	// Local semantic-search watcher (citadel-cli#617-619, #2446): keeps the
+	// node workspace (unless opted out in workspace_index.yaml) and every
+	// authorized search root indexed, so a file written there by an upload, a
+	// copy or a sync becomes searchable without a manual `citadel rag index`.
+	// Independent of the status server; best-effort.
+	startSearchWatcher(ctx, wsDir, nodeName)
 
 	// Start SSH key sync if enabled
 	if workSSHSync && apiKey != "" {
@@ -2248,6 +2275,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				CacheReport:           cacheReportFn,
 				JobTypes:              jobTypesFn,
 				CobrowseJobRecovery:   cobrowseRecoveryFn,
+				BrowserRuntime:        platform.BrowserRuntimeSnapshot,
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
@@ -3107,19 +3135,13 @@ func runWork(cmd *cobra.Command, args []string) {
 	startMeshChatClientHTTPWithHold(ctx, meshChatCfgDir, meshChatHandler, nil, Log, modelHoldLookup(reservationHandler))
 
 	// Start usage syncer if store is available
-	if usageStore != nil {
+	if usageTrack != nil {
 		publishFn := createUsagePublishFn(useAPIMode, apiSource, workRedisURL, workRedisPass)
 		if publishFn != nil {
-			syncer := usage.NewSyncer(usage.SyncerConfig{
-				Store:     usageStore,
-				PublishFn: publishFn,
+			Debug("usage syncer started (60s interval)")
+			usageTrack.StartSyncer(ctx, usage.SyncerConfig{PublishFn: publishFn}, func(err error) {
+				fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
 			})
-			go func() {
-				Debug("usage syncer started (60s interval)")
-				if err := syncer.Start(ctx); err != nil && err != context.Canceled {
-					fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
-				}
-			}()
 		} else {
 			Debug("usage syncer: no publish target available (local-only tracking)")
 		}
@@ -3157,6 +3179,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !workPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		BrowserEnabled:            nodeBrowserEnabled,
 		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
@@ -3227,6 +3250,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// Batched inference limits from citadel.yaml (aceteam-ai/aceteam#16052 C1).
 		InferenceConcurrency: manifestInferenceConcurrency(workManifest),
 	})
+	agentIntake.attach(runner)
 	// Publish the runner so the heartbeat's laneActivityFn (running on the
 	// already-started status-publisher goroutines) can read its lane activity.
 	// Atomic Store paired with the atomic Load in that closure — see the
@@ -3686,6 +3710,9 @@ func sensitiveCapabilityPasscodeWarning(perms *config.Permissions) string {
 	}
 	if perms.Desktop {
 		enabled = append(enabled, "Desktop")
+	}
+	if perms.Browser && perms.SetupPosture == "" {
+		enabled = append(enabled, "Browser")
 	}
 	if perms.Files {
 		enabled = append(enabled, "Files")
@@ -4345,9 +4372,10 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
-	// does not write it yet, so it is set by the node operator; a config
-	// without it refuses every remote session search.
+	// OwnerUserID is the authenticated account owner's user ID, persisted
+	// beside org_id from the device-auth response (citadel-cli#2030) and read
+	// by SESSION_SEARCH as the local owner pin. A configuration written before
+	// that remains readable; its empty pin refuses every remote session search.
 	OwnerUserID string `yaml:"owner_user_id,omitempty"`
 	OrgName     string `yaml:"org_name"`
 	RedisURL    string `yaml:"redis_url"`
@@ -4619,13 +4647,16 @@ func permissionsToHeartbeat(p *config.Permissions) *heartbeat.PermissionState {
 		return nil
 	}
 	return &heartbeat.PermissionState{
-		Console:     p.Console,
-		Desktop:     p.Desktop,
-		Files:       p.Files,
-		Services:    p.Services,
-		SSH:         p.SSH,
-		Shell:       p.Shell,
-		HasPasscode: p.HasPasscode(),
+		Browser:       p.Browser,
+		ContainerHost: p.ContainerHost,
+		ExpiresAt:     p.ExpiresAt,
+		Console:       p.Console,
+		Desktop:       p.Desktop,
+		Files:         p.Files,
+		Services:      p.Services,
+		SSH:           p.SSH,
+		Shell:         p.Shell,
+		HasPasscode:   p.HasPasscode(),
 	}
 }
 
@@ -4663,6 +4694,7 @@ func permissionsToHeartbeatWithApplied(desired, applied *config.Permissions) *he
 		state.Applied = &heartbeat.AppliedPermissionState{
 			Console:  applied.Console,
 			Desktop:  applied.Desktop,
+			Browser:  applied.Browser,
 			Files:    applied.Files,
 			Services: applied.Services,
 			SSH:      applied.SSH,

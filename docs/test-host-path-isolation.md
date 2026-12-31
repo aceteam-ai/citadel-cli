@@ -103,10 +103,20 @@ network-state deletion with unchanged foreign temporary sentinels, reconnect
 manifest selection, invalid installs, ordered restoration and concurrent path
 readers. They use synthetic temporary data, never a real enrolled node.
 
-Optional Chromium/ffmpeg/bash/process tests still exist. A child process does not
+Command tests that discover and run host-installed native tools (Chromium,
+ffmpeg, ffprobe, setsid, transient systemd scopes, systemd-analyze) skip unless
+`CITADEL_CMD_NATIVE_TESTS=1`; an installed binary alone no longer enables them.
+`requireCmdNativeOptIn` must run before any tool discovery, and
+`TestCmdNativeTestsRequireExplicitOptIn` parses every command test file (all
+build tags) and fails when a discovery call is not preceded by it. A job that
+wants these tests sets the variable explicitly. Tests that run owned fixture
+scripts through `/bin/sh` or `bash`, and the re-exec helpers, are not covered by
+this opt-in.
+
+Optional bash/process tests still exist. A child process does not
 inherit Go's in-memory overrides. Whole-command local execution therefore remains
-held pending independent review and the separate explicit native opt-in and
-host-reader inventory work in #1468. Raw environment overrides (including
+held pending independent review, opt-in coverage for the shell/process and
+re-exec helpers, and the host-reader inventory work in #1468. Raw environment overrides (including
 HF/XDG/Windows app-data paths), named account/UID lookups outside `HomeDir`,
 explicit caller paths, native OS roots and optional processes are not
 intercepted by the home seam. Their existing production precedence is retained;

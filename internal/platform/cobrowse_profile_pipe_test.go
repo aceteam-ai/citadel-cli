@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 )
 
 func TestBuildChromeArgs_PipeOpensNoPort(t *testing.T) {
@@ -62,6 +65,123 @@ func TestSavedProfileNeverRunsBehindATCPPort(t *testing.T) {
 	}
 	if !r.got.Pipe || r.got.UseContainer || r.got.Detach || r.asked {
 		t.Fatalf("launch options = %+v, container asked = %v", r.got, r.asked)
+	}
+}
+
+// TestLocalModeSessionNeverRunsBehindATCPPort pins #1584: a local mode session
+// asks for the pipe even without a saved profile, and a runner that hands back a
+// TCP port is refused.
+func TestLocalModeSessionNeverRunsBehindATCPPort(t *testing.T) {
+	r := &chooserRunner{}
+	prev := activeBrowserRunner
+	activeBrowserRunner = r
+	t.Cleanup(func() { activeBrowserRunner = prev })
+
+	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
+	m.SetEgressRequired(func() bool { return false })
+	m.EnableLocalMode()
+	if _, err := m.StartSession(""); !errors.Is(err, errPipeRefused) || r.stops != 1 {
+		t.Fatalf("err = %v, stops = %d; want a refusal that stops the browser", err, r.stops)
+	}
+	if !r.got.Pipe || r.got.UseContainer || r.got.Detach || r.asked {
+		t.Fatalf("local mode launch options = %+v, container asked = %v", r.got, r.asked)
+	}
+}
+
+// TestNodeWideTrackingSessionKeepsTCPContainerAndDetach uses the singleton's own
+// configuration, which tracks pages: tracking must not select the pipe.
+func TestNodeWideTrackingSessionKeepsTCPContainerAndDetach(t *testing.T) {
+	r := &chooserRunner{}
+	prev, prevDetached, prevReg := activeBrowserRunner, detachedWorker.Load(), registryDirResolver
+	reg := t.TempDir()
+	activeBrowserRunner = r
+	detachedWorker.Store(true)
+	registryDirResolver = func() string { return reg }
+	t.Cleanup(func() {
+		activeBrowserRunner, registryDirResolver = prev, prevReg
+		detachedWorker.Store(prevDetached)
+	})
+	m := newNodeCobrowseSessionManager(trustedBaseDir(t), 8)
+	m.SetEgressRequired(func() bool { return false })
+	if !m.TargetsEnabled() || m.LocalMode() {
+		t.Fatalf("node-wide manager: tracking = %v, local mode = %v", m.TargetsEnabled(), m.LocalMode())
+	}
+	t.Cleanup(func() { _ = m.StopAll() })
+	// The fake browser answers nothing; only the launch options matter here.
+	if _, err := m.StartSession(""); errors.Is(err, errPipeRefused) {
+		t.Fatalf("node-wide session refused for the pipe: %v", err)
+	}
+	if !r.asked || r.got.Pipe || !r.got.UseContainer || !r.got.Detach {
+		t.Fatalf("node-wide launch options = %+v, container asked = %v", r.got, r.asked)
+	}
+}
+
+// installPipeLauncher makes every launch report a pipe handle with live,
+// adoptable-looking processes (see newAdoptEnv) and a scope.
+func installPipeLauncher(t *testing.T) (handle int, stops *atomic.Int32) {
+	t.Helper()
+	handle, stops = cdppipe.HandleBase+7, &atomic.Int32{}
+	prev := launchCobrowseProc
+	launchCobrowseProc = func(string, string, LaunchOptions) (*cobrowseProc, error) {
+		return &cobrowseProc{
+			debugPort: handle, browserID: "b", browserPID: 100001, browserScope: "scope",
+			exited: make(chan struct{}), stop: func() error { stops.Add(1); return nil },
+		}, nil
+	}
+	t.Cleanup(func() { launchCobrowseProc = prev; dropTargetSet(handle) })
+	return handle, stops
+}
+
+// TestPipeSessionIsNeverAdopted covers the three ways a pipe session could reach
+// another process: its record, a self-restart and a worker shutdown.
+func TestPipeSessionIsNeverAdopted(t *testing.T) {
+	newAdoptEnv(t)
+	base := trustedBaseDir(t)
+	_, stops := installPipeLauncher(t)
+	prevDetached := detachedWorker.Load()
+	detachedWorker.Store(true)
+	t.Cleanup(func() { detachedWorker.Store(prevDetached) })
+	m := adoptMgr(base)
+
+	st, err := m.StartSession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := loadRecord(m.registryDir(), st.ID)
+	if err != nil || !rec.Pipe || rec.DebugPort != 0 {
+		t.Fatalf("record = %+v, %v; want a pipe session with no port", rec, err)
+	}
+	if err := verifyAdoptable(base, st.Profile, rec); err == nil || !strings.Contains(err.Error(), "pipe session") {
+		t.Fatalf("verifyAdoptable = %v, want the pipe refusal", err)
+	}
+	rec.Pipe, rec.DebugPort = false, 9001
+	if err := verifyAdoptable(base, st.Profile, rec); err != nil {
+		t.Fatalf("the same record over TCP should be adoptable: %v", err)
+	}
+
+	m.prepareSelfRestart(EndedReasonNodeUpdate, "to v9")
+	if _, ok := m.SessionStatus(st.ID); ok || stops.Load() != 1 {
+		t.Fatalf("pipe session left running across a self-restart, stops = %d", stops.Load())
+	}
+	if e, ok := m.EndedSession(st.ID); !ok || e.Reason != EndedReasonNodeUpdate {
+		t.Fatalf("ended = %+v %v", e, ok)
+	}
+
+	if _, err = m.StartSession(""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ShutdownSessions(); err != nil || stops.Load() != 2 {
+		t.Fatalf("shutdown = %v, stops = %d; want the pipe session stopped", err, stops.Load())
+	}
+}
+
+func TestPipeRequiredFor(t *testing.T) {
+	for _, c := range []struct{ saved, local, want bool }{
+		{false, false, false}, {true, false, true}, {false, true, true}, {true, true, true},
+	} {
+		if got := pipeRequiredFor(c.saved, c.local); got != c.want {
+			t.Errorf("pipeRequiredFor(%v, %v) = %v", c.saved, c.local, got)
+		}
 	}
 }
 

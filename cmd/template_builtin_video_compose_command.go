@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// New, proposed limits for the inactive video-compose path only. These are not
-// inherited audio-mix policy or native compatibility acceptance (#1437).
+// Bounded command capture shared by video-compose and the media job builtins.
+// These limits do not change inherited audio-mix policy (#1437).
 const (
 	videoComposeMaxStdout = 1 << 20
 	videoComposeMaxStderr = 64 << 10

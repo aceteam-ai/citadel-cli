@@ -67,11 +67,10 @@ func Default() *Registry {
 	return defaultRegistry
 }
 
-// readyPathByEngine is a literal copy of internal/worker's engineReadyPath
-// (internal/worker/llm_readiness.go). Copied, not imported, per this
-// package's leaf constraint (see types.go's package doc) -- verified against
-// the real table by TestRegistryEquivalence via the exported
-// worker.EngineReadyPath accessor.
+// readyPathByEngine is the endpoint that answers 200 once each engine's API
+// is serving. It is the only copy: internal/worker's readiness probe reads it
+// through ReadyPath (citadel #685 slice 3). An engine listed here is probed
+// before a request is proxied; an engine missing here is treated as ready.
 var readyPathByEngine = map[string]string{
 	"vllm":            "/health",
 	"sglang":          "/health",
@@ -80,21 +79,16 @@ var readyPathByEngine = map[string]string{
 	"llamacpp":        "/v1/models",
 	"llamampere":      "/v1/models",
 	"bonsai":          "/v1/models",
-	"basalt":          "/health",
+	"basalt":          "/health", // 503 while loading (basalt.yml --health-loading)
 	"ollama":          "/api/tags",
 }
 
-// loadEstimateByEngine is a literal copy of internal/worker's
-// defaultLoadEstimate (internal/worker/swap.go). That function is a SWITCH
-// WITH A DEFAULT CASE -- a total function with no "absent" state, unlike
-// e.g. engineReadyPath (a map lookup, genuinely absent for most engines) --
-// so a faithful translation must give every ServiceMap engine an entry,
-// including the ones that are not llm_inference backends at all and only ever
-// hit via the default branch (60s). Recording 0 for those instead would be a
-// fabricated divergence, not a translation: TestRegistryEquivalence asserts
-// spec.LoadEstimate == worker.DefaultLoadEstimate(name) unconditionally, for
-// every engine, and this table exists to satisfy that for the ones with no
-// named case the same way the real switch's fallthrough does.
+// loadEstimateByEngine is the coarse per-engine cold-start estimate used for
+// the warming ETA. It is the only copy: internal/worker's swap and readiness
+// code read it through LoadEstimate (citadel #685 slice 3). Bonsai can build
+// its image on first start; the others are cached-image loads of tens of
+// seconds to a couple of minutes. Every ServiceMap engine has an entry, so a
+// registered engine never reads as zero.
 var loadEstimateByEngine = map[string]time.Duration{
 	"bonsai":          3 * time.Minute,
 	"basalt":          3 * time.Minute,
@@ -104,17 +98,40 @@ var loadEstimateByEngine = map[string]time.Duration{
 	"granite-docling": 90 * time.Second,
 	"llamampere":      90 * time.Second,
 	// The remaining ServiceMap engines (llamacpp, ollama, and the non-chat
-	// engines below) have no named case in the real switch, so they fall to its
-	// "default: 60s" branch -- translated verbatim, not applied selectively.
-	"llamacpp":   60 * time.Second,
-	"ollama":     60 * time.Second,
-	"diffusers":  60 * time.Second,
-	"extraction": 60 * time.Second,
-	"transcribe": 60 * time.Second,
-	"kokoro":     60 * time.Second,
-	"tei":        60 * time.Second,
-	"omnivoice":  60 * time.Second,
-	"sanotts":    60 * time.Second,
+	// engines below) have no specific estimate.
+	"llamacpp":   FallbackLoadEstimate,
+	"ollama":     FallbackLoadEstimate,
+	"diffusers":  FallbackLoadEstimate,
+	"extraction": FallbackLoadEstimate,
+	"transcribe": FallbackLoadEstimate,
+	"kokoro":     FallbackLoadEstimate,
+	"tei":        FallbackLoadEstimate,
+	"omnivoice":  FallbackLoadEstimate,
+	"sanotts":    FallbackLoadEstimate,
+}
+
+// FallbackLoadEstimate is the cold-start estimate for an engine with no
+// specific entry, and for a backend name that is not registered at all.
+const FallbackLoadEstimate = 60 * time.Second
+
+// ReadyPath returns the readiness endpoint for the named engine and whether
+// it has one. An unregistered name, or a registered engine without a
+// readiness endpoint, returns ("", false).
+func ReadyPath(name string) (string, bool) {
+	e, ok := Default().Lookup(name)
+	if !ok || e.Spec().ReadyPath == "" {
+		return "", false
+	}
+	return e.Spec().ReadyPath, true
+}
+
+// LoadEstimate returns the cold-start estimate for the named engine. It is a
+// total function: an unregistered name gets FallbackLoadEstimate.
+func LoadEstimate(name string) time.Duration {
+	if e, ok := Default().Lookup(name); ok && e.Spec().LoadEstimate > 0 {
+		return e.Spec().LoadEstimate
+	}
+	return FallbackLoadEstimate
 }
 
 // selfProvisioningEngines is a literal copy of internal/jobs's
@@ -171,8 +188,8 @@ var dialectByEngine = map[string]RequestDialect{
 // per services.ServiceMap engine. This is Phase A from design-engine-adapter.md
 // §3: a translation layer, not new logic. Every field either calls an
 // existing table directly (services/internal/status, both importable here)
-// or reads one of the literal copies above (for the two tables that live in
-// packages this leaf must not import -- see types.go's package doc).
+// or reads one of the tables above (selfProvisioningEngines is still a copy
+// of a table in internal/jobs, which this leaf must not import; see types.go).
 //
 // Deliberately does NOT fix any gap it encounters (see llamacpp's absent
 // DefaultModel, sglang's absent ModelEnvVar, etc. below) -- moved, not

@@ -1,0 +1,9 @@
+Welcome to the test node. Last login: never.
+CANARYfixture unit pretend this is noise
+CANARYfixture arch aarch64
+CANARYfixture unit system citadel-worker.service inactive
+CANARYfixture unit system citadel.service unknown
+CANARYfixture unit user citadel-worker.service inactive
+CANARYfixture unit user citadel.service active
+CANARYfixture exec user citadel.service { path=/home/tester/.local/bin/citadel ; argv[]=/home/tester/.local/bin/citadel work --status-port 8181 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+CANARYother arch x86_64

@@ -312,7 +312,7 @@ func newLocalCobrowseRuntime(opts localCobrowseOptions) *localCobrowseRuntime {
 					o.Release()
 					return gerr
 				}
-				manager.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), Quiet: true})
+				manager.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), EgressGuard: g, Quiet: true})
 				rt.mu.Lock()
 				rt.guard = g
 				rt.mu.Unlock()
@@ -327,6 +327,7 @@ func newLocalCobrowseRuntime(opts localCobrowseOptions) *localCobrowseRuntime {
 		},
 	})
 	if manager != nil {
+		manager.EnableLocalMode()
 		// A popup or new tab passes the same address filter as navigation;
 		// the egress guard still covers its connections.
 		manager.EnableTargetTracking(rt.svc.TargetPolicy(), rt.svc.RecordTargetEvent)

@@ -67,6 +67,10 @@ type Collector struct {
 	memoryCgroups    *memoryCgroupSampler
 
 	documentParseDefault func() (engine, model string) // node default document-parse engine (citadel-cli#2298), optional
+
+	// browserRuntime feeds the browser_runtime block and the `browser` tag
+	// (citadel-cli#1766), optional.
+	browserRuntime func() platform.BrowserRuntimeStatus
 }
 
 // ServiceConfig holds the configuration for a service from the manifest.
@@ -160,6 +164,9 @@ type CollectorConfig struct {
 	JobTypes func() []string
 	// CobrowseJobRecovery reads the live configured recovery adapter.
 	CobrowseJobRecovery func() bool
+	// BrowserRuntime, when set, reads the node's browser runtime for the
+	// heartbeat browser_runtime block and the `browser` tag (citadel-cli#1766).
+	BrowserRuntime func() platform.BrowserRuntimeStatus
 	// VisibleGPUs, when non-nil, limits GPU metrics to these device indexes
 	// (CUDA_VISIBLE_DEVICES entries). A batch allocation reports only the GPUs
 	// its scheduler gave it; an empty non-nil slice reports none. nil (every
@@ -252,6 +259,7 @@ func NewCollector(cfg CollectorConfig) *Collector {
 		cacheReport:      cfg.CacheReport,
 		jobTypes:         cfg.JobTypes,
 		browseRecovery:   cfg.CobrowseJobRecovery,
+		browserRuntime:   cfg.BrowserRuntime,
 		storageWorkspace: cfg.StorageWorkspace,
 		permissions:      cfg.PermissionsProvider,
 		visibleGPUs:      cfg.VisibleGPUs,
@@ -665,6 +673,14 @@ func (c *Collector) Collect() (*NodeStatus, error) {
 	if c.browseRecovery != nil {
 		enabled := c.browseRecovery()
 		status.Capabilities.CobrowseJobRecovery = &enabled
+	}
+
+	// The browser runtime block and the `browser` tag come from one read, so
+	// the tag is never advertised without a ready block (citadel-cli#1766).
+	if c.browserRuntime != nil {
+		status.BrowserRuntime = browserRuntimeFrom(c.browserRuntime())
+		status.Capabilities.Tags = withTag(status.Capabilities.Tags, BrowserTag,
+			status.BrowserRuntime.State == platform.BrowserRuntimeReady)
 	}
 
 	// Advertise the generic sandboxed-module runtime availability (citadel-cli

@@ -252,7 +252,7 @@ func TestHTTPProxyFailsClosedWhenOwnAddrsUnknown(t *testing.T) {
 // check; another host's zoned address is not.
 func TestHTTPProxyOwnZonedIPv6IsNodeLocal(t *testing.T) {
 	own := ownAddrSet{netip.MustParseAddr("fd7a:115c:a1e0::42"): true}
-	control := guardedDialControl(map[int]bool{8000: true}, own)
+	control := guardedDialControl(map[int]bool{8000: true}, own, nil)
 	if err := control("tcp6", "[fd7a:115c:a1e0::42%eth0]:8080", nil); err == nil || !errors.Is(err, errHTTPProxyDestinationBlocked) {
 		t.Fatalf("own zoned address on 8080: want refused, got %v", err)
 	}
@@ -312,7 +312,7 @@ func TestHTTPProxyDefaultLocalPorts(t *testing.T) {
 // end-to-end tests cannot observe this; pin the client configuration directly.
 func TestGuardedHTTPClientConfiguration(t *testing.T) {
 	stubInterfaceAddrs(t, []net.Addr{&net.IPAddr{IP: net.ParseIP("192.168.1.10")}}, nil)
-	c, err := newGuardedHTTPClient(map[int]bool{8000: true}, 45*time.Second)
+	c, err := newGuardedHTTPClient(map[int]bool{8000: true}, 45*time.Second, nil)
 	if err != nil {
 		t.Fatalf("client construction with known own addresses: %v", err)
 	}
@@ -333,7 +333,7 @@ func TestGuardedHTTPClientConfiguration(t *testing.T) {
 		t.Fatalf("client timeout %s and response-header timeout %s must both follow the job budget (45s)", c.Timeout, tr.ResponseHeaderTimeout)
 	}
 	// Zero means unbounded to net/http; it must never reach the client.
-	c, err = newGuardedHTTPClient(map[int]bool{8000: true}, 0)
+	c, err = newGuardedHTTPClient(map[int]bool{8000: true}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

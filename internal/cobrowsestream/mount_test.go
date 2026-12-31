@@ -2,14 +2,57 @@ package cobrowsestream
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/gorilla/websocket"
 )
+
+func TestMountedStreamRevokesBrowserAccess(t *testing.T) {
+	f := newFakeChrome()
+	defer f.close()
+	withFakeCDP(t, f)
+	var allowed atomic.Bool
+	allowed.Store(true)
+	sess := &fakeSession{port: 9222, attachable: true}
+	h := NewStreamHandler(Config{PermissionSource: func() (*config.Permissions, error) {
+		return &config.Permissions{Browser: allowed.Load()}, nil
+	}}, sess, func(*http.Request) bool { return true })
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	u := "ws" + strings.TrimPrefix(ts.URL, "http") + "/?id=cb-1"
+	conn, _, err := websocket.DefaultDialer.Dial(u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("permitted viewer did not attach: %v", err)
+	}
+	allowed.Store(false)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				t.Fatal("active viewer was not closed after Browser revocation")
+			}
+			break
+		}
+	}
+	if conn2, resp, err := websocket.DefaultDialer.Dial(u, nil); err == nil {
+		conn2.Close()
+		t.Fatal("new viewer admitted after Browser revocation")
+	} else if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("new viewer status = %v, want 403", resp)
+	}
+}
 
 func newMountedHarness(t *testing.T, sess Session, f *fakeChrome, allowed string) *httptest.Server {
 	t.Helper()

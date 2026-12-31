@@ -17,8 +17,35 @@ import (
 )
 
 // The existing Windows platform CI job runs TestWindows* tests. Exercise the
-// bootstrap verifier with a synthetic key and local download fixtures there.
+// bootstrap verifier with a synthetic key and local download fixtures there,
+// under Windows PowerShell 5.1 and PowerShell 7. In GitHub Actions a missing
+// edition fails the test (powerShellEditionsRequired).
 func TestWindowsBootstrapSignatureVerification(t *testing.T) {
+	runs, err := selectPowerShells(powerShellEditionsRequired(os.Getenv), exec.LookPath, probePowerShellEdition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) == 0 {
+		t.Skip("no PowerShell interpreter on this host")
+	}
+	for _, ps := range runs {
+		t.Run(ps.edition, func(t *testing.T) { testBootstrapSignatureVerification(t, ps) })
+	}
+}
+
+func probePowerShellEdition(exe string) (string, error) {
+	out, err := exec.Command(exe, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSEdition").Output()
+	if err != nil {
+		return "", err
+	}
+	edition := strings.TrimSpace(string(out))
+	if edition != "Desktop" && edition != "Core" {
+		return "", fmt.Errorf("unrecognized PowerShell edition %q", edition)
+	}
+	return edition, nil
+}
+
+func testBootstrapSignatureVerification(t *testing.T, ps powerShellRun) {
 	pub, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +83,10 @@ func TestWindowsBootstrapSignatureVerification(t *testing.T) {
 	if start < 0 || end <= start {
 		t.Fatal("installer verifier section not found")
 	}
-	helper := string(source[start:end])
+	// The edition guard makes a run under the wrong interpreter fail rather
+	// than pass as if it covered the intended edition.
+	helper := fmt.Sprintf("if ($PSVersionTable.PSEdition -cne '%s') { Write-Host 'expected PowerShell %s'; exit 2 }\n", ps.edition, ps.edition) +
+		string(source[start:end])
 	helper = strings.ReplaceAll(helper, "rTLR1+BJtYKtxOJJan2OUod9xZNl9F3nbPyAf0np0n8=", base64.StdEncoding.EncodeToString(pub))
 	helper = strings.ReplaceAll(helper, "acc280898c1b8791", keyID)
 	helper += `
@@ -79,7 +109,7 @@ try {
 	}
 	run := func() (string, error) {
 		t.Helper()
-		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperPath)
+		cmd := exec.Command(ps.exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperPath)
 		cmd.Env = append(os.Environ(), "CITADEL_TEST_FIXTURE="+dir, "CITADEL_TEST_WORK="+work)
 		out, err := cmd.CombinedOutput()
 		return string(out), err

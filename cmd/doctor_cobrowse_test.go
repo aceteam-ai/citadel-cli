@@ -21,7 +21,7 @@ func fakeBrowserReadinessProbes() browserReadinessProbes {
 		return []byte("1024"), nil
 	}, run: func(_ context.Context, name string, args ...string) ([]byte, error) {
 		return []byte("fixture font"), nil
-	}}
+	}, ffmpeg: func() (string, error) { return "fixture-ffmpeg", nil }}
 }
 
 func applianceDoctorDir(t *testing.T, active bool) string {
@@ -351,5 +351,61 @@ func TestApplianceDoctorFontProbesAreBoundedAndWarnWhenMissing(t *testing.T) {
 		if check.status != "WARN" || check.fatal {
 			t.Fatal(check)
 		}
+	}
+}
+
+func TestDoctorReportsFFmpegOnBothRuntimes(t *testing.T) {
+	const image = "ghcr.io/aceteam-ai/browser-runtime@sha256:fixture"
+	for _, tc := range []struct {
+		name, goos, image, label string
+		missing                  bool
+		engineErr                error
+		wantHost, wantImage      string
+		wantText                 string
+	}{
+		{name: "host only", goos: "linux", wantHost: "OK", wantImage: "INFO", wantText: "fixture-ffmpeg"},
+		{name: "missing on linux", goos: "linux", missing: true, wantHost: "WARN", wantImage: "INFO", wantText: "package manager"},
+		{name: "missing on windows", goos: "windows", missing: true, wantHost: "WARN", wantImage: "INFO", wantText: "winget install"},
+		{name: "image ships it", goos: "linux", image: image, label: "1\n", missing: true, wantHost: "WARN", wantImage: "OK", wantText: "included in the image"},
+		{name: "image without label", goos: "linux", image: image, label: "\n", wantHost: "OK", wantImage: "WARN", wantText: "update Citadel"},
+		{name: "image absent", goos: "linux", image: image, engineErr: errors.New("no such image"), wantHost: "OK", wantImage: "INFO", wantText: "not verified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeBrowserReadinessProbes()
+			p.goos, p.runtimeImage = tc.goos, tc.image
+			if tc.missing {
+				p.ffmpeg = func() (string, error) { return "", platform.ErrFFmpegNotFound }
+			}
+			p.engine = func(ctx context.Context, args ...string) ([]byte, error) {
+				if tc.image == "" {
+					t.Fatal("engine called without a pinned image")
+				}
+				if _, ok := ctx.Deadline(); !ok {
+					t.Fatal("engine probe must have a deadline")
+				}
+				if len(args) != 5 || args[0] != "image" || args[1] != "inspect" || args[4] != tc.image {
+					t.Fatalf("doctor may only inspect the image: %v", args)
+				}
+				return []byte(tc.label), tc.engineErr
+			}
+			// An applied appliance is the strictest posture: ffmpeg must not fail it.
+			checks := cobrowseReadiness(applianceDoctorDir(t, true), p)
+			r := doctorReport{dockerHealth: platform.DockerHealth{OK: true}, doctor: healthyDoctorPayload(), browserReadiness: checks}
+			if !r.ok() {
+				t.Fatalf("ffmpeg must not affect the exit code: %s", r.problem())
+			}
+			got := map[string]string{}
+			for _, c := range checks {
+				got[c.name] = c.status
+			}
+			if got["ffmpeg (host)"] != tc.wantHost || got["ffmpeg (browser-runtime image)"] != tc.wantImage {
+				t.Fatalf("unexpected statuses: %+v", checks)
+			}
+			var out bytes.Buffer
+			renderDoctorReport(&out, r)
+			if !strings.Contains(out.String(), tc.wantText) {
+				t.Fatalf("missing %q in %s", tc.wantText, out.String())
+			}
+		})
 	}
 }
