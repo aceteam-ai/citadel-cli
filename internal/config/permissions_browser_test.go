@@ -41,8 +41,13 @@ func TestBrowserPermissionUpgrade(t *testing.T) {
 				if err := SavePermissions(dir, p); err != nil {
 					t.Fatal(err)
 				}
-				if LoadPermissions(dir).Browser != tc.browser {
-					t.Fatal("Browser followed Desktop after save")
+				wantBrowser := tc.browser
+				if tc.name == "legacy allowed" {
+					// A legacy inherited grant follows Desktop when it is disabled.
+					wantBrowser = false
+				}
+				if LoadPermissions(dir).Browser != wantBrowser {
+					t.Fatalf("Browser after Desktop change: got %t, want %t", LoadPermissions(dir).Browser, wantBrowser)
 				}
 			}
 		})

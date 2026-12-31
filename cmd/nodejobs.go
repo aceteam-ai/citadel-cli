@@ -102,8 +102,7 @@ type nodeJobHandlerOpts struct {
 	DesktopDisabled bool
 	// DesktopEnabled reloads the persisted desktop permission for each routing
 	// decision so configuration pushes take effect without a restart.
-	DesktopEnabled func() bool
-	// BrowserEnabled gates isolated co-browse jobs independently of Desktop.
+	DesktopEnabled      func() bool
 	BrowserEnabled      func() bool
 	SetupPostureEnabled func() bool
 	// DesktopPasscodeState gates desktop jobs on the node passcode, like

@@ -16,10 +16,12 @@ func CapabilityEnabled(p *Permissions, category string) bool {
 	switch category {
 	case "console":
 		return p.Console
+	case "desktop":
+		return p.Desktop && p.SetupPosture == ""
 	case "browser":
 		return p.Browser
-	case "desktop":
-		return p.Desktop
+	case "container_host":
+		return p.ContainerHost
 	case "files":
 		return p.Files
 	case "services":

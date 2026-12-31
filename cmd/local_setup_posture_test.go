@@ -125,7 +125,7 @@ func TestSetupEnrollWritesTheCoBrowseOnlyPosture(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := config.Permissions{Browser: true, CobrowsePublicOnly: true, SetupPosture: config.SetupPostureCobrowseOnly}
-	if *p != want {
+	if !reflect.DeepEqual(*p, want) {
 		t.Fatalf("posture: got %+v, want every surface off and public-only on", *p)
 	}
 	raw, err := os.ReadFile(filepath.Join(f.nodeDir, "permissions.yaml"))

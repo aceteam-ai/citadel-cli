@@ -43,40 +43,32 @@ func validatePasscodeInput(pin, confirm string) error {
 }
 
 // setNodePasscode hashes and persists pin as the node's passcode via the
-// PermissionsCallbacks Load/Save pair (the same permissions.yaml the CLI's
+// PermissionsCallbacks Load/SavePasscode pair (the same permissions.yaml the CLI's
 // 'citadel passcode set' and an APPLY_DEVICE_CONFIG push write). Returns the
 // updated permissions so callers can report follow-on state (e.g. whether any
 // sensitive surface is actually enabled) without a second load. Never logs or
 // otherwise persists pin itself; only the bcrypt hash is written to disk.
 func (cc *ControlCenter) setNodePasscode(pin string) (*config.Permissions, error) {
-	if cc.permissions.Load == nil || cc.permissions.Save == nil {
+	if cc.permissions.Load == nil || cc.permissions.SavePasscode == nil {
 		return nil, fmt.Errorf("permissions not configured")
 	}
 	perms := cc.permissions.Load()
 	if err := perms.SetPasscode(pin); err != nil {
 		return nil, fmt.Errorf("set passcode: %w", err)
 	}
-	if err := cc.permissions.Save(perms); err != nil {
-		return nil, fmt.Errorf("save permissions: %w", err)
-	}
-	return perms, nil
+	return cc.permissions.SavePasscode(perms.PasscodeHash)
 }
 
 // clearNodePasscode removes the node passcode via the PermissionsCallbacks
-// Load/Save pair. Clearing re-locks every enabled sensitive surface
+// Load/SavePasscode pair. Clearing re-locks every enabled sensitive surface
 // (Console/Desktop/Files/Shell): config.Permissions.VerifyPasscode fails
 // CLOSED with no hash stored, so an enabled-but-ungated surface is never a
 // possible state.
 func (cc *ControlCenter) clearNodePasscode() (*config.Permissions, error) {
-	if cc.permissions.Load == nil || cc.permissions.Save == nil {
+	if cc.permissions.Load == nil || cc.permissions.SavePasscode == nil {
 		return nil, fmt.Errorf("permissions not configured")
 	}
-	perms := cc.permissions.Load()
-	_ = perms.SetPasscode("") // empty pin only clears; SetPasscode never errors on this path
-	if err := cc.permissions.Save(perms); err != nil {
-		return nil, fmt.Errorf("save permissions: %w", err)
-	}
-	return perms, nil
+	return cc.permissions.SavePasscode("")
 }
 
 // showPasscodeModal shows the current node-passcode status and offers to set,
@@ -84,7 +76,7 @@ func (cc *ControlCenter) clearNodePasscode() (*config.Permissions, error) {
 // place that shows the "enabled but no node passcode is set" warning) via the
 // P hotkey, so the surface that flags the problem can also fix it.
 func (cc *ControlCenter) showPasscodeModal() {
-	if cc.permissions.Load == nil || cc.permissions.Save == nil {
+	if cc.permissions.Load == nil || cc.permissions.SavePasscode == nil {
 		cc.AddActivity("warning", "Permissions not configured")
 		return
 	}

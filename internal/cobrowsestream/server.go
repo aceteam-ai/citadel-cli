@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/effectguard"
 	"github.com/gorilla/websocket"
 )
@@ -140,13 +141,14 @@ func (n *noOpLogger) Printf(format string, v ...interface{}) {}
 
 // Config configures the co-browse stream server.
 type Config struct {
-	Host         string      // bind host (default "127.0.0.1")
-	Port         int         // bind port (default services.CobrowseStreamPort, see cmd wiring)
-	FilesAllowed func() bool // live node Files permission; unset denies direct staging
-	Quality      int         // JPEG quality 1-100 (default 60)
-	MaxWidth     int         // screencast max width in px (default 1440)
-	MaxHeight    int         // screencast max height in px (default 900)
-	EveryNth     int         // capture every Nth frame at the source (default 1)
+	Host             string                  // bind host (default "127.0.0.1")
+	Port             int                     // bind port (default services.CobrowseStreamPort, see cmd wiring)
+	FilesAllowed     func() bool             // live node Files permission; unset denies direct staging
+	PermissionSource config.PermissionSource // live Browser policy for direct viewer streams
+	Quality          int                     // JPEG quality 1-100 (default 60)
+	MaxWidth         int                     // screencast max width in px (default 1440)
+	MaxHeight        int                     // screencast max height in px (default 900)
+	EveryNth         int                     // capture every Nth frame at the source (default 1)
 	// MaxFPS caps frames sent per second while the stream is ACTIVE (the viewer
 	// sent input in the last 30s, or an agent session action ran in the last
 	// 5s). Default 10. A stream start may cap it further with a max_fps hint.

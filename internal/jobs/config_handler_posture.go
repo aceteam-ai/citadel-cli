@@ -37,8 +37,9 @@ func applySetupPostureFilter(permissionsDir string, config *DeviceConfig) string
 		}
 	}
 	if _, err := citadelconfig.LoadPermissionsStrict(permissionsDir); err != nil {
-		if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.BrowserEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.NodePasscode != nil {
-			config.ConsoleEnabled, config.DesktopEnabled, config.FilesEnabled, config.ShellEnabled, config.NodePasscode, config.BrowserEnabled = nil, nil, nil, nil, nil, nil
+		if config.ConsoleEnabled != nil || config.DesktopEnabled != nil || config.FilesEnabled != nil || config.ShellEnabled != nil || config.BrowserEnabled != nil || config.NodePasscode != nil {
+			config.ConsoleEnabled, config.DesktopEnabled, config.FilesEnabled, config.ShellEnabled, config.NodePasscode = nil, nil, nil, nil, nil
+			config.BrowserEnabled = nil
 			result += "\nRefused: permission changes ignored, this PC's permissions file could not be read; fix it on the PC"
 		}
 	}

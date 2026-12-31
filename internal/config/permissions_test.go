@@ -244,8 +244,13 @@ func TestSavePermissionsReplacesAtomically(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("permissions file mode = %v, %v; want 0600", info.Mode().Perm(), err)
 	}
-	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 {
-		t.Fatalf("temp files left behind: %v", entries)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stable lock inode must survive atomic renames so concurrent writers
+	// serialize on the same file. No temporary files may remain after a save.
+	if len(entries) != 2 || entries[0].Name() != "permissions.guard.lock" || entries[1].Name() != permissionsFile {
+		t.Fatalf("unexpected files after atomic replace: %v", entries)
 	}
 }

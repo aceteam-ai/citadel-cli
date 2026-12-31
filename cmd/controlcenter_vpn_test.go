@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/deskstream"
 	"github.com/aceteam-ai/citadel-cli/internal/desktop"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 	"github.com/aceteam-ai/citadel-cli/internal/terminal"
@@ -63,6 +64,7 @@ func resetVPNState(t *testing.T) {
 	origListen := listenVPNFn
 	origConnected := isConnectedFn
 	origIP := currentVPNIPFn
+	origDesktopAllowed := ccDesktopAllowedFn
 
 	clear := func() {
 		ccVPNMu.Lock()
@@ -70,12 +72,16 @@ func resetVPNState(t *testing.T) {
 		ccVNCVPNIP = ""
 		ccTerminalVPNListener = nil
 		ccTerminalVPNIP = ""
+		ccH264VPNListener = nil
+		ccH264VPNIP = ""
 		ccVPNMu.Unlock()
 
 		ccVNCRunning.Store(false)
 		ccVNCServer.Store(nil)
 		ccTerminalRunning.Store(false)
 		ccTerminalServer.Store(nil)
+		ccH264Running.Store(false)
+		ccH264Server.Store(nil)
 		platform.ClearEmbeddedVNCPort()
 	}
 
@@ -83,10 +89,52 @@ func resetVPNState(t *testing.T) {
 		listenVPNFn = origListen
 		isConnectedFn = origConnected
 		currentVPNIPFn = origIP
+		ccDesktopAllowedFn = origDesktopAllowed
 		clear()
 	})
 
 	clear()
+	ccDesktopAllowedFn = func() bool { return true }
+}
+
+func TestDesktopVPNListenersRevokeAndDoNotReattach(t *testing.T) {
+	resetVPNState(t)
+	allowed := true
+	ccDesktopAllowedFn = func() bool { return allowed }
+	isConnectedFn = func() bool { return true }
+	listenCalls := 0
+	listenVPNFn = func(_, port string) (net.Listener, string, error) {
+		listenCalls++
+		return &fakeListener{addr: "vpn:" + port}, "vpn", nil
+	}
+	ccVNCServer.Store(desktop.NewVNCServer(desktop.VNCServerConfig{}))
+	ccVNCRunning.Store(true)
+	ccH264Server.Store(deskstream.NewServer(deskstream.Config{}))
+	ccH264Running.Store(true)
+	attachVNCVPNListener()
+	attachH264VPNListener()
+	if listenCalls != 2 {
+		t.Fatalf("attached %d listeners, want 2", listenCalls)
+	}
+	vnc, h264 := ccVNCVPNListener, ccH264VPNListener
+	allowed = false
+	attachVNCVPNListener()
+	attachH264VPNListener()
+	if !vnc.closed.Load() || !h264.closed.Load() || ccVNCVPNListener != nil || ccH264VPNListener != nil || listenCalls != 2 {
+		t.Fatal("desktop permission loss must close both VPN listeners and refuse reattachment")
+	}
+	allowed = true
+	attachVNCVPNListener()
+	attachH264VPNListener()
+	if listenCalls != 4 {
+		t.Fatalf("restored permission attached %d listeners, want 4", listenCalls)
+	}
+	allowed = false
+	vnc, h264 = ccVNCVPNListener, ccH264VPNListener
+	stopDesktopServersForPermissionLoss()
+	if ccVNCRunning.Load() || ccH264Running.Load() || !vnc.closed.Load() || !h264.closed.Load() {
+		t.Fatal("Desktop permission loss must stop both servers and their VPN listeners")
+	}
 }
 
 // TestAttachVNCVPNListenerIdempotent verifies that calling the attach helper

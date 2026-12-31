@@ -8,7 +8,7 @@ import (
 )
 
 func newPermissionBrowserCommand(dir func() string) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "browser <on|off>",
 		Short: "Allow or refuse isolated co-browse sessions",
 		Args:  cobra.ExactArgs(1),
@@ -21,7 +21,11 @@ func newPermissionBrowserCommand(dir func() string) *cobra.Command {
 			default:
 				return fmt.Errorf("browser permission must be 'on' or 'off'")
 			}
-			perms, err := setNodeSurface(dir(), "browser", enabled, "cli")
+			deadline, err := permissionExpiry(cmd, enabled)
+			if err != nil {
+				return err
+			}
+			perms, err := setNodeSurface(dir(), "browser", enabled, "cli", deadline)
 			if err != nil {
 				return err
 			}
@@ -32,4 +36,6 @@ func newPermissionBrowserCommand(dir func() string) *cobra.Command {
 			return nil
 		},
 	}
+	addPermissionExpiryFlag(cmd)
+	return cmd
 }

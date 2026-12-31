@@ -636,6 +636,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Capture the permission set used for construction-time gates once. The
 	// heartbeat reports this separately from the live persisted intent so the
 	// control plane never calls a restart-bound change applied prematurely.
+	stopPermissionExpiryMonitor := startPermissionExpiryMonitor(ctx, nodePermissionsDir())
+	defer stopPermissionExpiryMonitor()
 	workAppliedPermissions := loadNodePermissions()
 	if warning := sensitiveCapabilityPasscodeWarning(workAppliedPermissions); warning != "" {
 		fmt.Fprintln(os.Stderr, warning)
@@ -1991,6 +1993,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			// The control listener's SSH-key deployment honors the operator's
 			// live SSH permission, read strictly per request.
 			SSHDeployAllowed: nodeSSHDeployAllowed,
+			DesktopAllowed:   nodeDesktopAllowed,
 			// Loopback + mesh by default; a LAN bind is an explicit opt-in.
 			BindLAN: statusBindLAN(workStatusBindLAN),
 			// Read-only /agent/* routes admit only a verified same-owner peer.
@@ -4644,14 +4647,16 @@ func permissionsToHeartbeat(p *config.Permissions) *heartbeat.PermissionState {
 		return nil
 	}
 	return &heartbeat.PermissionState{
-		Console:     p.Console,
-		Desktop:     p.Desktop,
-		Browser:     p.Browser,
-		Files:       p.Files,
-		Services:    p.Services,
-		SSH:         p.SSH,
-		Shell:       p.Shell,
-		HasPasscode: p.HasPasscode(),
+		Browser:       p.Browser,
+		ContainerHost: p.ContainerHost,
+		ExpiresAt:     p.ExpiresAt,
+		Console:       p.Console,
+		Desktop:       p.Desktop,
+		Files:         p.Files,
+		Services:      p.Services,
+		SSH:           p.SSH,
+		Shell:         p.Shell,
+		HasPasscode:   p.HasPasscode(),
 	}
 }
 
