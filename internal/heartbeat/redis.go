@@ -90,15 +90,16 @@ type StatusMessage struct {
 // PermissionState mirrors config.Permissions for the heartbeat payload.
 // Kept separate to avoid coupling the heartbeat wire format to the config package.
 type PermissionState struct {
-	Browser       bool                 `json:"browser"`
-	ContainerHost bool                 `json:"container_host"`
-	ExpiresAt     map[string]time.Time `json:"expires_at,omitempty"`
-	Console       bool                 `json:"console"`
-	Desktop       bool                 `json:"desktop"`
-	Files         bool                 `json:"files"`
-	Services      bool                 `json:"services"`
-	SSH           bool                 `json:"ssh"`
-	Shell         bool                 `json:"shell"`
+	Browser          bool                 `json:"browser"`
+	ContainerHost    bool                 `json:"container_host"`
+	ExpiresAt        map[string]time.Time `json:"expires_at,omitempty"`
+	Console          bool                 `json:"console"`
+	Desktop          bool                 `json:"desktop"`
+	DesktopReadiness *DesktopReadiness    `json:"desktop_readiness,omitempty"`
+	Files            bool                 `json:"files"`
+	Services         bool                 `json:"services"`
+	SSH              bool                 `json:"ssh"`
+	Shell            bool                 `json:"shell"`
 
 	// HasPasscode reports whether the node currently has a passcode set
 	// (config.Permissions.HasPasscode), NOT the hash or plaintext itself
@@ -116,6 +117,13 @@ type PermissionState struct {
 	// restart-bound surface is live. Omitted by legacy publishers that cannot
 	// distinguish configured from applied state.
 	Applied *AppliedPermissionState `json:"applied,omitempty"`
+}
+
+// DesktopReadiness describes whether the current Desktop grant has a display
+// and VNC upstream. Reason contains only a local diagnostic, never a path.
+type DesktopReadiness struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // AppliedPermissionState is the permission snapshot enforced by the running

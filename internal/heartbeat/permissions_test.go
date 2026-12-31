@@ -6,6 +6,21 @@ import (
 	"testing"
 )
 
+func TestDesktopReadinessWireContract(t *testing.T) {
+	b, err := json.Marshal(PermissionState{Desktop: true, DesktopReadiness: &DesktopReadiness{State: "no_display", Reason: "virtual desktop is off"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	desktop, ok := got["desktop_readiness"].(map[string]any)
+	if !ok || desktop["state"] != "no_display" || desktop["reason"] != "virtual desktop is off" {
+		t.Fatalf("desktop readiness = %s", b)
+	}
+}
+
 func TestPermissionStateAppliedWireContract(t *testing.T) {
 	state := &PermissionState{
 		Shell:   true,
