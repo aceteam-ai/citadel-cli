@@ -42,7 +42,7 @@ func installLocalBasalt(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	server, err := localmodels.InstallWindowsBasalt(cmd.Context(), root, cmd.ErrOrStderr(), cachePaths...)
+	server, err := localmodels.InstallWindowsBasalt(localmodels.WithExplicitNetworkRequest(cmd.Context()), root, cmd.ErrOrStderr(), cachePaths...)
 	if err != nil {
 		return err
 	}

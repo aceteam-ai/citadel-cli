@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -289,11 +290,15 @@ type runtimeProbes struct {
 	// override returns a forced runtime name ("docker"/"podman"), or "" to
 	// auto-detect.
 	override func() string
+	// podmanMachineRunning reports whether a podman machine (the Linux VM
+	// podman runs its containers in on macOS) is running. nil means podman
+	// needs no machine on this OS (Linux), so the check is skipped.
+	podmanMachineRunning func() bool
 }
 
 // defaultRuntimeProbes wires the probes to the real host.
 func defaultRuntimeProbes() runtimeProbes {
-	return runtimeProbes{
+	p := runtimeProbes{
 		lookPath: func(bin string) bool {
 			_, err := exec.LookPath(bin)
 			return err == nil
@@ -302,6 +307,40 @@ func defaultRuntimeProbes() runtimeProbes {
 		podmanSocketLive:    hostPodmanSocketLive,
 		override:            func() string { return os.Getenv(RuntimeOverrideEnv) },
 	}
+	if runtime.GOOS == "darwin" {
+		p.podmanMachineRunning = hostPodmanMachineRunning
+	}
+	return p
+}
+
+// PodmanMachineStoppedReason is the reason reported when podman is installed
+// on macOS but no podman machine is running, so no podman command can reach
+// an engine (citadel-cli#1905).
+const PodmanMachineStoppedReason = "podman is installed but no podman machine is running (run `podman machine start`)"
+
+// hostPodmanMachineRunning reports whether any podman machine is running.
+// `podman machine list` reads local machine state only and does not need the
+// VM. An error (no machine created, an old podman) counts as not running.
+func hostPodmanMachineRunning() bool {
+	if _, err := exec.LookPath("podman"); err != nil {
+		return false
+	}
+	out, err := exec.Command("podman", "machine", "list", "--format", "{{.Running}}").Output()
+	if err != nil {
+		return false
+	}
+	return podmanMachineListRunning(string(out))
+}
+
+// podmanMachineListRunning parses `podman machine list --format {{.Running}}`
+// output: one line per machine, "true" for a running one.
+func podmanMachineListRunning(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "true" {
+			return true
+		}
+	}
+	return false
 }
 
 // hostPodmanComposeSubcmd reports whether `podman compose version` succeeds,
@@ -371,6 +410,12 @@ func SelectContainerRuntime() ContainerRuntime {
 //     socket is dead) -> docker, with FallbackReason set.
 //  4. podman absent -> docker.
 //
+// On macOS podman runs its containers in a podman machine (a Linux VM). Before
+// steps 1 to 3, a podman whose machine is stopped cannot run anything, so the
+// selection reports PodmanMachineStoppedReason: docker when it is installed,
+// otherwise podman itself, so the engine error that follows carries the reason
+// rather than a misleading "docker not found" (citadel-cli#1905).
+//
 // When neither runtime is present we still return docker: the existing start
 // path already surfaces a clear docker-not-found error, and returning a concrete
 // runtime keeps callers simple. Selection never fails.
@@ -414,6 +459,12 @@ func selectContainerRuntime(p runtimeProbes) ContainerRuntime {
 
 	if !p.lookPath("podman") {
 		return withReason(docker, "")
+	}
+	if p.podmanMachineRunning != nil && !p.podmanMachineRunning() {
+		if p.lookPath("docker") {
+			return withReason(docker, PodmanMachineStoppedReason+"; falling back to docker")
+		}
+		return withReason(podmanCompose, PodmanMachineStoppedReason)
 	}
 	if p.podmanComposeSubcmd() {
 		if p.podmanSocketLive() {

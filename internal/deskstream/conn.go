@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/gorilla/websocket"
 )
 
@@ -31,6 +32,15 @@ const (
 // started from scratch, so the first BINARY frame already carries SPS+PPS+IDR
 // and the client can decode without waiting up to the 2s periodic interval.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	var admittedHash string
+	if source := s.permissionSource; source != nil {
+		p, err := source()
+		if err != nil || !config.CapabilityEnabled(p, "desktop") || p.SetupPosture != "" {
+			http.Error(w, "desktop access disabled", http.StatusForbidden)
+			return
+		}
+		admittedHash = p.PasscodeHash
+	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.logger.Printf("websocket upgrade failed for %s: %v", r.RemoteAddr, err)
@@ -45,6 +55,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt64(&s.activeConns, -1)
 		s.logger.Printf("client disconnected: %s", remote)
 	}()
+	if source := s.permissionSource; source != nil {
+		watchCtx, stopWatch := context.WithCancel(r.Context())
+		defer stopWatch()
+		go source.Watch(watchCtx, "desktop", admittedHash, func() { _ = conn.Close() })
+	}
 
 	display, xauthority := resolveX11()
 	enc, err := s.encoder()

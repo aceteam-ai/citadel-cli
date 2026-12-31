@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/egresspolicy"
 )
 
 // EgressGuard is a loopback HTTP proxy that every connection of a guarded
@@ -22,7 +24,7 @@ import (
 // Local mode always uses one; a node-wide session uses one when the node is set
 // to public-only browsing (citadel-cli#1867). It resolves each destination
 // itself, refuses any address BlockedAddr rejects or that is this machine's
-// own or on one of its directly attached networks (ownNet), and connects to
+// own or on one of its directly attached networks (egresspolicy.OwnNet), and connects to
 // the exact address it checked. So the address policy holds
 // where the browser actually connects: for redirects, scripts, iframes and
 // subresources, and across DNS rebinding, not only for the URL an agent asked
@@ -36,7 +38,7 @@ type EgressGuard struct {
 	dial              func(ctx context.Context, network, addr string) (net.Conn, error)
 	onRefused         func(scheme, host string)
 	allowAllAddresses bool
-	own               *ownNet
+	own               *egresspolicy.OwnNet
 	ln                net.Listener
 	srv               *http.Server
 	fwd               *http.Transport
@@ -60,6 +62,7 @@ type EgressGuard struct {
 	// canaryHost is a random name the guard answers itself (VerifyRouted).
 	canaryHost     string
 	canarySeen     atomic.Bool
+	canaryProbes   map[string]*atomic.Bool
 	trafficAllowed atomic.Bool
 	// closing is set by Close; failed is closed when Serve exits without it.
 	closing atomic.Bool
@@ -154,7 +157,7 @@ func StartEgressGuardWithOptions(o EgressGuardOptions) (*EgressGuard, error) {
 		return nil, fmt.Errorf("start co-browse egress guard: %w", err)
 	}
 	g := &EgressGuard{
-		resolve: resolve, dial: dial, onRefused: o.OnRefused, own: newOwnNet(o.Interfaces), allowAllAddresses: o.AllowAllAddresses,
+		resolve: resolve, dial: dial, onRefused: o.OnRefused, own: egresspolicy.NewOwnNet(o.Interfaces), allowAllAddresses: o.AllowAllAddresses,
 		ln: ln, conns: map[net.Conn]struct{}{}, ends: map[uint64]func(){},
 		canaryHost: hex.EncodeToString(tok[:]) + canarySuffix,
 		failed:     make(chan struct{}),
@@ -201,6 +204,38 @@ func (g *EgressGuard) CanaryURL() string { return "http://" + g.canaryHost + "/"
 
 // CanarySeen reports whether a request for CanaryURL's host reached the guard.
 func (g *EgressGuard) CanarySeen() bool { return g.canarySeen.Load() }
+
+// CanaryProbe is a one-launch route check. A shared local proxy must not let
+// an earlier session's successful check prove a later browser's route.
+type CanaryProbe struct {
+	guard *EgressGuard
+	host  string
+	seen  *atomic.Bool
+}
+
+func (p *CanaryProbe) URL() string { return "http://" + p.host + "/" }
+func (p *CanaryProbe) Seen() bool  { return p.seen.Load() }
+func (p *CanaryProbe) Close() {
+	p.guard.mu.Lock()
+	delete(p.guard.canaryProbes, p.host)
+	p.guard.mu.Unlock()
+}
+
+func (g *EgressGuard) NewCanaryProbe() (*CanaryProbe, error) {
+	var token [12]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil, err
+	}
+	host := hex.EncodeToString(token[:]) + canarySuffix
+	seen := &atomic.Bool{}
+	g.mu.Lock()
+	if g.canaryProbes == nil {
+		g.canaryProbes = make(map[string]*atomic.Bool)
+	}
+	g.canaryProbes[host] = seen
+	g.mu.Unlock()
+	return &CanaryProbe{guard: g, host: host, seen: seen}, nil
+}
 
 // AllowTraffic opens the proxy after the browser interceptor is armed. A closed
 // guard stays shut.
@@ -280,10 +315,18 @@ func (g *EgressGuard) isCanary(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if strings.TrimSuffix(strings.ToLower(host), ".") != g.canaryHost {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == g.canaryHost {
+		g.canarySeen.Store(true)
+		return true
+	}
+	g.mu.Lock()
+	seen := g.canaryProbes[host]
+	g.mu.Unlock()
+	if seen == nil {
 		return false
 	}
-	g.canarySeen.Store(true)
+	seen.Store(true)
 	return true
 }
 
@@ -315,7 +358,7 @@ func (g *EgressGuard) checkedAddrs(ctx context.Context, host string) ([]netip.Ad
 		return nil, ErrEgressRefused
 	}
 	if a, ok := ParseBrowserHost(host); ok {
-		if !g.allowAllAddresses && (BlockedAddr(a) || g.own.contains(a)) {
+		if !g.allowAllAddresses && (BlockedAddr(a) || g.own.Contains(a)) {
 			return nil, ErrEgressRefused
 		}
 		return []netip.Addr{a}, nil
@@ -328,7 +371,7 @@ func (g *EgressGuard) checkedAddrs(ctx context.Context, host string) ([]netip.Ad
 		return nil, fmt.Errorf("resolve %s: %v", host, err)
 	}
 	for _, a := range addrs {
-		if !g.allowAllAddresses && (BlockedAddr(a) || g.own.contains(a)) {
+		if !g.allowAllAddresses && (BlockedAddr(a) || g.own.Contains(a)) {
 			return nil, ErrEgressRefused
 		}
 	}

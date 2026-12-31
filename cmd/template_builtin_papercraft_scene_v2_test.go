@@ -234,6 +234,7 @@ func TestPapercraftSceneV2BuiltinRegistered(t *testing.T) {
 // live capture path waits for that gate instead of timing out. It also renders the same
 // scene with no theme.
 func TestPapercraftSceneRenderV2RealChromiumAndFFmpeg(t *testing.T) {
+	requireCmdNativeOptIn(t, "TestPapercraftSceneRenderV2RealChromiumAndFFmpeg")
 	if !platform.ChromiumAvailable() {
 		t.Skip("Chromium is not installed")
 	}

@@ -25,8 +25,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
@@ -160,7 +162,11 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 		mgr = platform.GetCobrowseSessionManager()
 	}
 	if actionID, present := job.Payload["action_id"]; present && job.Payload["action"] != CobrowseSessionActionResult {
-		if job.Payload["action"] != CobrowseSessionActionClick {
+		switch job.Payload["action"] {
+		case CobrowseSessionActionClick, CobrowseSessionActionNavigate, CobrowseSessionActionType,
+			CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll,
+			CobrowseSessionActionSetFileInput:
+		default:
 			return nil, fmt.Errorf("action_id is unsupported for this action")
 		}
 		return mgr.RunActionOnce(job.Payload["session_id"], actionID, job.Payload,
@@ -198,6 +204,9 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 			err = run()
 		}
 	case CobrowseSessionActionSetViewport, CobrowseSessionActionSetDevice:
+		err = run()
+	case CobrowseSessionActionStatus:
+		// Status validates target_id after parsing the thumbnail option.
 		err = run()
 	case CobrowseSessionActionSetFileInput:
 		// The approved chooser path validates target_id under the session
@@ -240,7 +249,7 @@ func endedStatusResult(id string, e platform.EndedSession) ([]byte, error) {
 }
 
 func decorateTargetResult(out []byte, st platform.CobrowseSessionStatus) ([]byte, error) {
-	if len(st.Features) == 0 {
+	if !slices.Contains(st.Features, "tabs") {
 		return out, nil
 	}
 	var result map[string]any
@@ -285,7 +294,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 
 	switch action {
 	case "capabilities":
-		features := []string{"viewport", "egress_guard", "cobrowse.form_schema.v1"}
+		features := []string{"viewport", platform.CobrowseActionReplayV1, "egress_guard", "cobrowse.form_schema.v1"}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
@@ -361,7 +370,21 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		// With a session_id, report that one session. Without, list every session --
 		// the queryable-state contract, always answerable even with none running.
 		id := job.Payload["session_id"]
+		thumbnail := false
+		if raw := job.Payload["thumbnail"]; raw != "" {
+			var err error
+			thumbnail, err = strconv.ParseBool(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid thumbnail option")
+			}
+		}
+		if job.Payload["target_id"] != "" && !thumbnail {
+			return nil, fmt.Errorf("target_id is not supported for status without thumbnail")
+		}
 		if id == "" {
+			if thumbnail {
+				return nil, fmt.Errorf("thumbnail requires a 'session_id' field")
+			}
 			return sessionListResult(mgr.List())
 		}
 		st, ok := mgr.SessionStatus(id)
@@ -371,7 +394,44 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			}
 			return nil, fmt.Errorf("no such browser session: %q", id)
 		}
-		return sessionStatusResult(mgr.WithPageSignals(st))
+		if !thumbnail {
+			return sessionStatusResult(mgr.WithPageSignals(st))
+		}
+		// Both passive reads share the normal status window. Thumbnail failure
+		// leaves status usable, with no image returned.
+		type thumbResult struct {
+			image string
+			page  platform.CobrowseTarget
+			err   error
+		}
+		result := make(chan thumbResult, 1)
+		go func() {
+			image, page, err := mgr.ThumbnailTarget(id, job.Payload["target_id"])
+			result <- thumbResult{image, page, err}
+		}()
+		deadline := time.After(2 * time.Second)
+		st = mgr.WithPageSignals(st)
+		out, err := sessionStatusResult(st)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case thumb := <-result:
+			if thumb.err == nil {
+				var fields map[string]any
+				if err := json.Unmarshal(out, &fields); err != nil {
+					return nil, err
+				}
+				image := map[string]any{"image": thumb.image, "format": "jpeg"}
+				if thumb.page.ID != "" {
+					image["target_id"] = thumb.page.ID
+				}
+				fields["thumbnail"] = image
+				return json.Marshal(fields)
+			}
+		case <-deadline:
+		}
+		return out, nil
 
 	case CobrowseSessionActionFormSchema:
 		id := job.Payload["session_id"]

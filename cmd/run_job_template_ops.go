@@ -332,7 +332,11 @@ func (o liveTemplateRunOps) run(ctx context.Context, req worker.TemplateRunReque
 		"outputs":    int64(len(outRels)),
 		"output_dir": filepath.ToSlash(relOut),
 	})
-	outputs, outputDigests, err := o.collectOutputs(ctx, outRoot, relOut, outRels, templateMaxOutputFiles, templateMaxOutputEntries, templateMaxOutputBytes)
+	maxFiles, maxEntries := templateMaxOutputFiles, templateMaxOutputEntries
+	if runner.Handler == videoFramesBuiltinName {
+		maxFiles, maxEntries = videoFramesMaxOutputs, videoFramesMaxOutputs
+	}
+	outputs, outputDigests, err := o.collectOutputs(ctx, outRoot, relOut, outRels, maxFiles, maxEntries, templateMaxOutputBytes)
 	if err != nil {
 		return nil, errors.Join(err, cleanupTemplateAttempt(workspaceRoot, inputRoot, outRoot, relRun))
 	}
@@ -759,15 +763,11 @@ func validateTemplateOutputTree(outRoot *os.Root, outRels []string, maxFiles, ma
 // heartbeat/usage records publish (citadel-cli#1645). The verifier compares the
 // receipt against that serving id, not the fabric node id. Empty falls back to
 // the signer's key fingerprint in aep.ResolveNodeID.
-func signRunJobTemplateReceipt(req worker.TemplateRunRequest, outputDigests []string, servingNodeID ...string) map[string]any {
+func signRunJobTemplateReceipt(req worker.TemplateRunRequest, outputDigests []string, servingNodeID string) map[string]any {
 	if !update.IsTruthy(os.Getenv("CITADEL_SIGN_AEP_RECEIPTS")) {
 		return nil
 	}
-	node := ""
-	if len(servingNodeID) > 0 {
-		node = servingNodeID[0]
-	}
-	return signRunJobTemplateReceiptWith(nodeidentity.Convergent(network.GetNodeConfigDir()), req, outputDigests, node)
+	return signRunJobTemplateReceiptWith(nodeidentity.Convergent(network.GetNodeConfigDir()), req, outputDigests, servingNodeID)
 }
 
 // signRunJobTemplateReceiptWith is signRunJobTemplateReceipt with an explicit

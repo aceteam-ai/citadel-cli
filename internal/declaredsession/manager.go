@@ -518,6 +518,30 @@ func (m *Manager) Dial(ctx context.Context, name string) (*Client, error) {
 	if err != nil || declaration.Attach.Local == "deny" {
 		return nil, ErrManager
 	}
+	return m.dialDeclared(ctx, name, declaration)
+}
+
+// DialWeb is Dial for a viewer proxied from the remote terminal. attach.web
+// decides, and deny returns ErrAttachDenied before the holder socket is
+// opened. The returned client is bound to the web channel so the holder
+// applies the same policy independently of this check.
+func (m *Manager) DialWeb(ctx context.Context, name string) (*Client, error) {
+	_, declaration, err := m.declaration(name)
+	if err != nil {
+		return nil, ErrManager
+	}
+	if declaration.Attach.Web != "interactive" && declaration.Attach.Web != "readonly" {
+		return nil, ErrAttachDenied
+	}
+	client, err := m.dialDeclared(ctx, name, declaration)
+	if err != nil {
+		return nil, err
+	}
+	client.web = true
+	return client, nil
+}
+
+func (m *Manager) dialDeclared(ctx context.Context, name string, declaration Declaration) (*Client, error) {
 	session, err := m.store.OpenSession(name, false)
 	if err != nil {
 		return nil, ErrManager

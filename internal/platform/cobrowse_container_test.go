@@ -621,7 +621,10 @@ func containerManager(t *testing.T, f *fakeEngine) (*CobrowseSessionManager, str
 	f.owner = r.ownerFor(base)
 	activeBrowserRunner = &selectingRunner{host: markerRunner{"host", new(int)}, container: r}
 	adoptionSupported = true
+	prevRouting := adoptDownloadRouting
+	adoptDownloadRouting = func(*cobrowseProc, string) error { return nil }
 	return m, reg, func() {
+		adoptDownloadRouting = prevRouting
 		activeBrowserRunner, adoptionSupported = prev, prevAdopt
 		detachedWorker.Store(prevDet)
 		registryDirResolver = regDirResolverPrev
