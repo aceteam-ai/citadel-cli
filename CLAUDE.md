@@ -575,6 +575,17 @@ move and again before the press. `framePagePoint` refuses a frame that `affineQu
 perspective transform) and runs its overlay hit test in an isolated world, because the embedding page
 can replace `elementFromPoint` in its own. The `RealBrowserFrameGuard` tests pin it.
 
+
+`citadel ace` (`cmd/ace.go`, #1660, first slice) declares and starts the declared session `ace`.
+`cmd.selectAceHarness` owns the harness choice over the `agentsprobe` result: an explicit `--harness`
+wins unless that harness is missing or known signed out; otherwise only a probe-verified sign-in is
+chosen, in `aceHarnesses` order, and the others are named. opencode's sign-in is never verifiable, so it
+runs only when named. `cmd.aceDeclaration` decides the entry (the lease name in
+`ACETEAM_SESSION_NAME`, `aceteam.register`, no key). `declaredsession.Store.AddDeclaration` is the
+package's only sessions.yaml write: append only, refuses a taken name or a file that does not load, and
+publishes only a whole file `DecodeConfig` accepts. An existing `ace` declaration is started unchanged.
+Not built yet: the brief, the MCP configuration and the per-harness hook adapter.
+
 `InspectTarget` owns the browser-created isolated world used for the complete
 target probe and form snapshot. The session caches only its latest target,
 frame and loader context, invalidates a lost context without retrying the read,
@@ -657,6 +668,21 @@ query and fragment included, which an approved `set_file_input` fill names. The 
 a `[cobrowse] audit file_attach actor=human` log line (name, size, sha256), like
 `stage_file` and `set_file_input`; the target-event sink is local-mode only.
 Errors reach the viewer only as the fixed codes `AttachFailureReason` returns.
+
+`platform.CobrowseSessionManager.OwnerAttachStagedFile` (`cobrowse_owner_attach.go`,
+citadel-cli#1739 S4) is local mode's only attach: the local viewer's HTTP action
+and an approved agent attach, never the stream (a tracking manager is never
+`HumanFileAttachSupported`). It runs only on a manager with both
+`EnableLocalMode` and page tracking, and goes through `fillFileInput` with the
+local fence set: `ownerAttachFence` (request ctx, uploads via `SetFilesAllowed`,
+same browser, driver unchanged since the start, same chooser pointer and
+generation, not cross-site, staged hash unchanged) runs after every awaited CDP
+read through `ownerFencedCaller`, and the last one follows `pageActiveErr` and
+`checkChooserTree` (loaderId and ancestor origins) with no await before
+`DOM.setFileInputFiles`. `RevalidateChooser` clears a chooser whose page, frame
+or isolated-world node no longer holds; `RemoveStagedFile` uses
+`resolveStagedFile`'s rules. Tests: `cobrowse_owner_attach_test.go` and the
+`OwnerAttach` real-browser tests.
 
 `localcobrowse.Service` owns local mode's co-browse rules (aceteam#13503): the
 per-domain write grant (default deny, see the next paragraph), the abuse limits, the
@@ -1101,6 +1127,16 @@ the face records the refusal. `cuAnswer` owns what counts as success: only the a
 host to the controller face. `--auto` and `--agent-image` are plain flags, never read from config or
 environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
 
+`localmodels.Host` owns the per-user local model host behind the hidden `citadel local models serve`
+(#2148). Its GPU sharing hooks (#2161) are `Host.Unload` (returns once the engine is stopped) and
+`Host.Hold`/`Host.ReleaseHold` (a hold refuses every load, including a request's or a crash restart's,
+and answers requests with `model_held`). They are reachable across processes only on the host's
+existing `/citadel/hold` and `/citadel/release` routes with the per-launch host-state control token,
+separate from the app-facing inference key, so an agent app holding the endpoint key cannot unload or hold
+the model. `localmodels.ControlHost` is the hold/release client; the existing status and unload commands
+continue to use `localmodels.HostConnection`.
+Nothing routes fabric jobs to the host yet (#2138). Tests: `internal/localmodels/host_control_test.go`.
+
 `ghtoken.Cache` (`internal/ghtoken`, first slice of citadel-cli#1819) owns when a lane's GitHub
 installation token is reused, re-minted or revoked: memory only, re-minted once `RefreshBefore` or less
 of its life remains, one mint per lane at a time, and a mint failure is `ErrUnavailable` ("github token
@@ -1109,6 +1145,13 @@ unavailable"), never a stale token. `Revoke` forgets the token even when the rev
 only, no redirects, no token or body in errors). The broker `Minter` is an interface; the mint client,
 lane attribution, credential helper and `gh` wrapper are later slices and nothing wires the cache yet.
 Tests: `internal/ghtoken/cache_test.go` (fake clock, fake minter, httptest GitHub).
+
+`testrun.RunLocal` (`internal/testrun`, first slice of citadel-cli#1785) owns `citadel testrun`: one
+verification command under a local CPU cap (process-group niceness, and a concurrency limit of
+`worklock.AcquireFile` slot locks in a per-user `testrun-slots` dir) with a receipt whose exit code comes
+from the process state, never from output, and which carries an argv digest, never the argv. Remote
+placement on another node is not built, so every receipt says `placement: local` with a fallback reason.
+`cmd.runTestrun` maps a timeout to exit 124. Tests: `internal/testrun/testrun_test.go`, `cmd/testrun_test.go`.
 
 `lanerun.Score` and `lanerun.ValidateTask` own `citadel lane score` and `citadel lane
 task validate`. Their argv is `buildSetup`/`buildTest` over the profile's toolchain row and

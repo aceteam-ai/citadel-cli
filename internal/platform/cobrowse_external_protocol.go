@@ -76,6 +76,10 @@ func withExternalLaunchersBlocked(env []string, sessionDir string) ([]string, er
 	if refuser == "" {
 		return nil, fmt.Errorf("%w: no %s found", errExternalProtocolsNotBlocked, strings.Join(refuserCandidates, " or "))
 	}
+	refuserReal, err := filepath.EvalSymlinks(refuser)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errExternalProtocolsNotBlocked, err)
+	}
 	dir := filepath.Join(sessionDir, noExternalDirName)
 	// A restored profile may carry an old copy. Start from nothing.
 	if err := os.RemoveAll(dir); err != nil {
@@ -89,8 +93,8 @@ func withExternalLaunchersBlocked(env []string, sessionDir string) ([]string, er
 		if err := os.Symlink(refuser, link); err != nil {
 			return nil, fmt.Errorf("%w: %v", errExternalProtocolsNotBlocked, err)
 		}
-		if target, err := filepath.EvalSymlinks(link); err != nil || target != refuser {
-			return nil, fmt.Errorf("%w: %s does not resolve to %s", errExternalProtocolsNotBlocked, name, refuser)
+		if target, err := filepath.EvalSymlinks(link); err != nil || target != refuserReal {
+			return nil, fmt.Errorf("%w: %s does not resolve to %s", errExternalProtocolsNotBlocked, name, refuserReal)
 		}
 	}
 	path := ""

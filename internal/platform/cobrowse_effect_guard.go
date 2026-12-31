@@ -26,8 +26,9 @@ var ErrEffectGuardUnavailable = errors.New("effect_guard_unavailable")
 var ErrEffectPending = errors.New("effect_pending")
 var ErrExternalProtocolProofRequired = errors.New("effect guard requires a native blocked external-protocol launch test on this host")
 
-// A host is enabled only by its OS's hostBlocksExternalProtocols, which is set
-// in the same change as a native blocked-launch fixture passing on that OS.
+// Linux uses hostBlocksExternalProtocols after its native blocked-launch
+// fixture. Windows enables its separately proven guard in cobrowse_runner_windows.go.
+// Other hosts stay disabled.
 // Tests of request interception substitute it without claiming host proof.
 var externalProtocolLaunchProven = func() bool { return hostBlocksExternalProtocols }
 

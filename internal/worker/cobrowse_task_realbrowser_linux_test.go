@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsetask"
-	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
 )
 
@@ -75,9 +74,9 @@ func TestCobrowseRealBrowserTaskFixture(t *testing.T) {
 	defer manager.StopAll()
 	model := &fixturePageModel{t: t, baseURL: server.URL}
 	handler := &CobrowseTaskHandler{browser: taskSessionBrowser{manager: manager}, model: model, orgID: "example", nodeID: "node-1",
-		browserEnabled: func() bool { return true }, passcode: jobs.ShellGate{State: passcodeState(true)}}
+		browserEnabled: func() bool { return true }}
 	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
-		"goal": "return names, degrees, and mutuals", "start_url": server.URL + "/", "model": "fixture", "passcode": testNodePasscode,
+		"goal": "return names, degrees, and mutuals", "start_url": server.URL + "/", "model": "fixture",
 		"output_schema": map[string]any{"type": "object", "properties": map[string]any{"people": map[string]any{"type": "array", "minItems": 3}}, "required": []string{"people"}},
 	}}
 	result, err := handler.Execute(context.Background(), job, nil)

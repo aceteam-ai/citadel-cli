@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowsetask"
 	"github.com/aceteam-ai/citadel-cli/internal/jobprivacy"
@@ -40,11 +39,11 @@ func TestCobrowseTaskUsesOnlyDiscoveredNodeModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
-		"goal": "return a name", "session_id": "fixture-session", "model": "fixture", "passcode": testNodePasscode,
+		"goal": "return a name", "session_id": "fixture-session", "model": "fixture",
 		"output_schema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"}},
 	}}
 	h := &CobrowseTaskHandler{browser: &fixtureTaskBrowser{url: "https://example.test/"}, orgID: "example", nodeID: "node-1",
-		browserEnabled: func() bool { return true }, passcode: jobs.ShellGate{State: passcodeState(true)},
+		browserEnabled: func() bool { return true },
 		engines: func(context.Context) []status.LocalEngine {
 			return []status.LocalEngine{{Name: "fixture", Port: port, Models: []string{"fixture"}}}
 		},
@@ -89,10 +88,28 @@ func (m *fixtureTaskModel) Next(context.Context, cobrowsetask.StepRequest) ([]by
 }
 
 func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state func() (jobs.PasscodeState, error)
+	}{
+		{"configured", passcodeState(true)},
+		{"unconfigured", passcodeState(false)},
+		{"unwired", nil},
+		{"unreadable", func() (jobs.PasscodeState, error) {
+			return jobs.PasscodeState{}, errors.New("unreadable passcode state")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testRegisteredCobrowseTaskRunsReadOnlyFixture(t, tc.state) })
+	}
+}
+
+func testRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T, state func() (jobs.PasscodeState, error)) {
+	t.Helper()
 	var browser bool
 	var registered *CobrowseTaskHandler
 	for _, handler := range CreateLegacyHandlersWithOpts(LegacyHandlerOpts{
-		BrowserEnabled: func() bool { return browser }, DesktopPasscodeState: passcodeState(true),
+		BrowserEnabled: func() bool { return browser }, DesktopPasscodeState: state,
+		DesktopEnabled: func() bool { return false },
 	}) {
 		if task, ok := handler.(*CobrowseTaskHandler); ok {
 			registered = task
@@ -111,15 +128,12 @@ func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
 	registered.orgID, registered.nodeID = "example", "node-1"
 	handler := registered
 	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
-		"goal": "return the person's name", "start_url": "https://example.test/", "model": "fixture", "passcode": testNodePasscode,
+		"goal": "return the person's name", "start_url": "https://example.test/", "model": "fixture",
 		"output_schema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"}},
 	}}
 	result, err := handler.Execute(context.Background(), job, nil)
 	if err != nil || result.Status != JobStatusSuccess || result.Output["status"] != "done" || model.calls != 2 {
 		t.Fatalf("job result = %+v, error = %v", result, err)
-	}
-	if job.Payload["passcode"] != testNodePasscode {
-		t.Fatal("authorization mutated the delivered payload")
 	}
 	browser = false
 	if handler.CanHandle(JobTypeCobrowseTask) {
@@ -129,11 +143,10 @@ func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
 		t.Fatal("revoked task reached the model")
 	}
 	browser = true
-	delete(job.Payload, "passcode")
-	if _, err := handler.Execute(context.Background(), job, nil); !isPasscodeRefusal(err) || model.calls != 2 {
-		t.Fatalf("task without passcode reached model: %v", err)
+	job.Payload["passcode"] = "wrong"
+	if _, err := handler.Execute(context.Background(), job, nil); err != nil || model.calls != 3 {
+		t.Fatalf("task checked an unused passcode: %v", err)
 	}
-	job.Payload["passcode"] = testNodePasscode
 	if retained, changed := jobprivacy.Retained(JobTypeCobrowseTask, job.Payload); !changed || len(retained) != 0 {
 		t.Fatal("task goal or schema survived retained job privacy")
 	}
@@ -159,7 +172,7 @@ func TestRegisteredCobrowseTaskRunsReadOnlyFixture(t *testing.T) {
 	}
 }
 
-func TestCobrowseTaskFailsClosedWithoutLiveBrowserAndPasscode(t *testing.T) {
+func TestCobrowseTaskFailsClosedWithoutLiveBrowser(t *testing.T) {
 	job := &Job{Type: JobTypeCobrowseTask, Source: "redis-api", SourceQueue: "jobs:v1:shell:org_example:node:node-1", Payload: map[string]any{
 		"goal": "read a page", "session_id": "fixture-session", "passcode": testNodePasscode,
 	}}
@@ -170,8 +183,7 @@ func TestCobrowseTaskFailsClosedWithoutLiveBrowserAndPasscode(t *testing.T) {
 	}{
 		{"unwired", LegacyHandlerOpts{}, "browser_disabled"},
 		{"setup posture", LegacyHandlerOpts{SetupPostureEnabled: func() bool { return true }}, "browser_disabled"},
-		{"missing state", LegacyHandlerOpts{BrowserEnabled: func() bool { return true }}, jobs.ReasonPasscodeUnavailable},
-		{"unconfigured", LegacyHandlerOpts{BrowserEnabled: func() bool { return true }, DesktopPasscodeState: passcodeState(false)}, jobs.ReasonPasscodeNotSet},
+		{"disabled", LegacyHandlerOpts{BrowserEnabled: func() bool { return false }, DesktopPasscodeState: passcodeState(true)}, "browser_disabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.opts.CobrowseRecoveryOrgID = "example"
@@ -197,8 +209,7 @@ func TestCobrowseTaskFailsClosedWithoutLiveBrowserAndPasscode(t *testing.T) {
 	}
 }
 
-func TestCobrowseTaskWrongStreamDoesNotCheckPasscode(t *testing.T) {
-	state := passcodeState(true)
+func TestCobrowseTaskRequiresOwnStream(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, queue string
 	}{
@@ -206,25 +217,18 @@ func TestCobrowseTaskWrongStreamDoesNotCheckPasscode(t *testing.T) {
 		{"shared source", "api", "jobs:v1:shell:org_example:node:node-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stateCalls := 0
-			throttle := &jobs.PasscodeThrottle{MaxFailures: 1, Window: time.Minute, Cooldown: time.Minute}
+			model := &fixtureTaskModel{}
 			h := &CobrowseTaskHandler{
 				orgID: "example", nodeID: "node-1", browserEnabled: func() bool { return true },
-				passcode: jobs.ShellGate{State: func() (jobs.PasscodeState, error) {
-					stateCalls++
-					return state()
-				}, Throttle: throttle},
+				model: model,
 			}
 			job := &Job{Type: JobTypeCobrowseTask, Source: tc.source, SourceQueue: tc.queue,
 				Payload: map[string]any{"passcode": "wrong"}}
 			if _, err := h.Execute(context.Background(), job, nil); err == nil || !strings.Contains(err.Error(), "own job stream") {
 				t.Fatalf("wrong-stream refusal = %v", err)
 			}
-			if stateCalls != 0 || throttle.Throttled() {
-				t.Fatalf("wrong-stream job checked passcode: state calls=%d, throttled=%v", stateCalls, throttle.Throttled())
-			}
-			if reason := jobs.ShellGateReason(h.passcode, testNodePasscode); reason != "" {
-				t.Fatalf("wrong-stream job affected the valid passcode: %s", reason)
+			if model.calls != 0 {
+				t.Fatal("wrong-stream job reached the model")
 			}
 		})
 	}

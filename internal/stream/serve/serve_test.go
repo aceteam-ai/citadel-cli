@@ -432,20 +432,32 @@ func TestAlertIsDurableWellUnder250msOnTheNode(t *testing.T) {
 	appendLines(t, f.logPath, "sshd[1]: Accepted password for warmup from 203.0.113.1 port 2000 ssh2")
 	stop := f.start(t, f.config(nil))
 	defer stop()
+	// A published cursor at the warmup file's end confirms that the tailer
+	// has opened this file before the alert burst is appended.
 	waitTailerAtEOF(t, f.dir, f.logPath)
-	for i, line := range burst(40) {
+	// burst(groups) writes five lines per group (four failures, one success),
+	// and the fixture rules raise one alert per line.
+	const burstGroups = 40
+	const wantAlerts = burstGroups * 5
+	for i, line := range burst(burstGroups) {
 		appendLines(t, f.logPath, line)
 		if i%5 == 4 {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	waitFor(t, 20*time.Second, "alerts", func() bool { return len(outbox(t, f.dir, "synthetic-auth")) >= 200 })
-	if got := len(outbox(t, f.dir, "synthetic-auth")); got != 200 {
-		t.Fatalf("got %d durable alerts, want 200", got)
+	// One outbox read per poll: the count that ends the wait is the count
+	// checked, so no second read can race a late commit.
+	got := 0
+	waitFor(t, 20*time.Second, "alerts", func() bool {
+		got = len(outbox(t, f.dir, "synthetic-auth"))
+		return got >= wantAlerts
+	})
+	if got != wantAlerts {
+		t.Fatalf("got %d durable alerts, want %d", got, wantAlerts)
 	}
 	waitFor(t, 10*time.Second, "published alert latency", func() bool {
 		s, err := RequestStatus(f.dir)
-		return err == nil && len(s.Streams) == 1 && s.Streams[0].AlertsCommitted == 200
+		return err == nil && len(s.Streams) == 1 && s.Streams[0].AlertsCommitted == wantAlerts
 	})
 	s, err := RequestStatus(f.dir)
 	if err != nil {

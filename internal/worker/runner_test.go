@@ -2867,17 +2867,17 @@ func TestRunnerLongSessionJobDoesNotBlockOtherJobs(t *testing.T) {
 		t.Error("expected a terminal WriteEnd for the meeting job after it completed")
 	}
 
-	if snap := state.Snapshot(); snap.InFlight != 0 {
-		t.Errorf("WorkerState.InFlight = %d, want 0 after both jobs finished", snap.InFlight)
-	}
-
-	// Both jobs are done; cancel rather than wait out the full 5s timeout so
-	// the test doesn't need to sit through it just to observe clean shutdown.
+	// ACK happens before the async dispatch goroutine retires its in-flight
+	// ownership. Join Run before checking the final accounting.
+	// Both jobs are done; cancel rather than wait out the full 5s timeout.
 	cancel()
 	select {
 	case <-runDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run() did not return after the context was cancelled")
+	}
+	if snap := state.Snapshot(); snap.InFlight != 0 {
+		t.Errorf("WorkerState.InFlight = %d, want 0 after both jobs finished", snap.InFlight)
 	}
 }
 

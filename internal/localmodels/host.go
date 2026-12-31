@@ -30,6 +30,7 @@ const (
 	HostReasonOutOfMemory  = "out_of_memory"
 	HostReasonCrashed      = "crashed"
 	HostReasonLaunchFailed = "launch_failed"
+	HostReasonHeld         = "held"
 )
 
 const (
@@ -100,6 +101,7 @@ type HostStatus struct {
 	Reason   string    `json:"reason,omitempty"`
 	Model    string    `json:"model"`
 	Restarts int       `json:"restarts"`
+	Held     bool      `json:"held,omitempty"`
 	LoadedAt time.Time `json:"loaded_at,omitzero"`
 	LastUsed time.Time `json:"last_used,omitzero"`
 	// ProgressPercent and LoadingSeconds describe a load in progress. The
@@ -115,14 +117,17 @@ type HostStatus struct {
 type Host struct {
 	cfg       HostConfig
 	transport *http.Transport
+	controlMu sync.Mutex
 
 	mu          sync.Mutex
 	closed      bool
+	held        bool
 	allowedHost string
 	state       string
 	reason      string
 	gen         uint64
 	cancelLoad  context.CancelFunc
+	loadDone    <-chan struct{}
 	engine      *RunningEngine
 	inflight    int
 	restarts    int
@@ -200,7 +205,7 @@ func (h *Host) Status() HostStatus {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	status := HostStatus{State: h.state, Reason: h.reason, Model: h.cfg.Alias,
-		Restarts: h.restarts, LoadedAt: h.loadedAt, LastUsed: h.lastUsed}
+		Restarts: h.restarts, LoadedAt: h.loadedAt, LastUsed: h.lastUsed, Held: h.held}
 	if h.state == HostLoading {
 		status.ProgressPercent = h.progress
 		status.LoadingSeconds = int(h.cfg.Now().Sub(h.loadStart).Seconds())
@@ -213,6 +218,9 @@ func (h *Host) Status() HostStatus {
 func (h *Host) Load() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.held {
+		return
+	}
 	if h.state == HostFailed {
 		h.restarts = 0
 		h.reason = ""
@@ -233,13 +241,56 @@ func (h *Host) Close() {
 	}
 }
 
-// Unload stops the engine, or abandons a load in progress.
+// Unload stops the engine, or abandons a load in progress. It returns only
+// after the engine and any cancelled launch have stopped.
 func (h *Host) Unload() {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
 	h.mu.Lock()
-	eng := h.resetLocked(HostUnloaded, "")
+	reason := ""
+	if h.held {
+		reason = HostReasonHeld
+	}
+	eng := h.resetLocked(HostUnloaded, reason)
+	done := h.loadDone
+	h.restarts = 0
 	h.mu.Unlock()
 	if eng != nil {
 		eng.Stop()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// Hold frees the engine and refuses loads until ReleaseHold. It waits for an
+// in-progress launch to stop before returning.
+func (h *Host) Hold() {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
+	h.mu.Lock()
+	h.held = true
+	eng := h.resetLocked(HostUnloaded, HostReasonHeld)
+	done := h.loadDone
+	h.restarts = 0
+	h.mu.Unlock()
+	if eng != nil {
+		eng.Stop()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// ReleaseHold allows the next request to load the model. It does not load it.
+func (h *Host) ReleaseHold() {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.held = false
+	if h.state == HostUnloaded && h.reason == HostReasonHeld {
+		h.reason = ""
 	}
 }
 
@@ -257,8 +308,11 @@ func (h *Host) resetLocked(state, reason string) *RunningEngine {
 }
 
 func (h *Host) startLoadLocked(delay time.Duration) {
-	if h.closed {
+	if h.closed || h.held {
 		h.state = HostUnloaded
+		if h.held {
+			h.reason = HostReasonHeld
+		}
 		return
 	}
 	h.gen++
@@ -267,11 +321,16 @@ func (h *Host) startLoadLocked(delay time.Duration) {
 		h.cancelLoad()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	h.cancelLoad = cancel
+	h.loadDone = done
 	h.state = HostLoading
 	h.reason = ""
 	h.loadStart, h.progress = h.cfg.Now(), 0
-	go h.load(ctx, gen, delay)
+	go func() {
+		defer close(done)
+		h.load(ctx, gen, delay)
+	}()
 }
 
 func (h *Host) load(ctx context.Context, gen uint64, delay time.Duration) {
@@ -453,6 +512,10 @@ func (h *Host) serveControl(w http.ResponseWriter, r *http.Request, action strin
 		h.Load()
 	case "POST unload":
 		h.Unload()
+	case "POST hold":
+		h.Hold()
+	case "POST release":
+		h.ReleaseHold()
 	case "POST shutdown":
 		// Stop the engine before answering, so the caller knows it is gone.
 		h.Close()
@@ -511,6 +574,11 @@ func (h *Host) serveInference(w http.ResponseWriter, r *http.Request) {
 	}
 	eng, status := h.acquire()
 	if eng == nil {
+		if status.Held {
+			writeHostError(w, http.StatusServiceUnavailable, "model_held",
+				"the GPU is reserved for another app; the model loads again once it is released")
+			return
+		}
 		if status.State == HostFailed {
 			writeHostError(w, http.StatusServiceUnavailable, "model_unavailable",
 				"the model is not running: "+status.Reason)
@@ -556,6 +624,9 @@ func (h *Host) acquire() (*RunningEngine, HostStatus) {
 		h.inflight++
 		h.lastUsed = h.cfg.Now()
 		return h.engine, HostStatus{}
+	}
+	if h.held {
+		return nil, HostStatus{State: h.state, Reason: h.reason, Held: true}
 	}
 	if h.state == HostUnloaded {
 		h.startLoadLocked(0)

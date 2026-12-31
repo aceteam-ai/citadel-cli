@@ -71,11 +71,11 @@ guidance for a Control Center already open in another terminal. This change
 does not put permission/unknown/controller errors in front of those paths.
 Presence-mode dispatch is also unchanged.
 
-Existing Windows pipe permissions remain owner, SYSTEM and Administrators. No
-client-side admin check is added or claimed. Whether a non-admin owner should
-be permitted under the historical admin-only-v1 decision remains an owner
-policy question; this source child neither broadens nor narrows the shared
-transport's authority.
+The Windows session pipe is admin-only for v1 (#1121): its DACL
+(`network.sessionPipeSDDL`) grants only SYSTEM and Administrators. There is no
+owner-user ACE, so a non-elevated process of the same account cannot attach,
+read status or stop the session; run the client from an elevated terminal. No
+client-side admin check is added: the pipe DACL is the boundary.
 
 PID plus observed uptime cannot prove an incarnation: a replacement reusing the
 same PID and indistinguishable uptime can evade this observational check.

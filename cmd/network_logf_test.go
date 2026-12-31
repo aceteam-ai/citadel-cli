@@ -77,7 +77,7 @@ func auditedDeclaredStartupHook(root, command *cobra.Command) bool {
 	}
 	want := declaredLocalOnly
 	switch command.Name() {
-	case "sessions", "session-host", "lanes":
+	case "sessions", "session-host", "lanes", "ace":
 	case "attach":
 		want = declaredAttachPreRun
 	default:
@@ -95,6 +95,7 @@ func TestDeclaredStartupExceptionRejectsOtherHooks(t *testing.T) {
 		want    bool
 	}{
 		{name: "sessions", hook: declaredLocalOnly, want: true},
+		{name: "ace", hook: declaredLocalOnly, want: true},
 		{name: "session-host", hook: declaredLocalOnly, want: true},
 		{name: "lanes", hook: declaredLocalOnly, want: true},
 		{name: "attach", hook: declaredAttachPreRun, want: true},
