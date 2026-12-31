@@ -55,6 +55,8 @@ type fakeChrome struct {
 	domCalls            int
 	frameData           func(int) []byte
 	frameURL            string
+	frameTreeGate       <-chan struct{}
+	frameTreeStarted    chan<- struct{}
 
 	// emit mode (pacing tests): push one frame every emitInterval regardless of
 	// acks, the way a real 60 fps page streams. emitCount > 0 bounds the burst;
@@ -195,7 +197,18 @@ func (f *fakeChrome) serve(conn *websocket.Conn) {
 		case "Page.getFrameTree":
 			f.mu.Lock()
 			frameURL := f.frameURL
+			gate := f.frameTreeGate
+			started := f.frameTreeStarted
 			f.mu.Unlock()
+			if started != nil {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+			if gate != nil {
+				<-gate
+			}
 			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "synthetic-frame", "loaderId": "synthetic-loader", "url": frameURL}}}})
 		case "Page.addScriptToEvaluateOnNewDocument":
 			f.wJSON(conn, map[string]any{"id": msg.ID, "result": map[string]any{"identifier": "synthetic"}})

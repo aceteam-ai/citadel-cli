@@ -50,6 +50,107 @@ func TestFrameCaptureRefusesInitialOffOrigin(t *testing.T) {
 	}
 }
 
+func TestFrameCaptureEnablesNavigationBeforeInitialOriginRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACL support is a later recorder gate")
+	}
+	chrome := newFakeChrome()
+	chrome.totalFrames = 0
+	defer chrome.close()
+	start := time.Now()
+	artifacts, err := NewRecordingArtifacts(t.TempDir(), "startup_order", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder, err := NewFrameRecorder(context.Background(), artifacts, start, time.Minute, maxRecordingBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := StartFrameCapture(context.Background(), chrome.wsURL(), "http://fixture.test", recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chrome.mu.Lock()
+	methods := append([]string(nil), chrome.methods...)
+	chrome.mu.Unlock()
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.Stop(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	first := func(method string) int {
+		for i, got := range methods {
+			if got == method {
+				return i
+			}
+		}
+		return -1
+	}
+	if enable, origin := first("Page.enable"), first("Page.getFrameTree"); enable < 0 || origin <= enable {
+		t.Fatalf("navigation subscription did not precede origin read: %v", methods)
+	}
+}
+
+func TestFrameCaptureCloseDuringOriginReadIsClean(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACL support is a later recorder gate")
+	}
+	for _, mode := range []string{"close", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			chrome := newFakeChrome()
+			chrome.totalFrames = 0
+			defer chrome.close()
+			start := time.Now()
+			artifacts, err := NewRecordingArtifacts(t.TempDir(), mode, start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recorder, err := NewFrameRecorder(context.Background(), artifacts, start, time.Minute, maxRecordingBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			source, err := StartFrameCapture(ctx, chrome.wsURL(), "http://fixture.test", recorder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gate := make(chan struct{})
+			started := make(chan struct{}, 1)
+			chrome.mu.Lock()
+			chrome.frameTreeGate = gate
+			chrome.frameTreeStarted = started
+			chrome.mu.Unlock()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				close(gate)
+				_ = source.Close()
+				t.Fatal("periodic origin read did not begin")
+			}
+			if mode == "cancel" {
+				cancel()
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- source.Close() }()
+			select {
+			case err := <-closed:
+				close(gate)
+				if err != nil {
+					t.Fatalf("clean shutdown reported an origin failure: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				close(gate)
+				t.Fatal("capture close waited on a canceled origin read")
+			}
+			if err := recorder.Stop(time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestFrameCaptureLatchesFastOriginBounce(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows ACL support is a later recorder gate")

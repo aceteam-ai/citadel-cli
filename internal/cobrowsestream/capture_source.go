@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 )
 
 // FrameCapture is a dedicated CDP connection for one recorder. It does not
@@ -58,6 +60,17 @@ func StartFrameCapture(ctx context.Context, targetURL, allowedOrigin string, rec
 	}
 	source.cdp = cdp
 	cdp.setRecorderOriginGuard(source.onNavigation, source.captureAllowed)
+	// Subscribe to navigation commits before the first origin read. Otherwise a
+	// fast off-origin bounce can complete between the read and Page.enable.
+	enableCtx, stopEnable := context.WithTimeout(ctx, 5*time.Second)
+	_, err = cdp.command(enableCtx, "Page.enable", nil)
+	stopEnable()
+	if err != nil {
+		source.detach()
+		cancel()
+		cdp.Close()
+		return nil, fmt.Errorf("enable recorder page: %w", err)
+	}
 	if err := source.checkOrigin(ctx); err != nil {
 		source.detach()
 		cancel()
@@ -95,7 +108,7 @@ func validCaptureTargetURL(raw string) bool {
 		return false
 	}
 	n, err := strconv.Atoi(port)
-	return err == nil && n > 0 && n <= 65535
+	return err == nil && n > 0 && (n <= 65535 || cdppipe.IsHandle(n))
 }
 
 func (s *FrameCapture) detach() {
@@ -186,34 +199,34 @@ func (s *FrameCapture) run(ctx context.Context, frameFailure <-chan error) {
 }
 
 func (s *FrameCapture) checkOrigin(ctx context.Context) error {
-	if !s.captureAllowed() {
-		s.mu.Lock()
+	s.mu.Lock()
+	if s.stopped || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			s.stopped = true
+		}
 		err := s.err
 		s.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		return errRecordingOriginUnreadable
+		return err
 	}
+	s.mu.Unlock()
 	err := verifyRecordingOrigin(ctx, s.cdp, s.allowedOrigin)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return s.err
+	}
+	// A canceled frame-tree read is a clean stop unless it already found an
+	// off-origin frame. Close sets stopped before canceling this context.
+	if ctx.Err() != nil && !errors.Is(err, errRecordingOffOrigin) {
+		s.stopped = true
+		return nil
+	}
 	if err != nil {
-		s.mu.Lock()
-		if !s.stopped {
-			s.stopped = true
-			pauseErr := s.recorder.Pause(sourceFailureReason(err), time.Now())
-			s.err = errors.Join(s.err, err, pauseErr)
-		}
-		s.mu.Unlock()
+		s.stopped = true
+		pauseErr := s.recorder.Pause(sourceFailureReason(err), time.Now())
+		s.err = errors.Join(err, pauseErr)
 	}
-	if !s.captureAllowed() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.err != nil {
-			return s.err
-		}
-		return errRecordingOriginUnreadable
-	}
-	return nil
+	return s.err
 }
 
 func sourceFailureReason(err error) string {
