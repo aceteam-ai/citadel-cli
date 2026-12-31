@@ -366,13 +366,14 @@ func TestHousekeepingPlanExplicitWorktreeReportsLocalSafetyEvidence(t *testing.T
 
 	check := func(clean, pushed housekeeping.State) {
 		t.Helper()
+		waitForGitLocks(t, root)
 		command := newHousekeepingCommand(time.Now)
 		var output bytes.Buffer
 		command.SetOut(&output)
 		command.SetErr(new(bytes.Buffer))
 		command.SetArgs([]string{"plan", "--inspect-root", root, "--id", "fixture-tree", "--kind", "worktree"})
 		if err := command.Execute(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("%v (git lock files present now: %v)", err, gitLockFiles(root))
 		}
 		var receipt housekeeping.Receipt
 		if err := json.Unmarshal(output.Bytes(), &receipt); err != nil {
@@ -392,5 +393,36 @@ func TestHousekeepingPlanExplicitWorktreeReportsLocalSafetyEvidence(t *testing.T
 	content, err := os.ReadFile(tracked)
 	if err != nil || string(content) != "modified" {
 		t.Fatal("native worktree plan changed its fixture")
+	}
+}
+
+// gitLockFiles lists lock files under the fixture's .git directory. A lock is
+// a git process still writing, whose temporary files can vanish while the plan
+// walks the tree (#2470).
+func gitLockFiles(root string) []string {
+	var locks []string
+	_ = filepath.WalkDir(filepath.Join(root, ".git"), func(path string, entry os.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && (strings.HasSuffix(path, ".lock") || entry.Name() == "gc.pid") {
+			locks = append(locks, path)
+		}
+		return nil
+	})
+	return locks
+}
+
+// waitForGitLocks waits until no git process holds a lock in the fixture, so
+// the inspection never races a git write that outlived its command.
+func waitForGitLocks(t *testing.T, root string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		locks := gitLockFiles(root)
+		if len(locks) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("git lock files did not clear: %v", locks)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

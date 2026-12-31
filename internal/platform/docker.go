@@ -1,11 +1,12 @@
 package platform
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
-	"time"
 )
 
 // DockerManager interface defines operations for Docker installation and management
@@ -187,8 +188,9 @@ func (d *DarwinDockerManager) ConfigureRuntime() error {
 type WindowsDockerManager struct{}
 
 func (w *WindowsDockerManager) IsInstalled() bool {
-	_, err := exec.LookPath("docker")
-	return err == nil
+	// A Docker Desktop installed earlier in this session is not on this
+	// process's PATH yet, so also look in its install directory.
+	return ensureWindowsDockerOnPath()
 }
 
 func (w *WindowsDockerManager) Install() error {
@@ -261,46 +263,56 @@ func (w *WindowsDockerManager) Install() error {
 	}
 
 	fmt.Println("Docker Desktop installed successfully.")
-	fmt.Println("Please start Docker Desktop and ensure it's running before continuing.")
+	// The installer updates the machine PATH, which this running process
+	// never re-reads; resolve the CLI from the install dir instead.
+	if !ensureWindowsDockerOnPath() {
+		fmt.Fprintln(os.Stderr, "Warning: docker CLI not found in the Docker Desktop install directory yet.")
+	}
 
 	return nil
 }
 
+// Start launches Docker Desktop when its engine is not answering and waits,
+// within a bounded budget (DockerReadyTimeoutEnv), for a Linux-container
+// engine. It returns an error when the engine never becomes ready, so
+// provisioning cannot report success on top of a dead runtime.
 func (w *WindowsDockerManager) Start() error {
-	// Check if Docker Desktop is already running
-	cmd := exec.Command("docker", "info")
-	if err := cmd.Run(); err == nil {
+	if !ensureWindowsDockerOnPath() {
+		return fmt.Errorf("trusted Docker Desktop CLI not found in the machine-wide install directory")
+	}
+	cli := findWindowsDockerCLIDir(regularFileExists) + `\docker.exe`
+	probe := func(ctx context.Context) error { return probeDockerLinuxEngineWithCLI(ctx, cli) }
+
+	ctx := context.Background()
+	if err := probe(ctx); err == nil {
 		fmt.Println("Docker Desktop is already running.")
 		return nil
+	} else if errors.Is(err, errDockerWrongBackend) {
+		return err
 	}
 
-	// Start Docker Desktop
-	dockerPath := `C:\Program Files\Docker\Docker\Docker Desktop.exe`
-	if _, err := os.Stat(dockerPath); err != nil {
-		return fmt.Errorf("Docker Desktop executable not found at %s\nPlease install Docker Desktop first", dockerPath)
+	dockerPath := findWindowsDockerDesktopExe(regularFileExists)
+	if dockerPath == "" {
+		return fmt.Errorf("Docker Desktop executable not found in %s\nPlease install Docker Desktop first",
+			strings.Join(windowsDockerInstallDirs(), ", "))
+	}
+	if !trustedWindowsDockerExecutable(dockerPath) {
+		return fmt.Errorf("Docker Desktop executable is not in a protected machine-wide install directory")
 	}
 
 	fmt.Println("Starting Docker Desktop...")
-	cmd = exec.Command(dockerPath)
+	cmd := exec.Command(dockerPath)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to start Docker Desktop: %w\nPlease start Docker Desktop manually", err)
 	}
+	_ = cmd.Process.Release()
 
-	fmt.Println("Docker Desktop is starting. This may take a minute...")
-	fmt.Println("Waiting for Docker to be ready...")
-
-	// Wait for Docker to be ready (up to 60 seconds)
-	for i := 0; i < 60; i++ {
-		time.Sleep(1 * time.Second)
-		cmd = exec.Command("docker", "info")
-		if err := cmd.Run(); err == nil {
-			fmt.Println("✅ Docker Desktop is ready!")
-			return nil
-		}
+	timeout := resolveDockerReadyTimeout(os.Getenv(DockerReadyTimeoutEnv))
+	fmt.Printf("Waiting up to %s for the Docker engine to be ready (set %s to change)...\n", timeout, DockerReadyTimeoutEnv)
+	if err := waitForDockerReady(ctx, probe, timeout, dockerReadyPollInterval); err != nil {
+		return fmt.Errorf("%w\nOpen Docker Desktop to finish its first-run setup, then run citadel init --provision again", err)
 	}
-
-	fmt.Println("⚠️  Docker Desktop is taking longer than expected to start.")
-	fmt.Println("Please wait for Docker Desktop to finish starting, then continue.")
+	fmt.Println("✅ Docker Desktop is ready!")
 	return nil
 }
 

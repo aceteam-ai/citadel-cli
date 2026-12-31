@@ -291,7 +291,7 @@ func (m *ModelDiscovery) DiscoverEmbeddingModel(ctx context.Context, port int) (
 // rather than a hand-maintained switch: OllamaNative goes to
 // checkOllamaHealth, every other registered dialect -- vLLM, llama.cpp, the
 // bonsai fork, the vLLM-served Unlimited-OCR, and sglang (citadel-cli#685
-// §1b; confirmed against internal/worker/llm_readiness.go's engineReadyPath,
+// §1b; confirmed against the worker's readiness table, engine.ReadyPath,
 // which already probes sglang's readiness at this same path) -- all expose
 // GET /health, so they share checkHTTPHealth. An unregistered name or one
 // with no dialect reproduces the old switch's default (HealthStatusUnknown)

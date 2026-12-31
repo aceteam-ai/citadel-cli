@@ -143,6 +143,36 @@ func decodeRecord(data []byte) lockRecord {
 	return lockRecord{}
 }
 
+// recordPad is the byte a Windows worker lock holder writes at offset 0, ahead
+// of its record (#1875). The holder locks byte 0, and Windows byte-range locks
+// are mandatory, so no other handle can read that byte while the lock is held.
+// Putting only this pad there leaves the record itself, from offset 1, readable.
+// decodeRecord trims it, so a reader that can read offset 0 is unaffected.
+const recordPad = ' '
+
+// encodePaddedRecord is encodeRecord with recordPad in front.
+func encodePaddedRecord(rec lockRecord) []byte {
+	return append([]byte{recordPad}, encodeRecord(rec)...)
+}
+
+// decodeRecordAfterPad parses the bytes read from offset 1 of a lock file whose
+// byte 0 could not be read. A padded record decodes as is. A record from an older
+// binary starts at offset 0, so its leading '{' is the unreadable byte; the rest
+// still starts with the first key's quote and is restored. Anything else,
+// including a legacy bare-PID line missing its first digit, is unknown: a wrong
+// PID is worse than none.
+func decodeRecordAfterPad(data []byte) lockRecord {
+	trimmed := strings.TrimSpace(string(data))
+	switch {
+	case strings.HasPrefix(trimmed, "{"):
+		return decodeRecord([]byte(trimmed))
+	case strings.HasPrefix(string(data), `"`):
+		return decodeRecord([]byte("{" + trimmed))
+	default:
+		return lockRecord{}
+	}
+}
+
 // ErrAlreadyRunning is returned by Acquire when another live worker holds the
 // lock for the same node. It carries the holder PID and start time for a clear,
 // actionable operator message.
@@ -189,11 +219,12 @@ type HolderRecord struct {
 // Returns ok=false when the lock file is absent, unreadable, or carries no usable
 // PID (an empty/garbage record), so a missing worker never yields a bogus holder.
 func ReadHolder(stateDir string) (HolderRecord, bool) {
-	data, err := os.ReadFile(LockPathForStateDir(stateDir))
+	f, err := os.Open(LockPathForStateDir(stateDir))
 	if err != nil {
 		return HolderRecord{}, false
 	}
-	rec := decodeRecord(data)
+	defer func() { _ = f.Close() }()
+	rec := readRecord(f)
 	if rec.PID <= 0 {
 		return HolderRecord{}, false
 	}

@@ -19,6 +19,9 @@ import (
 // guarded session opened on http://allowed.test/, and waits for the page.
 func startGuardedFixture(t *testing.T, m *CobrowseSessionManager, handler http.HandlerFunc) CobrowseSessionStatus {
 	t.Helper()
+	previousProof := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previousProof })
 	page := httptest.NewServer(handler)
 	t.Cleanup(page.Close)
 	previous := startSessionEffectProxy

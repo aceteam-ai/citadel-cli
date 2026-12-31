@@ -380,13 +380,43 @@ func IsTruthy(s string) bool {
 // developer is actively testing. It deliberately does NOT gate the explicit
 // `citadel update` command, which is an intentional user action and must be
 // able to update any binary.
+//
+// A local build label from build.sh or build.ps1 (`git describe` output such
+// as "v2.200.0-5-gabc1234", or "<newest tag>-g<sha>", either with "-dirty") is
+// a parseable semver prerelease of an older or equal tag, so it would otherwise
+// read as an outdated release and be replaced by the next published one. It is
+// a dev build: localBuildLabel recognizes it.
 func IsReleaseVersion(v string) bool {
 	s := strings.TrimPrefix(strings.TrimSpace(v), "v")
 	if s == "" || s == "dev" {
 		return false
 	}
-	_, err := version.NewVersion(s)
-	return err == nil
+	parsed, err := version.NewVersion(s)
+	return err == nil && !localBuildLabel(parsed.Prerelease())
+}
+
+// localBuildLabel reports whether a prerelease carries the git describe
+// markers the build scripts add: a "g<hex>" commit segment or "dirty".
+// Release tags are stable versions and never carry either.
+func localBuildLabel(prerelease string) bool {
+	for _, part := range strings.Split(prerelease, "-") {
+		if part == "dirty" || gitCommitSegment(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitCommitSegment(part string) bool {
+	if len(part) < 5 || part[0] != 'g' {
+		return false
+	}
+	for _, r := range part[1:] {
+		if !strings.ContainsRune("0123456789abcdef", r) {
+			return false
+		}
+	}
+	return true
 }
 
 // ShouldAutoInstall reports whether an automatic update *install* should
@@ -590,6 +620,16 @@ func (c *Client) signedArchiveChecksum(release *Release) (string, error) {
 		return "", fmt.Errorf("%w: %s: checksum not found for %s", ErrPlatformNotPublished, release.TagName, binaryName)
 	}
 	return expected, nil
+}
+
+// VerifyReleaseSignature checks the signed release manifest and this
+// platform's archive entry without downloading the archive.
+func (c *Client) VerifyReleaseSignature(release *Release) error {
+	if release == nil || !releasesig.ValidTag(release.TagName) {
+		return fmt.Errorf("%w: invalid release tag", ErrReleaseSignature)
+	}
+	_, err := c.signedArchiveChecksum(release)
+	return err
 }
 
 // fetchBounded GETs url and returns at most max bytes of the body. A body

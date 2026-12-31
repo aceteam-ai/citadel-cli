@@ -208,4 +208,39 @@ Invoke-Setup (Join-Path $dir 'Uninstall.exe') | Out-Null
 Wait-Until 'second uninstall did not finish' { !(Test-Path $uninstallKey) }
 Assert ((Get-ItemPropertyValue $runKey 'CitadelDesktop') -eq $other) 'uninstall removed another app Run value'
 Remove-ItemProperty $runKey 'CitadelDesktop'
+
+# Uninstall removes a worker Run value that starts this installation's
+# citadel.exe, whatever its arguments, and keeps one for any other path.
+function Test-WorkerRunValue([string]$Value, [bool]$Owned) {
+  Assert ((Invoke-Setup $setup) -eq 0) "install for worker Run value failed: $Value"
+  New-ItemProperty $runKey -Name 'CitadelWorker' -Value $Value -PropertyType String -Force | Out-Null
+  Invoke-Setup (Join-Path $dir 'Uninstall.exe') | Out-Null
+  Wait-Until "uninstall did not finish for worker Run value: $Value" { !(Test-Path $uninstallKey) }
+  $left = Get-ItemProperty $runKey 'CitadelWorker' -ErrorAction SilentlyContinue
+  if ($Owned) {
+    Assert (!$left) "uninstall left this installation's worker Run value: $Value"
+  } else {
+    Assert ($left -and (Get-ItemPropertyValue $runKey 'CitadelWorker') -eq $Value) "uninstall removed another installation's worker Run value: $Value"
+    Remove-ItemProperty $runKey 'CitadelWorker'
+  }
+}
+$tab = "`t"
+foreach ($value in @(
+    "`"$cliPath`" work --background",
+    "`"$cliPath`" work",
+    "`"$cliPath`"",
+    "  `"$($cliPath.ToUpperInvariant())`"$($tab)work --background",
+    "`"$($cliPath.Replace('\', '/'))`" work --background",
+    "$cliPath work --background")) {
+  Test-WorkerRunValue $value $true
+}
+foreach ($value in @(
+    '"C:\OtherCitadel\citadel.exe" work --background',
+    "`"$($dir)-Other\citadel.exe`" work --background",
+    "`"$($cliPath).old`" work --background",
+    "`"$($cliPath)`"x work --background",
+    "$($cliPath)x work --background",
+    "`"$cliPath work --background")) {
+  Test-WorkerRunValue $value $false
+}
 Write-Host 'Desktop app setup: installed, launched, closed on request and removed.'

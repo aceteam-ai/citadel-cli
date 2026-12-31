@@ -178,6 +178,9 @@ def check_receipts(directory, tag, release_id, manifest):
                 rows = record['darwin']
                 claims = {f'citadel_{tag}_darwin_{arch}.tar.gz': rows[arch]['new_sha256']
                           for arch in ('amd64', 'arm64')}
+                claims.update({f'citadel_{tag}_darwin_{arch}.dmg':
+                               record['dmg'][arch]['new_sha256']
+                               for arch in ('amd64', 'arm64')})
             else:
                 rows = record['windows']
                 if set(rows) != set(draft.windows_asset_names(tag)):

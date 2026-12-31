@@ -8,8 +8,8 @@ import (
 var ErrEffectArmUnavailable = errors.New("session is not running behind a verified effect guard proxy")
 
 // ArmEffectGuard attaches interception to the exact running proxied session.
-// It keeps the browser and profile alive. Failure closes its network route and
-// ends the session, so no caller can mistake a partial arm for coverage.
+// It keeps the browser and profile alive. Failure after interception starts
+// closes its network route and ends the session, so no partial arm is usable.
 func (m *CobrowseSessionManager) ArmEffectGuard(id, approvalID string, grantedSites map[string]struct{}) (CobrowseSessionStatus, error) {
 	if len(grantedSites) == 0 || approvalID == "" {
 		return CobrowseSessionStatus{}, fmt.Errorf("effect guard requires approval and granted sites")
@@ -28,9 +28,13 @@ func (m *CobrowseSessionManager) ArmEffectGuard(id, approvalID string, grantedSi
 	if !current {
 		return CobrowseSessionStatus{}, ErrEffectArmUnavailable
 	}
+	if !externalProtocolLaunchProven() {
+		return CobrowseSessionStatus{}, ErrExternalProtocolProofRequired
+	}
 	s.mu.Lock()
 	proc, proxy := s.proc, s.effectProxy
-	if s.effectWatcher != nil || proc == nil || proxy == nil ||
+	if !s.effectStandby || !s.downloadDeny || !s.quietLaunch ||
+		s.effectWatcher != nil || proc == nil || proxy == nil ||
 		(s.state != SessionRunning && s.state != SessionAttached) {
 		s.mu.Unlock()
 		return CobrowseSessionStatus{}, ErrEffectArmUnavailable

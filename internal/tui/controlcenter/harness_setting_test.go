@@ -1,6 +1,7 @@
 package controlcenter
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -74,7 +75,7 @@ func TestHarnessSettingDisplayIsReadOnlyAndReloads(t *testing.T) {
 			if table.GetInputCapture()(key) != nil {
 				t.Fatal("read-only selection did not consume toggle input")
 			}
-			if *store != before || wholeSaves != 0 || toggleSaves != 0 {
+			if !reflect.DeepEqual(*store, before) || wholeSaves != 0 || toggleSaves != 0 {
 				t.Fatal("read-only selection wrote the permission policy")
 			}
 			if !strings.Contains(table.GetCell(row, 2).Text, state) {

@@ -73,6 +73,10 @@ const (
 // across its first wait deadline without delaying the test.
 var snapshotCloneWaitTimeout = provisionTaskTimeout
 
+// discardTimeout bounds the whole discard of a failed snapshot clone (stop,
+// delete and the delete-task wait). A variable so a test can shorten it.
+var discardTimeout = 2 * provisionTaskTimeout
+
 // ErrVerification marks a post-mutation read-back that contradicts what the job
 // asked for. It is terminal rather than retryable: repeating the call cannot
 // make an already-mutated guest match the contract, so the handler must fail
@@ -510,8 +514,11 @@ func (p *Provisioner) Resume(ctx context.Context, ref InstanceRef) error {
 		// Already running: resume is idempotent, nothing to mutate.
 		return nil
 	default:
-		return fmt.Errorf("VM %d is status %q, qmpstatus %q: expected a paused or stopped guest to resume",
-			ref.VMID, st.Status, st.QMPStatus)
+		// Any other state (a migrating or prelaunch guest, an unknown status) is
+		// not one resume knows how to move from. Refuse terminally: a redelivery
+		// reads the same status and would only walk the job to the DLQ.
+		return fmt.Errorf("VM %d is status %q, qmpstatus %q: expected a paused or stopped guest to resume: %w",
+			ref.VMID, st.Status, st.QMPStatus, ErrRefused)
 	}
 	if err != nil {
 		return err
@@ -595,9 +602,7 @@ func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceS
 		case errors.Is(recoveryErr, errTaskFailed):
 			// PVE removed its failed clone. The VMID may belong to someone else.
 		case recoveryErr == nil:
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*provisionTaskTimeout)
-			defer cleanupCancel()
-			p.discardVM(cleanupCtx, node, tmplVMID)
+			p.discardVMDetached(ctx, node, tmplVMID)
 		default:
 			p.log("INSTANCE_SNAPSHOT: clone task for VM %d could not be reconciled: %v", tmplVMID, recoveryErr)
 		}
@@ -609,7 +614,7 @@ func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceS
 	// of retrying into a half-made template.
 	discard := func(err error) (*InstanceSnapshot, error) {
 		p.log("INSTANCE_SNAPSHOT: discarding clone VM %d after failure: %v", tmplVMID, err)
-		p.discardVM(context.WithoutCancel(ctx), node, tmplVMID)
+		p.discardVMDetached(ctx, node, tmplVMID)
 		return nil, fmt.Errorf("%w: %w", err, ErrVerification)
 	}
 	tupid, err := p.client.ConvertToTemplate(ctx, node, tmplVMID)
@@ -637,6 +642,15 @@ func (p *Provisioner) Snapshot(ctx context.Context, ref InstanceRef) (*InstanceS
 		return discard(fmt.Errorf("clone VM %d of VM %d is not a template after snapshot", tmplVMID, ref.VMID))
 	}
 	return &InstanceSnapshot{VMID: tmplVMID, PVENode: node, Template: true, Status: st.Status}, nil
+}
+
+// discardVMDetached runs discardVM on a context detached from the caller's (a
+// cancelled job must still clean up its clone) and bounded by discardTimeout,
+// so every call, not only the delete-task wait, has a deadline.
+func (p *Provisioner) discardVMDetached(ctx context.Context, node string, vmid int) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
+	defer cancel()
+	p.discardVM(cleanupCtx, node, vmid)
 }
 
 // discardVM best-effort destroys a VM that a failed flow created (a snapshot

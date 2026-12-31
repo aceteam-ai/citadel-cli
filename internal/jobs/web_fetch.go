@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/egresspolicy"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 )
 
@@ -26,7 +27,8 @@ import (
 //   - `final_url` after redirects,
 //   - SSRF guards (HTTP_PROXY had none): loopback / link-local / cloud-metadata
 //     are always refused; private / CGNAT-mesh ranges are refused unless the
-//     caller opts in with `allow_private`.
+//     caller opts in with `allow_private`. On a public-only node only public
+//     destinations are reached and `allow_private` is ignored (public_only.go).
 //
 // The wire contract mirrors the central web_fetch guards in
 // python-backend/routes/aceteam_mcp_web.py so both egress paths behave the same.
@@ -67,16 +69,37 @@ type WebFetchHandler struct {
 	// wfAssertIPAllowed; tests inject a policy that permits loopback so an
 	// httptest server (127.0.0.1) can exercise the real HTTP path.
 	allowIP func(ip net.IP, allowPrivate bool) error
+	// publicOnly overrides the node's public-only source. Test seam only; nil
+	// reads the node source (see SetNodePublicOnlySource).
+	publicOnly func() bool
+	// publicOnlyPolicy is set by Execute for the job when the node is
+	// public-only. Every address check consults it before allowIP, so the
+	// test seam above cannot widen it either.
+	publicOnlyPolicy *egresspolicy.Policy
 }
 
 func (h *WebFetchHandler) assertIP(ip net.IP, allowPrivate bool) error {
+	if h.publicOnlyPolicy != nil {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok || publicOnlyRefuses(h.publicOnlyPolicy, addr) {
+			return errBlockedDestination
+		}
+	}
 	if h.allowIP != nil {
 		return h.allowIP(ip, allowPrivate)
 	}
 	return wfAssertIPAllowed(ip, allowPrivate)
 }
 
+// Execute runs one fetch on a per-job copy of the handler, so the public-only
+// policy read for this job never leaks into a concurrent one.
 func (h *WebFetchHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error) {
+	run := *h
+	run.publicOnlyPolicy = publicOnlyFor(h.publicOnly)
+	return run.execute(ctx, job)
+}
+
+func (h *WebFetchHandler) execute(ctx JobContext, job *nexus.Job) ([]byte, error) {
 	rawURL, ok := job.Payload["url"]
 	if !ok || rawURL == "" {
 		return nil, fmt.Errorf("job payload missing 'url' field")
@@ -86,7 +109,8 @@ func (h *WebFetchHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error
 		method = http.MethodGet
 	}
 
-	allowPrivate := wfBool(job.Payload["allow_private"], false)
+	// On a public-only node allow_private is ignored (citadel-cli#1881).
+	allowPrivate := wfBool(job.Payload["allow_private"], false) && h.publicOnlyPolicy == nil
 	followRedirects := wfBool(job.Payload["follow_redirects"], true)
 	maxBytes := wfClampInt(wfInt(job.Payload["max_bytes"], webFetchDefaultMaxBytes), 1024, webFetchHardMaxBytes)
 	timeout := wfClampDuration(

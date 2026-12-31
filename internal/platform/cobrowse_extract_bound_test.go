@@ -11,6 +11,17 @@ import (
 	"testing"
 )
 
+func TestDecodeExtractValueStripsInvisibleText(t *testing.T) {
+	value := "A\u200bB\u202eC\U000e0001D\ufe0eE\U000e0100F\x01G\nH\tI\rJ"
+	got, err := decodeExtractValue("#text", map[string]any{"text": value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != "ABCDEFG\nH\tI\rJ" {
+		t.Fatalf("extracted text = %q", got.Text)
+	}
+}
+
 func TestCobrowseSessionActions_ExtractBoundedClipsOversizedText(t *testing.T) {
 	m, st, f := startSessionOnFakeCDP(t)
 	var expr string
