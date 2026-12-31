@@ -67,10 +67,28 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	}
 	suffix := hex.EncodeToString(raw[:])
 	dir := t.TempDir()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	applications := filepath.Join(home, "Applications")
+	if err := os.Mkdir(applications, 0o700); err == nil {
+		t.Cleanup(func() { _ = os.Remove(applications) })
+	} else if !errors.Is(err, os.ErrExist) {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(applications); err != nil || !info.IsDir() {
+		t.Fatalf("Applications directory is unavailable or not a directory: %v", err)
+	}
+	app, err := os.MkdirTemp(applications, "CitadelProtocolProbe-*.app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(app) })
 	h := darwinProtocolHandler{
 		scheme:   "citadelprobe" + suffix,
 		bundleID: "com.example.citadelprobe.probe" + suffix,
-		app:      filepath.Join(dir, "CitadelProtocolProbe"+suffix+".app"),
+		app:      app,
 		marker:   filepath.Join(dir, "launched"),
 	}
 	macOS := filepath.Join(h.app, "Contents", "MacOS")
