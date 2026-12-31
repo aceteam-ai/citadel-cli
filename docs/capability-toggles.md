@@ -114,10 +114,10 @@ actual access:
   denied. Enablement without a passcode never silently opens the surface.
 
 Dispatched `COBROWSE`, `COBROWSE_TASK`, and `COBROWSE_SESSION` jobs require live
-Browser permission and a configured node passcode in the job payload. A locally enrolled setup-page
-posture waives the passcode only for session jobs with its public-only browser
-policy; Browser permission is still required. Desktop controls real-screen
-capture and input independently.
+Browser permission independently of the desktop passcode or setup posture.
+Agent callers still require the platform's approval consent, and the public-only
+egress guard remains mandatory. Desktop controls real-screen capture and input
+independently, with its existing passcode gate; Shell also keeps its passcode gate.
 
 Use the Control Center Built-in Services **Browser** toggle or
 `citadel permission browser on|off`. Changes take effect on the next job and

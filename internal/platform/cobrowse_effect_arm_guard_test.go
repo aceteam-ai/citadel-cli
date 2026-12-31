@@ -49,6 +49,7 @@ func TestArmEffectGuardFailureEndsTheSession(t *testing.T) {
 			s.effectStandby = true
 			s.downloadDeny = true
 			s.quietLaunch = true
+			s.noExternalProtocols = true
 			// The watcher refuses a browser it cannot identify.
 			s.proc.browserID = ""
 			s.mu.Unlock()
@@ -115,8 +116,8 @@ func TestArmEffectGuardRequiresProvenStandbyLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lo := e.last(); !lo.DownloadDeny || !lo.Quiet {
-		t.Fatalf("standby launch flags: download deny=%v quiet=%v", lo.DownloadDeny, lo.Quiet)
+	if lo := e.last(); !lo.DownloadDeny || !lo.Quiet || lo.NoExternalProtocols != hostBlocksExternalProtocols {
+		t.Fatalf("standby launch flags: download deny=%v quiet=%v no external protocols=%v", lo.DownloadDeny, lo.Quiet, lo.NoExternalProtocols)
 	}
 	externalProtocolLaunchProven = func() bool { return false }
 	if _, err := m.ArmEffectGuard(st.ID, "approved-grant", map[string]struct{}{"https://example.com": {}}); !errors.Is(err, ErrExternalProtocolProofRequired) {
@@ -126,13 +127,23 @@ func TestArmEffectGuardRequiresProvenStandbyLaunch(t *testing.T) {
 	m.mu.Lock()
 	s := m.sessions[st.ID]
 	m.mu.Unlock()
-	for _, tc := range []struct {
-		name        string
-		deny, quiet bool
-	}{{"downloads allowed", false, true}, {"background networking allowed", true, false}} {
+	cases := []struct {
+		name                  string
+		deny, quiet, protocol bool
+	}{
+		{"downloads allowed", false, true, true},
+		{"background networking allowed", true, false, true},
+	}
+	if hostBlocksExternalProtocols {
+		cases = append(cases, struct {
+			name                  string
+			deny, quiet, protocol bool
+		}{"external protocols allowed", true, true, false})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s.mu.Lock()
-			s.downloadDeny, s.quietLaunch = tc.deny, tc.quiet
+			s.downloadDeny, s.quietLaunch, s.noExternalProtocols = tc.deny, tc.quiet, tc.protocol
 			s.mu.Unlock()
 			if _, err := m.ArmEffectGuard(st.ID, "approved-grant", map[string]struct{}{"https://example.com": {}}); !errors.Is(err, ErrEffectArmUnavailable) {
 				t.Fatalf("arm without launch controls = %v", err)
@@ -140,7 +151,7 @@ func TestArmEffectGuardRequiresProvenStandbyLaunch(t *testing.T) {
 		})
 	}
 	s.mu.Lock()
-	s.downloadDeny, s.quietLaunch = true, true
+	s.downloadDeny, s.quietLaunch, s.noExternalProtocols = true, true, hostBlocksExternalProtocols
 	s.mu.Unlock()
 	public, err := m.StartSessionWithDownloadDeny("", nil, nil, 0, 0)
 	if err != nil {

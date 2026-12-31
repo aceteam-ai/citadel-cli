@@ -35,7 +35,7 @@ func TestBrowserPermissionIndependentOfDesktop(t *testing.T) {
 				if adapter.CanHandle(kind) != tc.browser {
 					t.Fatalf("%s advertisement", kind)
 				}
-				_, err := adapter.Execute(context.Background(), &Job{Type: kind, Payload: map[string]any{"passcode": testNodePasscode}}, nil)
+				_, err := adapter.Execute(context.Background(), &Job{Type: kind}, nil)
 				if tc.browser {
 					if err != nil || len(target.calls()) != 1 {
 						t.Fatalf("%s not executed: %v", kind, err)

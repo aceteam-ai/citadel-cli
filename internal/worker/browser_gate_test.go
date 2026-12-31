@@ -34,17 +34,9 @@ func TestBrowserJobsFollowLiveNodeGate(t *testing.T) {
 			if !a.CanHandle(jobType) {
 				t.Fatal("enabled browser job was not advertised")
 			}
-			if _, err := a.Execute(context.Background(), job, nil); !isPasscodeRefusal(err) {
-				t.Fatalf("browser job without passcode = %v, want refusal", err)
-			}
-			job.Payload["passcode"] = testNodePasscode
 			if _, err := a.Execute(context.Background(), job, nil); err != nil {
 				t.Fatalf("authorized browser job: %v", err)
 			}
-			if _, present := handler.calls()[0]["passcode"]; present {
-				t.Fatal("browser handler received the node passcode")
-			}
-			delete(job.Payload, "passcode")
 			browser = false
 			if a.CanHandle(jobType) {
 				t.Fatal("browser job remained advertised after permission revoke")
@@ -74,11 +66,6 @@ func TestBrowserJobsFollowLiveNodeGate(t *testing.T) {
 	}
 }
 
-func isPasscodeRefusal(err error) bool {
-	var refusal *jobs.ShellRefusal
-	return errors.As(err, &refusal) && refusal.Reason == jobs.ReasonPasscodeInvalid
-}
-
 func TestBrowserJobsFailClosedWithoutGateWiring(t *testing.T) {
 	handlers := CreateLegacyHandlersWithOpts(LegacyHandlerOpts{})
 	for _, jobType := range []string{JobTypeCobrowse, JobTypeCobrowseSession} {
@@ -102,20 +89,39 @@ func TestBrowserJobsFailClosedWithoutGateWiring(t *testing.T) {
 	}
 }
 
-func TestBrowserJobsRequireConfiguredPasscode(t *testing.T) {
+func TestBrowserJobsIgnoreDesktopPasscode(t *testing.T) {
 	for _, jobType := range []string{JobTypeCobrowse, JobTypeCobrowseSession} {
-		handler := &recordingDesktopHandler{}
-		a := newBrowserLegacyHandlerAdapter(jobType, handler, LegacyHandlerOpts{
-			BrowserEnabled:       func() bool { return true },
-			DesktopPasscodeState: passcodeState(false),
-		})
-		_, err := a.Execute(context.Background(), &Job{ID: "no-pin", Type: jobType}, nil)
-		var refusal *jobs.ShellRefusal
-		if !errors.As(err, &refusal) || refusal.Reason != jobs.ReasonPasscodeNotSet {
-			t.Fatalf("%s without a configured passcode = %v, want passcode_not_set", jobType, err)
-		}
-		if len(handler.calls()) != 0 {
-			t.Fatalf("%s reached the handler without a passcode", jobType)
+		for _, tc := range []struct {
+			name  string
+			state func() (jobs.PasscodeState, error)
+		}{
+			{"configured", passcodeState(true)},
+			{"unconfigured", passcodeState(false)},
+			{"unwired", nil},
+			{"unreadable", func() (jobs.PasscodeState, error) {
+				return jobs.PasscodeState{}, errors.New("unreadable passcode state")
+			}},
+		} {
+			t.Run(jobType+"/"+tc.name, func(t *testing.T) {
+				for _, payload := range []map[string]any{
+					{"action": "status"},
+					{"action": "status", "passcode": "wrong"},
+				} {
+					handler := &recordingDesktopHandler{}
+					a := newBrowserLegacyHandlerAdapter(jobType, handler, LegacyHandlerOpts{
+						BrowserEnabled:       func() bool { return true },
+						DesktopEnabled:       func() bool { return false },
+						DesktopPasscodeState: tc.state,
+					})
+					result, err := a.Execute(context.Background(), &Job{Type: jobType, Payload: payload}, nil)
+					if err != nil || result == nil || result.Status != JobStatusSuccess || len(handler.calls()) != 1 {
+						t.Fatalf("browser job: result=%+v err=%v calls=%d", result, err, len(handler.calls()))
+					}
+					if _, present := handler.calls()[0]["passcode"]; present {
+						t.Fatal("browser handler received an unused passcode")
+					}
+				}
+			})
 		}
 	}
 }

@@ -88,6 +88,7 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	<array>
 		<dict>
 			<key>CFBundleURLName</key><string>Citadel protocol probe</string>
+			<key>CFBundleTypeRole</key><string>Shell</string>
 			<key>CFBundleURLSchemes</key><array><string>%s</string></array>
 		</dict>
 	</array>

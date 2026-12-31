@@ -245,40 +245,6 @@ func TestHumanAttachChooserClearedDuringLookupRefuses(t *testing.T) {
 	}
 }
 
-// Local mode has no Files permission wiring and tracks pages: it fails closed.
-func TestHumanAttachLocalModeFailsClosed(t *testing.T) {
-	f := startFakeCDPServer(t)
-	installFixedPortLauncher(t, f.port)
-	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
-	m.EnableTargetTracking(nil, nil)
-	if m.HumanFileAttachSupported() {
-		t.Fatal("a tracking manager must not offer file attach")
-	}
-	st, err := m.StartSession("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = m.StopAll() })
-	if _, err := m.HumanAttachStagedFile(context.Background(), st.ID, 7, "a.pdf"); !errors.Is(err, ErrAttachFilesDisabled) {
-		t.Fatalf("no Files wiring: err = %v", err)
-	}
-	if _, ok := m.HumanFileAttachOffer(st.ID); ok {
-		t.Fatal("no offer without Files wiring")
-	}
-	// Even if something wired Files on, a tracking session has no chooser
-	// watcher and is refused.
-	m.SetFilesAllowed(func() bool { return true })
-	if m.HumanFileAttachSupported() {
-		t.Fatal("a tracking manager must not offer file attach even with Files wired")
-	}
-	if _, err := m.HumanAttachStagedFile(context.Background(), st.ID, 7, "a.pdf"); !errors.Is(err, errAttachNotApplicable) {
-		t.Fatalf("a tracking session must refuse as not applicable: %v", err)
-	}
-	if n := len(f.callsFor("DOM.setFileInputFiles")); n != 0 {
-		t.Fatalf("%d dispatches", n)
-	}
-}
-
 // A manager nobody wired with a Files source denies.
 func TestHumanAttachUnwiredManagerDenies(t *testing.T) {
 	m, st := startFakeSession(t)
@@ -434,8 +400,12 @@ func TestHumanAttachRequestingViewerGoneRefuses(t *testing.T) {
 	e := newHumanAttachEnv(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := e.m.HumanAttachStagedFile(ctx, e.st.ID, 7, "a.pdf"); !errors.Is(err, ErrViewerGone) {
+	_, err := e.m.HumanAttachStagedFile(ctx, e.st.ID, 7, "a.pdf")
+	if !errors.Is(err, ErrViewerGone) {
 		t.Fatalf("err = %v", err)
+	}
+	if r := AttachFailureReason(err); r != "viewer_gone" {
+		t.Fatalf("reason = %q, want viewer_gone", r)
 	}
 	if n := len(e.f.callsFor("Page.getFrameTree")); n != 0 {
 		t.Fatalf("%d CDP calls for a gone viewer", n)
@@ -456,6 +426,75 @@ func TestHumanAttachRequestingViewerGoneRefuses(t *testing.T) {
 		}
 	}
 	cancel()
+}
+
+// A node lookup that fails while the frame is still where the chooser opened
+// refuses the attach but keeps the chooser offered, so the human can retry.
+func TestHumanAttachLookupFailureKeepsChooser(t *testing.T) {
+	e := newHumanAttachEnv(t)
+	e.ff.mu.Lock()
+	e.ff.resolveEmpty = true
+	e.ff.mu.Unlock()
+	_, err := e.m.HumanAttachStagedFile(context.Background(), e.st.ID, 7, "a.pdf")
+	if !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("err = %v, want ErrTargetChanged", err)
+	}
+	if n := e.sets(); n != 0 {
+		t.Fatalf("%d dispatches after a failed lookup", n)
+	}
+	if st, _ := e.m.SessionStatus(e.st.ID); st.FileChooser == nil {
+		t.Fatal("a transient lookup failure must not drop the pending chooser")
+	}
+	e.ff.mu.Lock()
+	e.ff.resolveEmpty = false
+	e.ff.mu.Unlock()
+	if _, err := e.m.HumanAttachStagedFile(context.Background(), e.st.ID, 7, "a.pdf"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+}
+
+// A frame that moves only at the final read before the dispatch also drops
+// the stale chooser.
+func TestHumanAttachFrameMovedAtFinalReadClearsChooser(t *testing.T) {
+	e := newHumanAttachEnv(t)
+	e.ff.onFrameTree = func(n int) {
+		if n == 2 {
+			e.ff.mu.Lock()
+			e.ff.frames = []fakeFrame{{ID: "R", URL: "https://elsewhere.example/"}}
+			e.ff.mu.Unlock()
+		}
+	}
+	_, err := e.m.HumanAttachStagedFile(context.Background(), e.st.ID, 7, "a.pdf")
+	if !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("err = %v, want ErrTargetChanged", err)
+	}
+	if n := e.sets(); n != 0 {
+		t.Fatalf("%d dispatches after the frame moved", n)
+	}
+	if st, _ := e.m.SessionStatus(e.st.ID); st.FileChooser != nil {
+		t.Fatal("a stale chooser must stop being offered after a frame mismatch")
+	}
+}
+
+// A chooser the page re-opens on the same node while the human's dispatch is
+// in flight is a new chooser: the attach clears only the one it filled.
+func TestHumanAttachKeepsChooserReopenedDuringDispatch(t *testing.T) {
+	e := newHumanAttachEnv(t)
+	e.s.mu.Lock()
+	filled := e.s.chooser
+	e.s.mu.Unlock()
+	e.ff.mu.Lock()
+	e.ff.onSetFiles = func() { e.openChooser(7) }
+	e.ff.mu.Unlock()
+	if _, err := e.m.HumanAttachStagedFile(context.Background(), e.st.ID, 7, "a.pdf"); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	e.s.mu.Lock()
+	cur := e.s.chooser
+	e.s.mu.Unlock()
+	if cur == nil || cur == filled || cur.BackendNodeID != 7 {
+		t.Fatalf("the re-opened chooser must stay pending: %+v", cur)
+	}
 }
 
 // The watcher records the URL of the chooser's own frame, not the root's.
