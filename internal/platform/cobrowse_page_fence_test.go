@@ -207,7 +207,7 @@ func (ff *fileInputFake) install(f *fakeCDPServer) {
 			case strings.Contains(decl, "ownerDocument"):
 				return map[string]any{"result": map[string]any{"value": spoof}}, true
 			case strings.Contains(decl, "HTMLInputElement"):
-				return map[string]any{"result": map[string]any{"value": map[string]any{"file": true, "disabled": false}}}, true
+				return map[string]any{"result": map[string]any{"value": map[string]any{"file": true, "disabled": false, "connected": true}}}, true
 			}
 		case "DOM.describeNode":
 			return map[string]any{"node": map[string]any{"backendNodeId": float64(7)}}, true

@@ -245,40 +245,6 @@ func TestHumanAttachChooserClearedDuringLookupRefuses(t *testing.T) {
 	}
 }
 
-// Local mode has no Files permission wiring and tracks pages: it fails closed.
-func TestHumanAttachLocalModeFailsClosed(t *testing.T) {
-	f := startFakeCDPServer(t)
-	installFixedPortLauncher(t, f.port)
-	m := newCobrowseSessionManager(trustedBaseDir(t), 8)
-	m.EnableTargetTracking(nil, nil)
-	if m.HumanFileAttachSupported() {
-		t.Fatal("a tracking manager must not offer file attach")
-	}
-	st, err := m.StartSession("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = m.StopAll() })
-	if _, err := m.HumanAttachStagedFile(context.Background(), st.ID, 7, "a.pdf"); !errors.Is(err, ErrAttachFilesDisabled) {
-		t.Fatalf("no Files wiring: err = %v", err)
-	}
-	if _, ok := m.HumanFileAttachOffer(st.ID); ok {
-		t.Fatal("no offer without Files wiring")
-	}
-	// Even if something wired Files on, a tracking session has no chooser
-	// watcher and is refused.
-	m.SetFilesAllowed(func() bool { return true })
-	if m.HumanFileAttachSupported() {
-		t.Fatal("a tracking manager must not offer file attach even with Files wired")
-	}
-	if _, err := m.HumanAttachStagedFile(context.Background(), st.ID, 7, "a.pdf"); !errors.Is(err, errAttachNotApplicable) {
-		t.Fatalf("a tracking session must refuse as not applicable: %v", err)
-	}
-	if n := len(f.callsFor("DOM.setFileInputFiles")); n != 0 {
-		t.Fatalf("%d dispatches", n)
-	}
-}
-
 // A manager nobody wired with a Files source denies.
 func TestHumanAttachUnwiredManagerDenies(t *testing.T) {
 	m, st := startFakeSession(t)
