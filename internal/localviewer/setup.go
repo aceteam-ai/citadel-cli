@@ -220,6 +220,11 @@ type SetupConfig struct {
 	// EnableAutoUpdate turns the preference on; it must refuse a copy that
 	// cannot update itself. Nil answers 404.
 	EnableAutoUpdate func() (SetupActionResult, error)
+	// WorkerUpdateState and its actions control unattended worker binary
+	// updates separately from local signed release checks.
+	WorkerUpdateState       func() SetupUpdateState
+	DisableWorkerAutoUpdate func() (SetupActionResult, error)
+	EnableWorkerAutoUpdate  func() (SetupActionResult, error)
 	// Reveal shows a file or folder in the file manager. target is a name from
 	// a fixed list that Reveal resolves itself, never a path. Its error is fixed
 	// copy. Nil answers 404.
@@ -228,9 +233,10 @@ type SetupConfig struct {
 
 // SetupUpdateState contains preference status only, never update paths or keys.
 type SetupUpdateState struct {
-	Available bool   `json:"available"`
-	Enabled   bool   `json:"enabled"`
-	Message   string `json:"message"`
+	Available       bool   `json:"available"`
+	Enabled         bool   `json:"enabled"`
+	Message         string `json:"message"`
+	UpdateAvailable string `json:"update_available,omitempty"`
 }
 
 // SetupStep is one step of a setup action and how it went. Status is "ok",
@@ -286,11 +292,12 @@ type setupState struct {
 	// DisconnectAvailable shows the Disconnect this PC button.
 	DisconnectAvailable bool `json:"disconnect_available"`
 	// WorkerControl shows the pause and resume buttons.
-	WorkerControl bool              `json:"worker_control"`
-	AutoUpdate    *SetupUpdateState `json:"auto_update,omitempty"`
-	Connection    *SetupConnection  `json:"connection,omitempty"`
-	Worker        *SetupWorker      `json:"worker,omitempty"`
-	Version       string            `json:"version,omitempty"`
+	WorkerControl    bool              `json:"worker_control"`
+	AutoUpdate       *SetupUpdateState `json:"auto_update,omitempty"`
+	WorkerAutoUpdate *SetupUpdateState `json:"worker_auto_update,omitempty"`
+	Connection       *SetupConnection  `json:"connection,omitempty"`
+	Worker           *SetupWorker      `json:"worker,omitempty"`
+	Version          string            `json:"version,omitempty"`
 	// Host is "app" when the desktop app owns this server, else "browser".
 	Host string `json:"host"`
 }
@@ -311,6 +318,8 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/setup/disconnect", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.Disconnect }))))
 	mux.HandleFunc("POST /api/setup/update/disable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.DisableAutoUpdate }))))
 	mux.HandleFunc("POST /api/setup/update/enable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.EnableAutoUpdate }))))
+	mux.HandleFunc("POST /api/setup/update/worker/disable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.DisableWorkerAutoUpdate }))))
+	mux.HandleFunc("POST /api/setup/update/worker/enable", s.withCookie(s.withCSRF(s.handleSetupAction(func(c *SetupConfig) func() (SetupActionResult, error) { return c.EnableWorkerAutoUpdate }))))
 	mux.HandleFunc("POST /api/setup/reveal", s.withCookie(s.withCSRF(s.handleSetupReveal)))
 }
 
@@ -354,6 +363,10 @@ func (s *Server) handleSetupState(w http.ResponseWriter, r *http.Request) {
 	if c.UpdateState != nil {
 		state := c.UpdateState()
 		st.AutoUpdate = &state
+	}
+	if c.WorkerUpdateState != nil {
+		state := c.WorkerUpdateState()
+		st.WorkerAutoUpdate = &state
 	}
 	if c.Doctor != nil {
 		st.Checks = c.Doctor(false)

@@ -127,7 +127,7 @@
     Worker: ["Background worker", "The background worker is available.", "The background worker isn't running.", "Off. No background worker is running."],
     "Worker log": ["Worker log", "The worker log is available.", "The worker log needs attention.", "The worker log needs a look."],
     Server: ["Server", "The selected server is available.", "The server setting needs attention.", "The server setting needs a look."],
-    Network: ["Network", "Local mode needs no account or telemetry.", "The network setting needs attention."],
+    Network: ["Network", "Local mode needs no account or telemetry. Model and engine downloads happen only when requested.", "The network setting needs attention."],
   };
   const ATTENTION = {
     Browser: ["Citadel needs Microsoft Edge or Google Chrome to browse.", "Show details"],
@@ -424,9 +424,15 @@
       if (st.auto_update) {
         setText("setup-updates-state", !st.auto_update.available ? "This copy can't update itself." :
           typeof st.auto_update.enabled !== "boolean" ? "Couldn't read the update setting." :
-          st.auto_update.enabled ? "Update automatically: On. A running worker installs signed updates when idle." : "Update automatically: Off.");
+          st.auto_update.enabled ? (st.auto_update.update_available ? "Signed update available: " + st.auto_update.update_available + ". Install it with citadel update install." : "Signed update checks: On. Citadel checks once a day while setup is open.") : "Signed update checks: Off.");
         $("setup-updates-off").hidden = !(st.auto_update.available && st.auto_update.enabled);
         $("setup-updates-on").hidden = !(st.auto_update.available && st.auto_update.enabled === false);
+      }
+      $("worker-updates").hidden = !st.worker_auto_update;
+      if (st.worker_auto_update) {
+        setText("worker-updates-state", st.worker_auto_update.message || "Couldn't read the worker update setting.");
+        $("worker-updates-off").hidden = !st.worker_auto_update.enabled;
+        $("worker-updates-on").hidden = !(st.worker_auto_update.available && st.worker_auto_update.enabled === false);
       }
       updateEnrollControls();
       updateStatus();
@@ -632,6 +638,14 @@
   };
   $("setup-updates-on").onclick = async () => {
     await runAction("/api/setup/update/enable", $("setup-updates-on"), "setup-updates-steps", "setup-updates-message");
+    await load();
+  };
+  $("worker-updates-off").onclick = async () => {
+    await runAction("/api/setup/update/worker/disable", $("worker-updates-off"), "worker-updates-steps", "worker-updates-message");
+    await load();
+  };
+  $("worker-updates-on").onclick = async () => {
+    await runAction("/api/setup/update/worker/enable", $("worker-updates-on"), "worker-updates-steps", "worker-updates-message");
     await load();
   };
   $("reveal-workspace").onclick = () => reveal("workspace", $("reveal-workspace-message"));

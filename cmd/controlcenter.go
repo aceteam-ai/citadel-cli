@@ -2920,24 +2920,19 @@ func runTUIWorker(ctx context.Context, activityFn func(level, msg string)) error
 	var ccUsageStore *usage.Store
 	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
 		activity("warning", fmt.Sprintf("usage tracking disabled (no node dir): %v", err))
-	} else if store, err := usage.OpenStore(filepath.Join(nodeDir, "usage.db")); err != nil {
-		activity("warning", fmt.Sprintf("usage tracking disabled: %v", err))
 	} else {
-		ccUsageStore = store
-		defer ccUsageStore.Close()
+		var publishFn usage.PublishFunc
 		if apiSource, ok := source.(*worker.APISource); ok && apiSource != nil {
-			if publishFn := createUsagePublishFn(true, apiSource, "", ""); publishFn != nil {
-				syncer := usage.NewSyncer(usage.SyncerConfig{
-					Store:     ccUsageStore,
-					PublishFn: publishFn,
-					LogFn:     func(level, msg string) { activity(level, msg) },
-				})
-				go func() {
-					if err := syncer.Start(ctx); err != nil && err != context.Canceled {
-						activity("warning", fmt.Sprintf("usage syncer error: %v", err))
-					}
-				}()
-			}
+			publishFn = createUsagePublishFn(true, apiSource, "", "")
+		}
+		// The syncer runs on a child context; Close stops it and waits for its
+		// final drain before closing the store (citadel-cli#2130).
+		tracking, err := openControlCenterUsage(ctx, filepath.Join(nodeDir, "usage.db"), publishFn, func(level, msg string) { activity(level, msg) })
+		if err != nil {
+			activity("warning", fmt.Sprintf("usage tracking disabled: %v", err))
+		} else {
+			ccUsageStore = tracking.store
+			defer tracking.Close()
 		}
 	}
 

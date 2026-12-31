@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/spf13/cobra"
 )
 
 // cmdFakeBrowser is a minimal localcobrowse.Browser for bridge tests.
@@ -236,6 +237,10 @@ func firstText(content []any) string {
 
 func TestLocalMCPStdioMakesNoOutboundCalls(t *testing.T) {
 	ownerDir := t.TempDir()
+	stateDir := t.TempDir()
+	oldStateDir := localStateDir
+	localStateDir = func() string { return stateDir }
+	defer func() { localStateDir = oldStateDir }()
 	rt := newLocalCobrowseRuntime(localCobrowseOptions{ownerDir: func() string { return ownerDir }, browser: newCmdFakeBrowser(), policy: allowAllURLs})
 	defer rt.close()
 	tr := &recordingTransport{}
@@ -248,6 +253,7 @@ func TestLocalMCPStdioMakesNoOutboundCalls(t *testing.T) {
 		`{"jsonrpc":"2.0","id":4,"method":"resources/list"}`,
 		call(5, "fabric_list_nodes", nil),
 		call(6, "local_cobrowse_start", map[string]any{"url": "http://fixture.test/", "goal": "demo"}),
+		call(10, "local_model_download", map[string]any{"repo": "example/model-GGUF"}),
 	)
 	second := runLocalBridge(t, rt, tr,
 		call(7, "local_cobrowse_screenshot", map[string]any{"session_id": "cb-1"}),
@@ -256,6 +262,9 @@ func TestLocalMCPStdioMakesNoOutboundCalls(t *testing.T) {
 	)
 	if n := tr.calls.Load(); n != 0 {
 		t.Fatalf("local mode attempted %d outbound HTTP request(s)", n)
+	}
+	if _, err := os.Stat(localUpdateStatePath()); !os.IsNotExist(err) {
+		t.Fatalf("local MCP touched the update check state: %v", err)
 	}
 
 	init := first["1"]["result"].(map[string]any)
@@ -269,7 +278,7 @@ func TestLocalMCPStdioMakesNoOutboundCalls(t *testing.T) {
 			t.Errorf("local mode lists a non-local tool %s", name)
 		}
 	}
-	for _, id := range []string{"4", "5"} {
+	for _, id := range []string{"4", "5", "10"} {
 		e, _ := first[id]["error"].(map[string]any)
 		if e == nil || e["code"].(float64) != -32601 {
 			t.Errorf("id %s: want -32601 (no backend fallthrough), got %v", id, first[id])
@@ -339,10 +348,16 @@ func TestLocalModeSkipsCATrustAndUpdateCheck(t *testing.T) {
 	caPrepared := false
 	nodeConfigDirFn = func() string { caPrepared = true; return t.TempDir() }
 
-	if !isLocalModeCommand(localMCPCmd) || !isLocalModeCommand(localCmd) || isLocalModeCommand(mcpCmd) {
-		t.Fatal("isLocalModeCommand classification is wrong")
+	for _, local := range []*cobra.Command{localMCPCmd, localServeCmd, localModelsCatalogCmd,
+		localModelsPlanCmd, localModelsPullCmd, localModelsEngineInstallCmd} {
+		if !isLocalModeCommand(local) {
+			t.Fatalf("%s was not classified as local mode", local.CommandPath())
+		}
+		rootCmd.PersistentPreRun(local, nil)
 	}
-	rootCmd.PersistentPreRun(localMCPCmd, nil)
+	if isLocalModeCommand(mcpCmd) {
+		t.Fatal("backend mcp was classified as local mode")
+	}
 	if checked {
 		t.Error("citadel local mcp must not run the update check")
 	}

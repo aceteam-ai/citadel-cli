@@ -97,7 +97,8 @@ func runChild(args []string, stdout, stderr io.Writer) (code int) {
 		// The parent kills us at its deadline; this is the backstop if it cannot.
 		armChildDeadline(time.Duration(ms)*time.Millisecond + childGrace)
 	}
-	if Kind(args[0]) != KindPDF {
+	pageStats := args[0] == childModePageStats
+	if Kind(args[0]) != KindPDF && !pageStats {
 		fmt.Fprint(stderr, "unsupported kind")
 		return exitUsage
 	}
@@ -117,6 +118,20 @@ func runChild(args []string, stdout, stderr io.Writer) (code int) {
 	if err != nil || !st.Mode().IsRegular() {
 		fmt.Fprint(stderr, "not a regular file")
 		return exitUsage
+	}
+	if pageStats {
+		ps, err := pdfPageChars(context.Background(), f, st.Size(), maxPages)
+		switch {
+		case errors.Is(err, ErrNoText):
+			return exitNoText
+		case err != nil:
+			fmt.Fprint(stderr, err.Error())
+			return exitMalformed
+		}
+		if _, err := stdout.Write(encodePageStats(ps)); err != nil {
+			return exitUsage
+		}
+		return 0
 	}
 	res, err := extractPDF(context.Background(), f, st.Size(), Limits{MaxTextBytes: maxText, MaxPages: maxPages})
 	switch {

@@ -418,7 +418,9 @@ that was dispatched and then failed resolves as `unconfirmed`, not failed.
 the start and single-session status results (aceteam#13773): an isolated-world
 read with the live driver fence re-checked after every await, node-wide sessions
 only (which have no page policy, so `pageActiveErr` is a no-op there), omitted on
-handoff or any failure, and never logged or put in the registry record.
+handoff or any failure, and never logged or put in the registry record. Its
+isolated world is cached per session (`cobrowseSession.signalsWorld`, keyed by
+target, root frame and loaderId); a failed evaluate drops it and omits the fields.
 `TypeWith` and `KeyWith` (#1730) own the targeted replace and key modifiers, each still one
 `runAction`: resolve the selector (or the focused field) to an element and bind to it, select the whole
 content (refused unless the selection spans it), then insert (or a real Backspace for an empty clear, read
@@ -996,6 +998,20 @@ with the same error. The name reservation there is defense in depth only: the
 separate `bot-profiles/` directory, enforced by `DenyPath`, is the real barrier.
 The A0 payload key for the AceTeam share is not named yet: when it is, add it to
 `jobprivacy` redaction. `internal/botprofile` tests pin the construction.
+`botprofile.ImportLegacy` and `LegacyImport.Retire` (`legacy.go`, C9) own the
+legacy shared meeting profile's one-way import: seal it into an identity that
+has no sealed profile yet, and delete the plaintext dir only on a Google
+`signed_in` verdict checked after the import. `InspectLegacy` reports a state
+word only. Nothing calls them yet; see `docs/meeting-bot-profile-seeding.md`.
+
+`internal/cobrowseclass` (citadel-cli#1674, first slice) owns the target-class rules the remote
+co-browse path will enforce: `Category` decides a field's `field_category` from input type,
+autofill token and the versioned keyword list (search controls retain credential and payment autofill tokens),
+`DetectValue` the value detectors (an error means personal, via `ValueClass`), `ConsentControl`
+the consent-banner list, `Stricter` how a server and node disagreement resolves, `Unresolved`
+the class of an unidentified target, and `Refusal` the refusal payload. Bump `RuleVersion` when
+any of it changes. Nothing calls it yet: the probe descriptor fields, remote `allowed_classes`
+enforcement and the `target_classes` advertisement are later slices. Tests: `class_test.go`.
 
 `botprobe.Check` owns the bot_probe signed-in verdict (citadel-cli#1763, epic
 #1757 C5): one navigation to the provider's account page through a `Navigator`
@@ -1313,34 +1329,18 @@ go build -o citadel .
 
 **ALWAYS use `scripts/release.sh` to create releases.** Never manually create tags, GitHub releases, or upload binaries. Manual releases break the auto-updater because they miss the `checksums.txt` asset.
 
-```bash
-# Standard minor bump release (most common)
-./scripts/release.sh
+The usage header of `scripts/release.sh` owns the command list and stage order;
+read it there. In outline: `--cut X.Y.Z` creates `release/vX.Y.Z` and opens its
+bump PR; merging that PR makes CI build the unsigned draft; the Apple and
+Windows stages run; then `--sign-draft vX.Y.Z` and `--publish-draft vX.Y.Z`.
+`--draft-status` is read-only, and `--legacy` is operator-only recovery with the
+old all-local engine.
 
-# Dry run to preview what will happen
-./scripts/release.sh --dry-run
-
-# Patch release
-./scripts/release.sh patch
-
-# Check state of an in-progress release
-./scripts/release.sh --status
-
-# Resume after a failure
-./scripts/release.sh --resume
-
-# Clear stale state and start fresh
-./scripts/release.sh --clean
-```
-
-The release script handles:
-1. Version bump (reads latest `v*` tag, increments minor)
-2. Running `go test ./...` and `go vet ./...`
-3. Cross-platform builds (linux/darwin/windows, amd64/arm64)
-4. **Generating `checksums.txt`** (sha256sum of all archives — required by auto-updater)
-5. **Signing it as `checksums.txt.sig`** with the offline release key (`CITADEL_RELEASE_SIGNING_KEY`); the manifest covers archives and optional Windows setup executables
-6. Creating annotated git tag and pushing
-7. Creating GitHub Release with all binaries + checksums + signature attached
+The pipeline as a whole produces:
+1. Cross-platform builds (linux/darwin/windows, amd64/arm64), stamped with the tag through ldflags
+2. **`checksums.txt`** (sha256 of every archive and setup executable, required by the auto-updater)
+3. **`checksums.txt.sig`**, signed with the offline release key (`CITADEL_RELEASE_SIGNING_KEY`)
+4. A GitHub Release with all binaries, checksums and signature; the tag is created at publish
 
 **Why this matters:** The `citadel update` auto-updater downloads `checksums.txt` to verify binary integrity. If checksums are missing, nodes see `checksum fetch failed with status: 404 Not Found` and can't update.
 
@@ -1358,7 +1358,9 @@ unchanged and still tags from main. The cut, the draft and every signing stage
 also refuse unless `release/vX.Y.Z` has the admin-set ruleset
 (`release_draft.require_release_ruleset`), and sign requires the checkout to equal
 the draft's source commit exactly. Tags now sit on release branches that main never
-reaches, so `build.sh`/`build.ps1` label dev builds from the newest `v*` tag. See [docs/release-signing.md](docs/release-signing.md).
+reaches, so `build.sh`/`build.ps1` label dev builds from the newest `v*` tag (a
+checkout exactly on a tag keeps it); `update.IsReleaseVersion` treats any such
+`-g<sha>` or `-dirty` label as a dev build, so auto-update never replaces it. See [docs/release-signing.md](docs/release-signing.md).
 
 **Draft release order.** After the cut and bump merge, CI builds the unsigned draft; the maintainer then runs,
 in this order: the Apple stage (`scripts/notarize-draft.sh`), the Windows stage
@@ -6539,7 +6541,10 @@ node config dir (the single place the location is chosen; the profile and sessio
 dirs stay in the temp base). A restart re-adopts a live record under the same id
 only if owner, browser and Xvfb start times, role, CDP identity and dir all
 verify, BEFORE the orphan sweep (which treats a dir owned by our own PID as
-stale). A live record that fails becomes `expired` with its `ended_reason`, never
+stale). Chrome's download routing ends with the old worker's CDP connection, so
+`platform.adoptDownloadRouting` re-arms it on every adoption (host and
+container) and a failure stops the browser and expires the record instead of
+adopting it. A live record that fails becomes `expired` with its `ended_reason`, never
 a silent delete; suspended records are never touched. Adoption is Linux only
 (`adoptionSupported`); elsewhere it stops sessions cleanly.
 Only the node-wide manager adopts, and only a record whose owner is this very
