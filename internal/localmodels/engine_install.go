@@ -22,6 +22,9 @@ type engineSmokeCheck func(context.Context, string, string) error
 // InstallWindowsEngine installs a pinned engine only after an explicit CLI
 // action. The root must be the caller's private per-user engine directory.
 func InstallWindowsEngine(ctx context.Context, root, variant string, cachePaths ...string) (string, error) {
+	if err := requireExplicitNetworkRequest(ctx); err != nil {
+		return "", err
+	}
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		return "", fmt.Errorf("the managed engine currently requires Windows x64")
 	}

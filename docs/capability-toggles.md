@@ -75,6 +75,7 @@ policy even when their users and home directories differ.
 | Permission  | Surface                                  | Default |
 |-------------|------------------------------------------|---------|
 | `console`   | Terminal/shell WebSocket access          | **OFF** |
+| `browser`   | Isolated co-browse sessions and tasks | **OFF** |
 | `desktop`   | Screen/VNC, screenshots, remote actions  | **OFF** |
 | `files`     | Filesystem browse/host (FILE_* jobs)     | **OFF** |
 | `shell`     | `SHELL_COMMAND` (arbitrary code as root)  | **OFF** |
@@ -112,11 +113,27 @@ actual access:
 - **Fail-closed:** a surface that is enabled but has **no passcode set** stays
   denied. Enablement without a passcode never silently opens the surface.
 
-Dispatched `COBROWSE` and `COBROWSE_TASK` jobs require live Desktop permission
-and a configured node passcode in the job payload. `COBROWSE_SESSION` has the
-same gate, except that a locally enrolled setup-page posture can run session
-jobs with its public-only browser policy. That setup exception does not admit
-legacy browser or task jobs.
+Dispatched `COBROWSE`, `COBROWSE_TASK`, and `COBROWSE_SESSION` jobs require live
+Browser permission and a configured node passcode in the job payload. A locally enrolled setup-page
+posture waives the passcode only for session jobs with its public-only browser
+policy; Browser permission is still required. Desktop controls real-screen
+capture and input independently.
+
+Use the Control Center Built-in Services **Browser** toggle or
+`citadel permission browser on|off`. Changes take effect on the next job and
+produce the standard `[permission] audit browser=on|off actor=human via=...` line.
+Control Center records the same audit line for each permission toggle.
+Remote `APPLY_DEVICE_CONFIG` accepts `browserEnabled` on the same per-node stream
+as `desktopEnabled`; setup posture blocks remote grants while allowing revocation.
+Heartbeats report the saved `permissions.browser` value and the worker's applied
+Browser value separately.
+A disabled Browser returns `browser_disabled` with instructions to enable it.
+
+When loading an older permissions file without `browser`, Browser inherits the
+stored `desktop` value. A file with a setup posture retains its existing
+co-browse session access even when Desktop is off. Other previously denied
+nodes stay denied. Saving writes an explicit `browser` value, so later Desktop
+changes do not change Browser. Explicit `browser: false` always stays off.
 
 ### Enforcement points (all must hold; each fails closed)
 
@@ -204,6 +221,54 @@ Shell permission and passcode changes are read from that file for each shell
 job, so they take effect without restarting the worker. A local Shell disable
 is therefore an immediate kill switch. A `node:exec` grant authorizes a caller
 but never changes this file on its own.
+
+### Optional permission expiry
+
+An explicit enable can be permanent (the default) or carry an RFC 3339
+deadline. This applies to `browser`, `desktop`, `files`, `console`, `shell`,
+and `container_host`. Browser jobs read their own flag so its deadline can
+revoke them independently; the broader Browser UI and refusal copy are tracked
+in #2821. Existing passcode,
+setup-posture and dedicated-stream requirements still apply. Container hosting
+can only be enabled locally by the node owner.
+
+For example, enable Shell until a particular instant:
+
+```sh
+citadel permission shell on --expires-at 2027-01-01T12:00:00Z
+citadel permission shell off
+```
+
+The other surfaces accept the same `on|off` and `--expires-at` arguments;
+`enable|disable` also work. To offer 24-hour or 7-day grants, the controller
+computes the corresponding absolute deadline. Device config carries a map
+keyed by surface, alongside the existing enable fields:
+
+```json
+{"shellEnabled":true,"filesEnabled":true,"expiresAt":{"shell":"2027-01-01T12:00:00Z","files":"2027-01-07T12:00:00Z"}}
+```
+
+Each map entry requires an explicit change for its surface. An omitted surface
+is unchanged. An explicit re-enable replaces its previous deadline, or becomes
+permanent when its deadline is omitted. Disable always clears the deadline,
+including when an unused deadline is invalid. Malformed enable deadlines are
+refused before any configuration changes.
+
+The node persists timestamps in `permissions.yaml` under `expires_at`, next to
+the boolean flags, and reports the same per-surface map in heartbeat
+`permissions.expires_at`. Live permission reads treat a grant as off at or
+after its deadline without a restart. The worker also rewrites expired flags
+to `false` and removes their deadlines at startup and on a one-second timer,
+logging `[permission] audit <surface>=off actor=expiry`. Gate enforcement does
+not depend on the rewrite succeeding.
+
+Expiry is evaluated against the **node's wall clock**, not the controller's
+clock. Clock skew or an incorrect node time changes the effective duration;
+keep the node clock synchronized. A forward clock correction can expire a
+grant early. Once the worker persists a revocation, a later backward clock
+correction cannot re-enable it. A worker offline at the deadline starts with
+that surface off and persists the revocation before taking startup permission
+snapshots.
 
 ### Cross-repo follow-up (aceteam web console, not in this repo)
 

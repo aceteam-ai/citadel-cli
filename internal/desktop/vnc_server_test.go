@@ -3,8 +3,44 @@ package desktop
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 )
+
+func TestVNCLiveDesktopPermission(t *testing.T) {
+	var allowed atomic.Bool
+	allowed.Store(true)
+	s := NewVNCServer(VNCServerConfig{PermissionSource: func() (*config.Permissions, error) {
+		return &config.Permissions{Desktop: allowed.Load()}, nil
+	}})
+	server, client := net.Pipe()
+	done := make(chan struct{})
+	go func() { s.handleConn(server); close(done) }()
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var banner [12]byte
+	if _, err := io.ReadFull(client, banner[:]); err != nil {
+		t.Fatalf("permitted connection did not receive RFB banner: %v", err)
+	}
+	allowed.Store(false)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active VNC connection stayed open after Desktop revocation")
+	}
+	server2, client2 := net.Pipe()
+	defer client2.Close()
+	go s.handleConn(server2)
+	_ = client2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := client2.Read(banner[:]); err == nil {
+		t.Fatal("new VNC connection admitted after Desktop revocation")
+	}
+}
 
 func TestMarshalServerInit(t *testing.T) {
 	data := MarshalServerInit(1920, 1080, "Citadel Desktop")

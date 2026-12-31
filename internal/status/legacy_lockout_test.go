@@ -26,7 +26,7 @@ func TestRequireAuth_LegacyPasscodeLockout(t *testing.T) {
 	}
 	auth := terminal.NewMockTokenValidator()
 	auth.AddValidToken("tok-1", &terminal.TokenInfo{UserID: "alice", OrgID: "org-1"})
-	s := NewServer(ServerConfig{TokenValidator: auth, OrgID: "org-1", PasscodeVerifier: perms.VerifyPasscode}, nil)
+	s := NewServer(ServerConfig{TokenValidator: auth, OrgID: "org-1", PasscodeVerifier: perms.VerifyPasscode, DesktopAllowed: func() bool { return true }}, nil)
 	h := s.requireAuth(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	call := func(passcode string) int {

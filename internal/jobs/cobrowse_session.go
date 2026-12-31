@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/browserurl"
 	"github.com/aceteam-ai/citadel-cli/internal/cobrowseprofile"
@@ -199,6 +200,9 @@ func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.J
 		}
 	case CobrowseSessionActionSetViewport, CobrowseSessionActionSetDevice:
 		err = run()
+	case CobrowseSessionActionStatus:
+		// Status validates target_id after parsing the thumbnail option.
+		err = run()
 	case CobrowseSessionActionSetFileInput:
 		// The approved chooser path validates target_id under the session
 		// action lock. The legacy selector path rejects target_id below.
@@ -361,7 +365,21 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		// With a session_id, report that one session. Without, list every session --
 		// the queryable-state contract, always answerable even with none running.
 		id := job.Payload["session_id"]
+		thumbnail := false
+		if raw := job.Payload["thumbnail"]; raw != "" {
+			var err error
+			thumbnail, err = strconv.ParseBool(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid thumbnail option")
+			}
+		}
+		if job.Payload["target_id"] != "" && !thumbnail {
+			return nil, fmt.Errorf("target_id is not supported for status without thumbnail")
+		}
 		if id == "" {
+			if thumbnail {
+				return nil, fmt.Errorf("thumbnail requires a 'session_id' field")
+			}
 			return sessionListResult(mgr.List())
 		}
 		st, ok := mgr.SessionStatus(id)
@@ -371,7 +389,44 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			}
 			return nil, fmt.Errorf("no such browser session: %q", id)
 		}
-		return sessionStatusResult(mgr.WithPageSignals(st))
+		if !thumbnail {
+			return sessionStatusResult(mgr.WithPageSignals(st))
+		}
+		// Both passive reads share the normal status window. Thumbnail failure
+		// leaves status usable, with no image returned.
+		type thumbResult struct {
+			image string
+			page  platform.CobrowseTarget
+			err   error
+		}
+		result := make(chan thumbResult, 1)
+		go func() {
+			image, page, err := mgr.ThumbnailTarget(id, job.Payload["target_id"])
+			result <- thumbResult{image, page, err}
+		}()
+		deadline := time.After(2 * time.Second)
+		st = mgr.WithPageSignals(st)
+		out, err := sessionStatusResult(st)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case thumb := <-result:
+			if thumb.err == nil {
+				var fields map[string]any
+				if err := json.Unmarshal(out, &fields); err != nil {
+					return nil, err
+				}
+				image := map[string]any{"image": thumb.image, "format": "jpeg"}
+				if thumb.page.ID != "" {
+					image["target_id"] = thumb.page.ID
+				}
+				fields["thumbnail"] = image
+				return json.Marshal(fields)
+			}
+		case <-deadline:
+		}
+		return out, nil
 
 	case CobrowseSessionActionFormSchema:
 		id := job.Payload["session_id"]

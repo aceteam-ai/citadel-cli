@@ -606,7 +606,7 @@ and system user configuration (requires sudo).`,
 						name     string
 						checkCmd string
 						run      func() error
-					}{"Docker", "docker", installDocker},
+					}{"Docker", dockerStepCheckCmd(platform.OS()), installDocker},
 				)
 			}
 			if !platform.IsLinux() {
@@ -666,7 +666,7 @@ and system user configuration (requires sudo).`,
 						if initVerbose {
 							fmt.Fprintf(os.Stderr, "     ⚠️  WARNING: Could not install %s. This is expected on non-GPU systems. Error: %v\n", step.name, err)
 						}
-					} else if platform.IsWindows() && !isCommandAvailable("winget") {
+					} else if windowsStepFailureIsWarning(platform.OS(), step.name, isCommandAvailable("winget")) {
 						fmt.Fprintf(os.Stderr, "     ⚠️  WARNING: Could not install %s (winget not available). Install manually.\n", step.name)
 					} else {
 						fmt.Fprintf(os.Stderr, "     ❌ FAILED: %s\n        Error: %v\n", step.name, err)
@@ -1236,6 +1236,7 @@ func clearDeviceFieldsPreservingNodeConfigDirLocked(globalConfigFile string) {
 	delete(config, "redis_url")
 	delete(config, "user_email")
 	delete(config, "user_name")
+	delete(config, "owner_user_id")
 
 	// If only node_config_dir remains (or nothing), write it back
 	if hasNodeConfigDir {
@@ -1357,6 +1358,16 @@ func saveDeviceConfigToDir(globalConfigDir string, token *nexus.TokenResponse) e
 	config["device_api_token"] = token.DeviceAPIToken
 	if token.APIBaseURL != "" {
 		config["api_base_url"] = token.APIBaseURL
+	}
+	// Persist the authenticated owner pin beside org_id (citadel-cli#2030).
+	// SESSION_SEARCH requires it to match the server-attested owner. The pin is
+	// only ever taken from this authenticated response. Org ID and display
+	// email cannot attest an immutable owner, so a response without an owner
+	// ID clears any prior pin, even when those fields match the old config.
+	if token.OwnerUserID != "" {
+		config["owner_user_id"] = token.OwnerUserID
+	} else {
+		delete(config, "owner_user_id")
 	}
 	if token.OrgID != "" {
 		config["org_id"] = token.OrgID
@@ -1521,6 +1532,9 @@ func saveRedisURLToDir(globalConfigDir, redisURL string) error {
 	delete(config, "user_email")
 	delete(config, "user_name")
 	delete(config, "fabric_node_id")
+	// The owner pin is API-mode identity: SESSION_SEARCH requires org_id from
+	// this same file, so a direct-Redis transport cannot keep it.
+	delete(config, "owner_user_id")
 
 	// Write back
 	newData, err := yaml.Marshal(config)
@@ -1836,6 +1850,28 @@ func ensureCoreDependencies() error {
 		fmt.Println("     - Core dependencies already installed.")
 	}
 	return nil
+}
+
+// dockerStepCheckCmd returns the command whose presence lets provisioning
+// skip the Docker step. On Windows nothing skips it: an installed docker CLI
+// says nothing about whether Docker Desktop's engine is running, and the
+// step's Start is what waits for it (citadel-cli#1061).
+func dockerStepCheckCmd(goos string) string {
+	if goos == "windows" {
+		return ""
+	}
+	return "docker"
+}
+
+// windowsStepFailureIsWarning reports whether a failed provisioning step may
+// be downgraded to a warning because winget is missing. The Docker step is
+// never downgraded on Windows: a service was selected, so without a ready
+// engine the node cannot serve it and provisioning must not report success.
+func windowsStepFailureIsWarning(goos, stepName string, wingetAvailable bool) bool {
+	if goos != "windows" || wingetAvailable {
+		return false
+	}
+	return stepName != "Docker"
 }
 
 func installDocker() error {

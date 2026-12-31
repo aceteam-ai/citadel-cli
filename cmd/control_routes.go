@@ -68,6 +68,12 @@ func filesEnabledIn(permissionsDir string) bool {
 	return err == nil && p.Files
 }
 
+// nodeDesktopAllowed backs the direct status desktop API with a strict live read.
+func nodeDesktopAllowed() bool {
+	p, err := config.LoadPermissionsStrict(nodePermissionsDir())
+	return err == nil && p.Desktop && p.SetupPosture == ""
+}
+
 // nodeSSHDeployAllowed backs status.ServerConfig.SSHDeployAllowed: the
 // control listener's SSH-key deployment honors the operator's live SSH
 // permission.

@@ -119,8 +119,10 @@ func (m *CobrowseSessionManager) stopRecoveryScoped(id string) error {
 // a concurrent stop cannot mistake the gap for a confirmed stop.
 func (m *CobrowseSessionManager) takeAllLocked() map[string]*cobrowseSession {
 	all := m.sessions
-	m.sessions = make(map[string]*cobrowseSession)
 	for id, s := range all {
+		s.mu.Lock()
+		s.closeRecordingDriverLocked()
+		s.mu.Unlock()
 		if recoveryScopedID(id) {
 			if m.recoveryHeld == nil {
 				m.recoveryHeld = make(map[string]*cobrowseSession)
@@ -128,6 +130,7 @@ func (m *CobrowseSessionManager) takeAllLocked() map[string]*cobrowseSession {
 			m.recoveryHeld[id] = s
 		}
 	}
+	m.sessions = make(map[string]*cobrowseSession)
 	return all
 }
 
@@ -217,6 +220,7 @@ func (s *cobrowseSession) recoveryStop() (bool, error) {
 	s.teardownMu.Lock()
 	defer s.teardownMu.Unlock()
 	s.mu.Lock()
+	s.closeRecordingDriverLocked()
 	proc := s.proc
 	enc := s.encProfile
 	launchFailed := s.launchFailed

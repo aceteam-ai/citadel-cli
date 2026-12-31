@@ -92,15 +92,17 @@ the verdicts; `scripts/test_release_canary.py` pins them on recorded fixtures.
 
    **Required ruleset (admin setting, refused without it).** A ruleset on
    `refs/heads/release/**` must restrict creation (bypass: admins only),
-   restrict deletion, block force pushes, require a pull request, and require
-   the `Build + Test` status check. `release-bump/**` is deliberately outside
+   restrict deletion, block force pushes, require a pull request with at least
+   one approving review (as on main: the branch is the code the offline-key
+   signer runs), and require the `Build + Test` status check. `release-bump/**` is deliberately outside
    that pattern. A release branch is the trust anchor of its release (each
    stage runs that branch's own scripts), so `require_release_ruleset` reads
    `GET repos/<repo>/rules/branches/release/vX.Y.Z` and refuses unless
    `creation`, `deletion`, `non_fast_forward`, `pull_request` and
-   `required_status_checks` (including `Build + Test`) are all present. It runs
-   in the cut, the CI draft and every signing stage. Because those run the
-   branch's own code, the same check is repeated by a step in
+   `required_status_checks` (including `Build + Test`) are all present and a
+   `pull_request` rule requires at least one approving review. It runs in the
+   cut, the CI draft and every signing stage. Because those run the branch's
+   own code, the rule-type and `Build + Test` checks are repeated by a step in
    `release-draft.yml`, which loads from the default branch and so cannot be
    changed by the branch. The ruleset itself is the control; the script checks
    are tripwires against misconfiguration.
@@ -483,11 +485,17 @@ the overlap long enough for the fleet's update cadence. If a key is
 compromised, remove it in a release signed by the other key as soon as one is
 trusted fleet-wide.
 
-The bootstrap installers pin the same public key separately. Update
-`scripts/install.sh`, root `install.sh`, `packer/scripts/04-citadel.sh`,
-`install.ps1`, and `scripts/citadel.ps1` before a new
-signer is used; their key-set synchronization test fails if `trustedKeys`
-changes without an installer update. The macOS bootstrap additionally pins
+The bootstrap installers (`scripts/install.sh`, root `install.sh`,
+`packer/scripts/04-citadel.sh`, `install.ps1` and `scripts/citadel.ps1`)
+carry their own copy of the trusted set, between the `# BEGIN RELEASE KEYS`
+and `# END RELEASE KEYS` markers. Each selects the key named by the envelope's
+`key_id` from that table and refuses any other id, so during an overlap they
+accept a release signed by either key. Change every table in the same change
+as `trustedKeys`, in steps 1 and 4 alike:
+`TestBootstrapInstallerKeysMatchCompiledSet` and
+`scripts/test_release_install_signature.py` fail until they match, and the
+latter runs each installer against both overlapping keys, an unknown id,
+malformed envelopes and the retired key. The macOS bootstrap additionally pins
 the public Developer ID team and requires an accepted notarization check.
 It requires OpenSSL with Ed25519 support to authenticate the manifest;
 `openssl@3` supplies this on macOS. The tap update helper checks the same

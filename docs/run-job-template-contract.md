@@ -6,7 +6,8 @@ and `RunNodeJobNode.run` forwards the registered schemas and file metadata.
 Platform main already supplies both schema fields (aceteam#10445); no coordinator
 schema change is needed for citadel-cli#1160. This is the node framework for
 citadel-cli#1149 / aceteam#10427. The compiled-in registry currently exposes
-`papercraft-render` and `audio-mix`.
+`papercraft-render`, `audio-mix`, and the frame extraction handler documented in
+[Media job templates](media-job-templates.md), among others.
 
 The platform sends string-valued payload fields:
 
@@ -88,7 +89,9 @@ slow-to-cancel goroutine collide with a retry's paths. Staging, post-run input
 verification, and output hashing check cancellation between reads and writes;
 failed attempts remove only their own namespace and report cleanup failures.
 At most 16 regular output files totaling 8 GiB are retained, within at most 64
-total output-tree entries including directories. Every regular file left in `out`
+total output-tree entries including directories. `video-frames` alone allows
+97 files and entries (32 timestamps times 3 candidates plus JSON), with the
+same total byte ceiling. Every regular file left in `out`
 must be reported by the builtin; duplicate paths, unreported files, symlinks,
 special files, and boundary overruns fail the attempt and remove its namespace.
 Successful output namespaces carry an exact node-owned completion marker and

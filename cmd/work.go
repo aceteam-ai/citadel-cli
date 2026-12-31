@@ -537,7 +537,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				// Under the per-user supervisor (citadel-cli#1867), another worker
 				// already serving this node is the intended outcome, so exit 0 and
 				// let the supervisor stop, whatever the holder probe says (on
-				// Windows it cannot always read the holder, #1875).
+				// Windows a holder from an older build may be unreadable, #1875).
 				fmt.Fprintf(os.Stderr, "Another citadel worker already serves this node (lock %s, PID %d); the background supervisor will stop.\n", running.Path, running.PID)
 				os.Exit(0)
 			}
@@ -636,6 +636,8 @@ func runWork(cmd *cobra.Command, args []string) {
 	// Capture the permission set used for construction-time gates once. The
 	// heartbeat reports this separately from the live persisted intent so the
 	// control plane never calls a restart-bound change applied prematurely.
+	stopPermissionExpiryMonitor := startPermissionExpiryMonitor(ctx, nodePermissionsDir())
+	defer stopPermissionExpiryMonitor()
 	workAppliedPermissions := loadNodePermissions()
 	if warning := sensitiveCapabilityPasscodeWarning(workAppliedPermissions); warning != "" {
 		fmt.Fprintln(os.Stderr, warning)
@@ -1677,6 +1679,7 @@ func runWork(cmd *cobra.Command, args []string) {
 
 	// Open usage store for per-job compute tracking
 	var usageStore *usage.Store
+	var usageTrack *usageTracking
 	if nodeDir, err := platform.DefaultNodeDir(""); err != nil {
 		fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled (no node dir): %v\n", err)
 	} else {
@@ -1686,7 +1689,10 @@ func runWork(cmd *cobra.Command, args []string) {
 			fmt.Fprintf(os.Stderr, "   - Warning: Usage tracking disabled: %v\n", err)
 		} else {
 			usageStore = store
-			defer usageStore.Close()
+			// Close stops the syncer and waits for its final drain before
+			// closing the store (citadel-cli#2130).
+			usageTrack = newUsageTracking(store)
+			defer usageTrack.Close()
 			Debug("usage store: %s", usageDBPath)
 			// A reservation left held by a previous process is a mesh call that
 			// may have been served; the sweep makes it visible once it is old
@@ -1906,6 +1912,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			CacheReport:         cacheReportFn,
 			JobTypes:            jobTypesFn,
 			CobrowseJobRecovery: cobrowseRecoveryFn,
+			BrowserRuntime:      platform.BrowserRuntimeSnapshot,
 			AppPods:             appPodListings,
 			SandboxedModules:    sandboxedModuleCapability,
 			NVRHealth:           nvrHealthFn,
@@ -1986,6 +1993,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			// The control listener's SSH-key deployment honors the operator's
 			// live SSH permission, read strictly per request.
 			SSHDeployAllowed: nodeSSHDeployAllowed,
+			DesktopAllowed:   nodeDesktopAllowed,
 			// Loopback + mesh by default; a LAN bind is an explicit opt-in.
 			BindLAN: statusBindLAN(workStatusBindLAN),
 			// Read-only /agent/* routes admit only a verified same-owner peer.
@@ -2137,33 +2145,6 @@ func runWork(cmd *cobra.Command, args []string) {
 		// permission; the plaintext listener serves fail-closed stubs.
 		registerRAGControlAPI(statusServer, rag.NewServer(rag.New(wsDir, "")), nodePermissionsDir)
 
-		// Local semantic-search file watcher (citadel-cli#617-619): if the
-		// operator has authorized any search roots, watch them and keep the
-		// node-local index current (index-on-startup + incremental on change).
-		// Best-effort and roots-scoped — a watcher failure must never take down
-		// the worker, and it enforces the roots allowlist (NOT the mesh workspace
-		// boundary used by the /rag HTTP routes above), so it stays a LOCAL surface.
-		if searchRoots := loadConvergedRoots().Roots; len(searchRoots) > 0 {
-			if w, werr := rag.NewWatcher(searchRoots, wsDir, ""); werr != nil {
-				Log("search watcher init failed (auto-indexing disabled): %v", werr)
-			} else {
-				// Each watcher re-index lands an origin=watcher usage record in the
-				// same ledger a dispatched FILE_INDEX / `citadel rag index` writes
-				// (aceteam#10876 C6). Best-effort, like the local-CLI record.
-				watcherNodeName := nodeName
-				w.SetUsageSink(func(root string, res rag.IndexResult, start time.Time) {
-					recordWatcherIndexUsage(res, watcherNodeName, start)
-				})
-				// Stop the watcher from re-indexing on its OWN usage.db writes when
-				// an operator authorized a root that contains the node dir.
-				if nodeDir, derr := platform.DefaultNodeDir(""); derr == nil {
-					w.IgnorePath(filepath.Join(nodeDir, "usage.db"))
-				}
-				w.Start(ctx)
-				fmt.Printf("   - Local search watcher active over %d authorized root(s)\n", len(searchRoots))
-			}
-		}
-
 		// Add VPN listener so the status server is reachable over the tsnet VPN.
 		// Bind to the explicit assigned VPN IP (not ":port"); see network.ListenVPN
 		// and issue #286.
@@ -2215,6 +2196,13 @@ func runWork(cmd *cobra.Command, args []string) {
 			}
 		}()
 	}
+
+	// Local semantic-search watcher (citadel-cli#617-619, #2446): keeps the
+	// node workspace (unless opted out in workspace_index.yaml) and every
+	// authorized search root indexed, so a file written there by an upload, a
+	// copy or a sync becomes searchable without a manual `citadel rag index`.
+	// Independent of the status server; best-effort.
+	startSearchWatcher(ctx, wsDir, nodeName)
 
 	// Start SSH key sync if enabled
 	if workSSHSync && apiKey != "" {
@@ -2287,6 +2275,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				CacheReport:           cacheReportFn,
 				JobTypes:              jobTypesFn,
 				CobrowseJobRecovery:   cobrowseRecoveryFn,
+				BrowserRuntime:        platform.BrowserRuntimeSnapshot,
 				AppPods:               appPodListings,
 				SandboxedModules:      sandboxedModuleCapability,
 				NVRHealth:             nvrHealthFn,
@@ -3146,19 +3135,13 @@ func runWork(cmd *cobra.Command, args []string) {
 	startMeshChatClientHTTPWithHold(ctx, meshChatCfgDir, meshChatHandler, nil, Log, modelHoldLookup(reservationHandler))
 
 	// Start usage syncer if store is available
-	if usageStore != nil {
+	if usageTrack != nil {
 		publishFn := createUsagePublishFn(useAPIMode, apiSource, workRedisURL, workRedisPass)
 		if publishFn != nil {
-			syncer := usage.NewSyncer(usage.SyncerConfig{
-				Store:     usageStore,
-				PublishFn: publishFn,
+			Debug("usage syncer started (60s interval)")
+			usageTrack.StartSyncer(ctx, usage.SyncerConfig{PublishFn: publishFn}, func(err error) {
+				fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
 			})
-			go func() {
-				Debug("usage syncer started (60s interval)")
-				if err := syncer.Start(ctx); err != nil && err != context.Canceled {
-					fmt.Fprintf(os.Stderr, "   - Warning: Usage syncer error: %v\n", err)
-				}
-			}()
 		} else {
 			Debug("usage syncer: no publish target available (local-only tracking)")
 		}
@@ -3196,6 +3179,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		ShellVerifyPasscode:       nodePasscodeVerifier,
 		DesktopDisabled:           !workPerms.Desktop,
 		DesktopEnabled:            nodeDesktopEnabled,
+		BrowserEnabled:            nodeBrowserEnabled,
 		SetupPostureEnabled:       func() bool { return setupPostureHolds(nodePermissionsDir()) },
 		DesktopPasscodeState:      nodePasscodeState,
 		ShellPasscodeState:        nodePasscodeState,
@@ -3726,6 +3710,9 @@ func sensitiveCapabilityPasscodeWarning(perms *config.Permissions) string {
 	}
 	if perms.Desktop {
 		enabled = append(enabled, "Desktop")
+	}
+	if perms.Browser && perms.SetupPosture == "" {
+		enabled = append(enabled, "Browser")
 	}
 	if perms.Files {
 		enabled = append(enabled, "Files")
@@ -4385,9 +4372,10 @@ type DeviceConfig struct {
 	DeviceAPIToken string            `yaml:"device_api_token"`
 	APIBaseURL     string            `yaml:"api_base_url"`
 	OrgID          string            `yaml:"org_id"`
-	// OwnerUserID is the local owner pin SESSION_SEARCH requires. Enrollment
-	// does not write it yet, so it is set by the node operator; a config
-	// without it refuses every remote session search.
+	// OwnerUserID is the authenticated account owner's user ID, persisted
+	// beside org_id from the device-auth response (citadel-cli#2030) and read
+	// by SESSION_SEARCH as the local owner pin. A configuration written before
+	// that remains readable; its empty pin refuses every remote session search.
 	OwnerUserID string `yaml:"owner_user_id,omitempty"`
 	OrgName     string `yaml:"org_name"`
 	RedisURL    string `yaml:"redis_url"`
@@ -4659,13 +4647,16 @@ func permissionsToHeartbeat(p *config.Permissions) *heartbeat.PermissionState {
 		return nil
 	}
 	return &heartbeat.PermissionState{
-		Console:     p.Console,
-		Desktop:     p.Desktop,
-		Files:       p.Files,
-		Services:    p.Services,
-		SSH:         p.SSH,
-		Shell:       p.Shell,
-		HasPasscode: p.HasPasscode(),
+		Browser:       p.Browser,
+		ContainerHost: p.ContainerHost,
+		ExpiresAt:     p.ExpiresAt,
+		Console:       p.Console,
+		Desktop:       p.Desktop,
+		Files:         p.Files,
+		Services:      p.Services,
+		SSH:           p.SSH,
+		Shell:         p.Shell,
+		HasPasscode:   p.HasPasscode(),
 	}
 }
 
@@ -4703,6 +4694,7 @@ func permissionsToHeartbeatWithApplied(desired, applied *config.Permissions) *he
 		state.Applied = &heartbeat.AppliedPermissionState{
 			Console:  applied.Console,
 			Desktop:  applied.Desktop,
+			Browser:  applied.Browser,
 			Files:    applied.Files,
 			Services: applied.Services,
 			SSH:      applied.SSH,

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 )
 
 // VNCServer is a minimal RFB 3.8 server that captures the local screen and
@@ -23,8 +26,9 @@ type VNCServer struct {
 	port int
 	fps  int
 
-	capturer Capturer
-	logger   Logger
+	capturer         Capturer
+	logger           Logger
+	permissionSource config.PermissionSource
 
 	mu             sync.RWMutex
 	running        bool
@@ -38,9 +42,10 @@ type VNCServer struct {
 
 // VNCServerConfig holds configuration for the VNC server.
 type VNCServerConfig struct {
-	Host string // Bind host (default "127.0.0.1")
-	Port int    // Bind port (default 5900)
-	FPS  int    // Target frame rate (default 10)
+	Host             string                  // Bind host (default "127.0.0.1")
+	Port             int                     // Bind port (default 5900)
+	FPS              int                     // Target frame rate (default 10)
+	PermissionSource config.PermissionSource // live Desktop policy for direct listeners
 }
 
 // Logger is the interface for VNC server logging, matching the terminal server.
@@ -69,12 +74,13 @@ func NewVNCServer(cfg VNCServerConfig) *VNCServer {
 	}
 
 	return &VNCServer{
-		host:     cfg.Host,
-		port:     cfg.Port,
-		fps:      cfg.FPS,
-		capturer: newCapturer(),
-		logger:   &stdLogger{l: log.New(os.Stderr, "[vnc] ", log.LstdFlags)},
-		stopCh:   make(chan struct{}),
+		host:             cfg.Host,
+		port:             cfg.Port,
+		fps:              cfg.FPS,
+		capturer:         newCapturer(),
+		permissionSource: cfg.PermissionSource,
+		logger:           &stdLogger{l: log.New(os.Stderr, "[vnc] ", log.LstdFlags)},
+		stopCh:           make(chan struct{}),
 	}
 }
 
@@ -226,6 +232,15 @@ func (s *VNCServer) handleConn(conn net.Conn) {
 		conn.Close()
 		atomic.AddInt64(&s.activeConns, -1)
 	}()
+	if source := s.permissionSource; source != nil {
+		p, err := source()
+		if err != nil || !config.CapabilityEnabled(p, "desktop") || p.SetupPosture != "" {
+			return
+		}
+		watchCtx, stopWatch := context.WithCancel(context.Background())
+		defer stopWatch()
+		go source.Watch(watchCtx, "desktop", p.PasscodeHash, func() { _ = conn.Close() })
+	}
 
 	remote := conn.RemoteAddr().String()
 	s.logger.Printf("client connected: %s", remote)
