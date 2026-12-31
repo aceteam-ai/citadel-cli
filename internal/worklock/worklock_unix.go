@@ -122,6 +122,17 @@ func IsHeld(stateDir string) (held bool, holderPID int) {
 
 // IsHeldFile is IsHeld for an explicit lock file path (see AcquireFile).
 func IsHeldFile(path string) (held bool, holderPID int) {
+	return isHeldFile(path, true)
+}
+
+// IsHeldFileByPID checks the OS lock and its recorded live PID without
+// requiring the executable name to match the worker name. Use it for locks
+// held by other processes that use AcquireFile, such as a model host.
+func IsHeldFileByPID(path string) (held bool, holderPID int) {
+	return isHeldFile(path, false)
+}
+
+func isHeldFile(path string, requireWorkerName bool) (held bool, holderPID int) {
 
 	f, err := os.OpenFile(path, os.O_RDONLY, 0o600)
 	if err != nil {
@@ -143,9 +154,9 @@ func IsHeldFile(path string) (held bool, holderPID int) {
 		return false, 0
 	}
 
-	// Contended. Only a live citadel process counts as a real holder; a dead or
-	// reused PID reports not held (Acquire would reclaim it).
-	if rec.PID > 0 && processAlive(rec.PID) && processIsCitadel(rec.PID) {
+	// Contended. The recorded PID must still be alive. Worker probes also
+	// check the process name; callers using their own lock use only the PID.
+	if rec.PID > 0 && processAlive(rec.PID) && (!requireWorkerName || processIsCitadel(rec.PID)) {
 		return true, rec.PID
 	}
 	return false, 0

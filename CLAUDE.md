@@ -1092,6 +1092,16 @@ the face records the refusal. `cuAnswer` owns what counts as success: only the a
 host to the controller face. `--auto` and `--agent-image` are plain flags, never read from config or
 environment; `computeruse.PinnedAgentImage` stays empty. Tests: `cmd/computer_use_run_test.go`.
 
+`localmodels.Host` owns the per-user local model host behind the hidden `citadel local models serve`
+(#2148). Its GPU sharing hooks (#2161) are `Host.Unload` (returns once the engine is stopped) and
+`Host.Hold`/`Host.ReleaseHold` (a hold refuses every load, including a request's or a crash restart's,
+and answers requests with `model_held`). They are reachable across processes only on the host's
+existing `/citadel/hold` and `/citadel/release` routes with the per-launch host-state control token,
+separate from the app-facing inference key, so an agent app holding the endpoint key cannot unload or hold
+the model. `localmodels.ControlHost` is the hold/release client; the existing status and unload commands
+continue to use `localmodels.HostConnection`.
+Nothing routes fabric jobs to the host yet (#2138). Tests: `internal/localmodels/host_control_test.go`.
+
 `ghtoken.Cache` (`internal/ghtoken`, first slice of citadel-cli#1819) owns when a lane's GitHub
 installation token is reused, re-minted or revoked: memory only, re-minted once `RefreshBefore` or less
 of its life remains, one mint per lane at a time, and a mint failure is `ErrUnavailable` ("github token
