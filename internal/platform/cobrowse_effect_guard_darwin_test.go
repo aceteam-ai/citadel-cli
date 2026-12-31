@@ -15,7 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"testing"
 	"time"
 
@@ -85,7 +85,6 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	<key>CFBundleExecutable</key><string>probe</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleVersion</key><string>1</string>
-	<key>LSBackgroundOnly</key><true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -100,12 +99,22 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	if err := os.WriteFile(filepath.Join(h.app, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// The executable only records that it ran. Launch Services delivers the
-	// URL as an Apple Event, which a shell script does not read: the launch
-	// itself is the signal.
-	script := "#!/bin/sh\necho launched >> " + shellQuote(h.marker) + "\n"
-	if err := os.WriteFile(filepath.Join(macOS, "probe"), []byte(script), 0o755); err != nil {
+	// Launch Services needs a native app executable. The probe records its
+	// launch without reading the URL Apple Event.
+	source := fmt.Sprintf(`#include <stdio.h>
+int main(void) {
+	FILE *marker = fopen(%s, "a");
+	if (!marker) return 1;
+	fputs("launched\n", marker);
+	return fclose(marker) == 0 ? 0 : 1;
+}
+`, strconv.Quote(h.marker))
+	sourcePath := filepath.Join(dir, "probe.c")
+	if err := os.WriteFile(sourcePath, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if out, err := exec.Command("/usr/bin/clang", sourcePath, "-o", filepath.Join(macOS, "probe")).CombinedOutput(); err != nil {
+		t.Fatalf("build protocol probe: %v: %s", err, out)
 	}
 	if out, err := exec.Command(lsregisterPath, "-f", h.app).CombinedOutput(); err != nil {
 		t.Fatalf("register protocol probe: %v: %s", err, out)
@@ -120,10 +129,6 @@ if (status !== 0) throw new Error("set default handler: " + status);`, h.scheme,
 		t.Fatalf("select protocol probe handler: %v: %s", err, out)
 	}
 	return h
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // proveHandlerLaunches is the positive control: the same scheme opened through
