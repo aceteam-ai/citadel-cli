@@ -33,7 +33,7 @@ func (l *Logs) AppendConsole(raw []byte) error {
 }
 
 func (l *Logs) AppendEvent(event Event) error {
-	if !oneOf(event.Kind, "spawn", "exit", "restart_scheduled", "attach", "detach", "controller_changed", "reload", "drift", "lease_result", "stop", "storage_failure") || event.At.IsZero() || !validIncarnation(event.Incarnation) || len(event.ViewerID) > 128 || (event.Role != "" && !oneOf(event.Role, "interactive", "readonly", "controller", "viewer")) || !oneOf(event.Reason, "", "protocol_error", "slow_viewer", "viewer_detached", "controller_transfer", "child_exit", "child_failure", "operator_stop", "operator_restart", "config_changed", "storage_failure", "cleanup_unconfirmed") {
+	if !oneOf(event.Kind, "spawn", "exit", "restart_scheduled", "attach", "detach", "controller_changed", "reload", "drift", "lease_result", "stop", "storage_failure") || event.At.IsZero() || !validIncarnation(event.Incarnation) || len(event.ViewerID) > 128 || (event.Role != "" && !oneOf(event.Role, "interactive", "readonly", "controller", "viewer")) || !oneOf(event.Reason, "", "protocol_error", "slow_viewer", "viewer_detached", "controller_transfer", "child_exit", "child_failure", "operator_stop", "operator_restart", "config_changed", "storage_failure", "cleanup_unconfirmed", ResumeStatusResumed, ResumeStatusUnavailable) {
 		return ErrUnsafe
 	}
 	for _, ch := range event.ViewerID {

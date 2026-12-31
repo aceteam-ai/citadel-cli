@@ -5,6 +5,8 @@ package laneenroll
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -22,6 +24,8 @@ var (
 
 // Grant is the issuer's bounded response. Credential is never JSON encoded in
 // output; the sealed store serializes it only inside its encrypted payload.
+// HostApproved is only the issuer's claim, checked here: the server's own
+// record of host-owner approval is the authority, never this flag.
 type Grant struct {
 	Credential        []byte   `json:"-"`
 	NodeID            string   `json:"node_id"`
@@ -80,7 +84,7 @@ func (s Service) Enroll(ctx context.Context, lane string) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, ErrIssue
 	}
-	defer clear(grant.Credential)
+	defer wipeBytes(grant.Credential)
 	if !validGrant(grant, s.NodeID, lane) {
 		return Receipt{}, ErrInvalidGrant
 	}
@@ -101,10 +105,10 @@ func (s Service) Preflight(lane string) error {
 		return declaredsession.ErrConfig
 	}
 	grant, err := s.Store.Load(lane)
+	defer wipeBytes(grant.Credential)
 	if err != nil || !validGrant(grant, s.NodeID, lane) {
 		return ErrCredsMissing
 	}
-	clear(grant.Credential)
 	return nil
 }
 
@@ -124,7 +128,19 @@ func validGrant(g Grant, nodeID, lane string) bool {
 	return seen["mcp"] && seen["session"]
 }
 
-func clear(value []byte) {
+// String and Format keep the credential out of every fmt rendering of a
+// Grant, including %v, %+v, %#v and %s, and a Grant nested in another value.
+func (g Grant) String() string {
+	return fmt.Sprintf("laneenroll.Grant{lane:%q node:%q tools:%q requests_per_minute:%d credential:[redacted]}",
+		g.Lane, g.NodeID, g.Tools, g.RequestsPerMinute)
+}
+
+func (g Grant) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, g.String())
+}
+
+// wipeBytes zeroes a credential buffer once the caller is done with it.
+func wipeBytes(value []byte) {
 	for i := range value {
 		value[i] = 0
 	}

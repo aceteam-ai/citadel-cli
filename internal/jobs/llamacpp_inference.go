@@ -199,6 +199,12 @@ func llamacppModelSwapManifestEnv(env []string, manifestPath, jobID string, log 
 	// aceteam-ai/citadel-cli#2200: keep the operator's validated extra_args on
 	// this force-recreate too (and pin an explicit empty value otherwise), so a
 	// model swap does not silently drop them or let an ambient value through.
+	// aceteam-ai/citadel-cli#2171: keep the memory cap across this
+	// force-recreate (explicit empty entry otherwise).
+	env, mlErr := memoryLimitComposeEnvFromManifest(env, manifestPath, "llamacpp")
+	if mlErr != nil && log != nil {
+		log("warn", "     - [Job %s] memory_limit ignored: %v", jobID, mlErr)
+	}
 	env, eaErr := extraArgsComposeEnvFromManifest(env, manifestPath, "llamacpp")
 	if eaErr != nil && log != nil {
 		log("warn", "     - [Job %s] extra_args ignored: %v", jobID, eaErr)

@@ -16,26 +16,27 @@ draft; publication remains a third, explicit human decision.
    it uses the current login keychain with a fixed notice; this temporary
    fallback will be removed after native setup. Verify the identity locally with
    `security find-identity -v -p codesigning`.
-2. Store notary credentials under the profile name `citadel-notary`. While
-   signing uses the login keychain, run
-   `xcrun notarytool store-credentials citadel-notary`; the script then lets
-   `notarytool` search its default credential store. Once the dedicated
-   keychain exists, store the profile in it instead with
-   `xcrun notarytool store-credentials citadel-notary --keychain ~/Library/Keychains/citadel-signing.keychain-db`;
-   the script passes that keychain to `notarytool`. Use an App Store Connect
-   API key (key file, key ID and issuer ID) or an Apple ID, team ID and
-   app-specific password. Follow the tool's credential prompts or its documented
-   flags. Keep the credentials out of this repository, CI, shell history and
-   release assets. The same lookup is used for the preflight history query and
-   for submissions; the script neither creates the profile nor reads its secret.
+2. Store notary credentials under the profile name `citadel-notary` with
+   `xcrun notarytool store-credentials citadel-notary`. Stage A always looks
+   the profile up through the default keychain search list, which holds the
+   login keychain and, once set up, the dedicated signing keychain. So a
+   profile saved before the dedicated keychain existed keeps working, and
+   moving the signing identity never requires entering the notary credentials
+   again. Use an App Store Connect API key (key file, key ID and issuer ID) or
+   an Apple ID, team ID and app-specific password. Follow the tool's credential
+   prompts or its documented flags. Keep the credentials out of this
+   repository, CI, shell history and release assets. The same lookup is used
+   for the preflight history query and for submissions; the script neither
+   creates the profile nor reads its secret.
 
    `scripts/setup-macos-signing-keychain.sh --p12 FILE` does steps 1 and 2
    for the dedicated keychain in one run. FILE is the Developer ID Application
    identity exported from Keychain Access as a .p12; delete it afterwards. The
    helper creates the keychain (locked on sleep and after two idle hours),
    appends it to the user search list, imports the identity, lets `codesign`
-   use the key without a per-file prompt (`set-key-partition-list`), stores the
-   notary profile in it, and test-signs a scratch binary. Every password goes
+   use the key without a per-file prompt (`set-key-partition-list`), reuses a
+   readable `citadel-notary` profile or else stores one, and test-signs a
+   scratch binary. Every password goes
    into a macOS prompt, never a command line. Afterwards stage A asks at most
    once per run, to unlock the keychain, instead of once per signed file from
    the login keychain. `--check` reports the state without changing it, and a
@@ -49,9 +50,12 @@ draft; publication remains a third, explicit human decision.
    `~/.config/citadel-release/stage-a-attestation-ed25519.pem` on the Mac.
    The release machine pins its matching public key at
    `~/.config/citadel-release/stage-a-attestation-ed25519.pub.pem`, outside
-   the repository. Neither key may be an updater-trusted release key. The
-   private file must be regular and accessible only to its owner. Provision
-   these files manually until the setup helper lands; the release command
+   the repository. Neither key may be an updater-trusted release key. Each
+   file must be a regular file (not a symlink) owned by the user running the
+   command; the private file must be accessible only to that user and the
+   public file must not be writable by group or others. Each is opened once
+   and judged on the open file (`releasesign.readKeyFile`). Provision
+   these files with the stage A setup helper below; the release command
    does not create keys.
 5. On the release machine, pin the expected 10-character Apple team ID in
    `~/.config/citadel-release/expected-apple-team-id`. Keep the file owned by
@@ -76,9 +80,11 @@ scripts/stage-a-preflight.sh --profile alternate-profile
 It checks the selected keychain's owner and unlock state, its one valid
 Developer ID Application identity, signing and verification of a temporary
 copy of a system binary, a read-only notary history query, GitHub release-read
-access and the local Go version against `go.mod` with automatic toolchain
-download disabled. It removes the temporary copy and never selects or changes
-a draft release. Each failure reports a fixed reason without tool output.
+access, the local Go version against `go.mod` with automatic toolchain
+download disabled, and that the stage A attestation private key loads
+(`releasesign check-attest-key`, which prints only the key id). It removes
+the temporary copy and never selects or changes a draft release. Each failure
+reports a fixed reason without tool output.
 The Apple-only path also takes a fixed per-user stage A lock before it can
 make a network write; a concurrent manual or agent run refuses without
 touching the draft.
@@ -88,25 +94,34 @@ scripts/notarize-draft.sh vX.Y.Z --apple-only
 scripts/notarize-draft.sh vX.Y.Z --apple-only --profile alternate-profile
 ```
 
-The command checks the CI receipt and all six original archive digests before
-opening the Darwin archives. It signs each `citadel` Mach-O with hardened
-runtime and a timestamp, verifies the code signature, submits a temporary ZIP
+Release note: the Apple-only path selects the configured signing keychain;
+`notarytool` finds its stored profile through the user's default keychain
+search list. The path creates an attestation, holds a per-user stage A lock,
+and checks the attestation key before submitting assets to Apple.
+
+The command checks the CI receipt and all original asset digests before
+opening the Darwin archives, and checks the attestation private key before
+any notary submission, so a missing or invalid key refuses before Apple sees
+the archives. The key check and the attestation run Go with
+`GOTOOLCHAIN=local`. It signs each `citadel` Mach-O with hardened runtime and a
+timestamp, verifies the code signature, submits a temporary ZIP
 to `notarytool` using the stored profile, requires `Accepted`, and rechecks with
 `codesign --verify --strict --verbose=2`. For the bare CLI it then requires
 `codesign --verify --strict -R=notarized --check-notarization`, following
 [Apple's guidance for non-app code](https://developer.apple.com/forums/thread/130560).
 This performs an online ticket lookup and refuses if unavailable or unsuccessful.
 Neither `spctl` nor `syspolicy_check` app assessment is used for bare executables,
-and the script never attempts to staple them. It repacks both tarballs and replaces **only those
-two Darwin assets**, adding `macos-stage-a.json` and its detached attestation
+and the script never attempts to staple them. It repacks both tarballs, signs
+and staples both macOS apps and DMGs, then replaces the four Darwin assets,
+adding `macos-stage-a.json` and its detached attestation
 signature `macos-stage-a.json.sig` in the same upload. The original `checksums.txt`,
-other four archives and CI receipt remain unchanged. The old checksum manifest
+other assets and CI receipt remain unchanged. The old checksum manifest
 is intentionally not valid for the transformed Darwin assets until Stage B.
 The Mac reads only the separate stage A attestation key. It never reads the
 offline release key or creates a manifest signature.
 
-The bounded version-2 receipt binds the release ID, tag and CI source commit,
-all six original digests, both new Darwin archive/binary digests, the signing
+The bounded version-3 receipt binds the release ID, tag and CI source commit,
+the original digests, the new Darwin archive, binary and DMG digests, the signing
 team ID, accepted notary submission IDs and successful strict code-signature and
 notarization-requirement checks (`codesign_notarization_verified=true`). Older
 version-1 assessment receipts refuse; operators must reconcile any existing draft
@@ -118,6 +133,107 @@ manual comparison. The Mac signs a separate domain-bound statement covering
 the tag, release ID, CI source commit and receipt digest. The signature has no
 private key material or credential in its arguments, output or draft asset.
 Consumers must require a successful stage A command exit.
+
+### Unattended stage A agent (one poll)
+
+`scripts/stage_a_agent.py run` performs one poll. The per-user LaunchAgent
+installed below invokes it. The agent unlocks the signing keychain after its
+draft and pin checks. Its state directory (default `~/.citadel-stage-a`) must be
+owned by the user with no group or other access. The gates run in this order,
+and each can only stop work:
+
+1. The `enabled` flag file in the state directory. Remove it to stop the agent.
+2. Any open issue in the repository labelled `release-hold`.
+3. The release-script pin (`release-scripts.pin`) must match the local agent
+   checkout. The clone is checked against the same pin before any cloned script
+   runs. The pin includes the agent, release scripts, `scripts/releasesign` and
+   `internal/releasesig`.
+4. The agent's own lock (separate from the stage A lock the child takes).
+5. Selection: exactly one draft whose tag is a stable `vX.Y.Z` above every
+   published release, with one CI receipt matching the draft target, the full
+   CI asset set, including both unsigned DMGs, and no completed-stage receipt
+   or stage B asset.
+   More than one such draft, or any malformed or partial draft, refuses.
+6. The ledger (`ledger.json`): a release ID with an entry is never tried again.
+   The entry is written before stage A starts; remove it by hand to allow a retry.
+
+The pin is the digest that `scripts/stage_a_agent.py pin-digest <checkout>`
+prints for the reviewed tree. Other packages compiled by
+`go run ./scripts/releasesign` rely on branch protection.
+
+It unlocks the dedicated keychain after the draft and pin checks, then runs
+the preflight and the Apple-only command from that clone with a
+scrubbed environment (`GOTOOLCHAIN=local`), records the outcome and removes the
+clone. Success requires exit 0 and a final `STAGE_A_SHA256` line. Each stage run
+writes one owner-only log of at most 256 KiB under `logs/`, and only the newest
+20 are kept. The agent reads only the hold-label issue query and the release list;
+it never edits a draft body, signs a manifest or publishes.
+
+### One-time LaunchAgent setup on the Mac
+
+Use a reviewed, clean checkout whose release scripts match the next release
+branch. Run these steps while logged in to the Mac's GUI as the account that
+will sign. Do not run the helper as root. Installation leaves the agent
+disabled and does not run a release.
+
+1. Outside this repository, prepare a Developer ID Application `.p12` and its
+   export passphrase, an App Store Connect team API `.p8` key and its key and
+   issuer IDs, and a fine-grained GitHub token for this repository. The token
+   needs repository contents read, issues read, actions read, checks read,
+   pull requests read, and releases read/write. Give the token an expiry.
+2. Run `scripts/stage-a-agent.sh install`. For a new signing keychain, the
+   helper generates a password, stores it as one generic item in the login
+   keychain, imports the `.p12`, sets the codesign partition list, and stores
+   the notary profile in the signing keychain. It prompts for the identity
+   passphrase and GitHub token. `security` receives those values through its
+   interactive stdin; `gh auth login` receives the token on stdin.
+   `notarytool store-credentials` receives the API private key through the
+   `.p8` file. It has no stdin form for the key, key ID and issuer ID, so the
+   helper passes only the file path and public identifiers on argv. The GitHub
+   login check uses the same scrubbed environment as the LaunchAgent, so an
+   install-shell token cannot stand in for stored authentication. Remove
+   the `.p12` and `.p8` files after confirming setup. A complete pre-existing
+   signing keychain and working notary profile are preserved; partial
+   pre-existing setup is refused for manual reconciliation.
+3. The helper generates a separate stage A Ed25519 attestation key, writes
+   an owner-only release-script pin, installs the Aqua LaunchAgent and leaves
+   it disabled. Copy only the attestation public key and approved team ID to
+   the release host's local config. Never move the release-signing private key
+   to the Mac. The plist has a 300-second interval, runs at login in the GUI
+   session and contains no secret in arguments or environment. Its stdout and
+   stderr paths are under the private agent log directory. The runner caps
+   each release log at 256 KiB and retains only 20; the helper truncates the
+   launchd files if they exceed 256 KiB before a poll.
+4. Verify locally on the Mac: `scripts/stage-a-agent.sh status`,
+   `scripts/stage-a-preflight.sh`, and a disabled invocation of
+   `scripts/stage-a-agent.sh run`. Inspect the installed plist with
+   `plutil -lint` and confirm its arguments and environment contain no secret.
+   Inspect the live `security`, `xcrun`, `gh` and `openssl` process arguments
+   for each credential step. The Linux fake-runner tests cannot prove native
+   prompt behavior. Confirm the notary profile's read-only history query and
+   a scratch codesign from the LaunchAgent's GUI session.
+5. After reviewing the pin and draft list, run `scripts/stage-a-agent.sh
+   enable`. Watch the first poll and its bounded log. `scripts/stage-a-agent.sh
+   disable` is the local kill switch. An open `release-hold` issue is the
+   remote hold. After a reviewed release-script change, disable, update the
+   checkout, run `scripts/stage-a-agent.sh pin`, then re-enable. Never clear a
+   refusal ledger entry automatically.
+6. To remove this setup, run `scripts/stage-a-agent.sh uninstall`. It disables
+   the job, boots it out of launchd, removes the plist, pin and helper-created
+   attestation key, logs out only the helper-added GitHub account when its
+   stored credential is unchanged, removes only its added keychain search-list
+   entry and deletes a helper-created signing keychain. It removes the stored
+   keychain password item from login; other
+   login-keychain items are unchanged. It retains the ledger and logs for
+   operator review. A previously existing signing keychain and GitHub login
+   are preserved.
+
+Native acceptance still requires checking that `security` accepts the
+interactive stdin forms for creation, unlock, import and partition-list setup,
+that `notarytool` stores the API key in the selected keychain, and that the GUI
+LaunchAgent passes the read-only preflight after login and wake. Keep the agent
+disabled until those checks pass. The first unattended release is a separate
+observed gate.
 
 ### Stage B: manifest signing, on the release machine
 

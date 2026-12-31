@@ -16,12 +16,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/agentsprobe"
 	"github.com/aceteam-ai/citadel-cli/internal/catalog"
+	"github.com/aceteam-ai/citadel-cli/internal/config"
 	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/aceteam-ai/citadel-cli/internal/worker"
@@ -37,12 +40,45 @@ var loadUpdateState = update.LoadState
 // uses, rather than reconstructing a path from the invoking user's HOME.
 var getAgentNodeConfigDir = network.GetNodeConfigDir
 
+// getResubscribeNodeID is replaceable so identity changes can be tested
+// without consulting the host's live network state.
+var getResubscribeNodeID = network.GetGlobalNodeID
+
+// agentIntakeFence permanently drains a runner after its startup identity is
+// superseded. The status endpoint may run before the runner is constructed, so
+// the fence also remembers a stop requested during that startup window.
+type agentIntakeFence struct {
+	mu      sync.Mutex
+	runner  *worker.Runner
+	stopped bool
+}
+
+func (f *agentIntakeFence) attach(runner *worker.Runner) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopped {
+		runner.Drain()
+	}
+	f.runner = runner
+}
+
+func (f *agentIntakeFence) stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = true
+	if f.runner != nil {
+		f.runner.Drain()
+	}
+}
+
 // agentProviderDeps carries everything buildAgentProviders needs from runWork.
 type agentProviderDeps struct {
 	state           *worker.WorkerState
 	source          worker.JobSource
+	intakeFence     *agentIntakeFence
 	nodeName        string
 	headscaleNodeID string
+	role            config.WorkerRole
 	baseURL         string
 	deviceConfig    *DeviceConfig
 	// Empty outside the node worker. Doctor observes existing private
@@ -153,6 +189,24 @@ func buildAgentProviders(ctx context.Context, d agentProviderDeps) *status.Agent
 // without actually terminating the test binary.
 var processExiter = func(code int) { os.Exit(code) }
 
+// resetOwnRestartCounter is a seam over service.ResetOwnRestartCounter so tests
+// never run systemctl against the unit the test binary happens to be in.
+var resetOwnRestartCounter = service.ResetOwnRestartCounter
+
+// exitForIntentionalRestart is the exit behind a deliberate restart (remote
+// worker-restart, the worker-control restart job). It first clears this unit's
+// systemd restart counter, so the service manager restarts us after the base
+// RestartSec instead of a step of the crash backoff (citadel-cli#1557). A
+// failed reset is logged and the exit still happens: the restart then only
+// waits longer. Crash and wedge exits do not come through here, so a real
+// crash loop keeps its backoff.
+func exitForIntentionalRestart(code int) {
+	if err := resetOwnRestartCounter(context.Background()); err != nil {
+		Log("agent: restart counter not reset (%v); the service manager may apply its restart backoff", err)
+	}
+	processExiter(code)
+}
+
 // serviceRestartDelay is the grace window between returning the HTTP result and
 // exiting, so the restart acknowledgement flushes to the caller first.
 var serviceRestartDelay = 500 * time.Millisecond
@@ -166,7 +220,9 @@ var serviceRestartDelay = 500 * time.Millisecond
 // --background`, citadel-cli#1867) is the other such manager; it is recognised
 // by an explicit, verified check, never by faking INVOCATION_ID.
 func managedByServiceManager() bool {
-	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || supervisedByUserSupervisor()
+	// A Windows service counts too: a non-zero exit runs the SCM's restart
+	// recovery action that install configures (citadel-cli#1579).
+	return strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" || supervisedByUserSupervisor() || update.ServiceControlManaged()
 }
 
 // agentWorkerRestart is the break-glass remote restart behind
@@ -188,7 +244,7 @@ func agentWorkerRestart() (any, error) {
 	Log("agent: remote worker-restart requested; exiting for service-manager restart in %s", serviceRestartDelay)
 	go func() {
 		time.Sleep(serviceRestartDelay) // let the HTTP acknowledgement flush first
-		processExiter(1)
+		exitForIntentionalRestart(1)
 	}()
 	return map[string]any{
 		"ok":         true,
@@ -202,10 +258,31 @@ func agentWorkerRestart() (any, error) {
 // live source without restarting the process, to recover from a startup race
 // where the Headscale node ID was unresolved (issue #236 / #3914).
 func agentResubscribe(ctx context.Context, d agentProviderDeps, orgID string) (any, error) {
+	// A control source is pinned to the node queue selected at startup. It
+	// cannot switch to a new identity in place, even if AddQueue is called.
+	if d.role == config.WorkerRoleControl {
+		currentID := getResubscribeNodeID(ctx)
+		if currentID == "" {
+			return map[string]any{"ok": false, "message": "node identity unavailable; cannot verify the control stream subscription"}, nil
+		}
+		if currentID != d.headscaleNodeID {
+			if d.intakeFence == nil {
+				return nil, fmt.Errorf("control worker intake fence unavailable")
+			}
+			d.intakeFence.stop()
+			d.state.SetPerNodeQueue("")
+			d.state.SetQueues(nil)
+			return map[string]any{
+				"ok":               false,
+				"restart_required": true,
+				"message":          "node identity changed; restart the worker to subscribe to its current stream",
+			}, nil
+		}
+	}
 	// Re-resolve the Headscale node ID in case it was empty at startup.
 	nodeID := d.headscaleNodeID
 	if nodeID == "" {
-		nodeID = network.GetGlobalNodeID(ctx)
+		nodeID = getResubscribeNodeID(ctx)
 	}
 	if nodeID == "" {
 		return map[string]any{

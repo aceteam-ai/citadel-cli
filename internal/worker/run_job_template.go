@@ -117,6 +117,67 @@ type TemplateRunResult struct {
 	WorkReceipts []map[string]any `json:"work_receipts,omitempty"`
 	Usage        map[string]any   `json:"usage,omitempty"`
 	Report       map[string]any   `json:"report,omitempty"`
+
+	// Execution telemetry (citadel-cli#1445). Steps is the bounded step log the
+	// live adapter records; StepsSHA256 is the canonical hash of exactly that
+	// log, and StepsBinding is the node-signed object binding the hash to this
+	// job's receipt (absent when no receipt was signed). See
+	// docs/run-job-template-contract.md for the verification recipe.
+	Steps        []TemplateStep `json:"steps,omitempty"`
+	StepsSHA256  string         `json:"steps_sha256,omitempty"`
+	StepsBinding map[string]any `json:"steps_binding,omitempty"`
+	NodeVersion  string         `json:"node_version,omitempty"`
+	NodeCommit   string         `json:"node_commit,omitempty"`
+}
+
+// TemplateStep is one record of a RUN_JOB_TEMPLATE step log. Times are UTC
+// RFC 3339 with nanoseconds; Status is "ok" or "failed". Params carry only
+// bounded strings, integers and booleans, with paths relative to the job
+// workspace and secrets scrubbed.
+type TemplateStep struct {
+	Name      string         `json:"name"`
+	StartedAt string         `json:"started_at"`
+	EndedAt   string         `json:"ended_at"`
+	Status    string         `json:"status"`
+	Params    map[string]any `json:"params"`
+}
+
+// TemplateRunError is a failed run that still reports what the node observed:
+// the step log up to and including the failed step, and a bounded, scrubbed
+// tail of the failure text. Unwrap returns the original error, so transient
+// and refusal classification is unchanged.
+type TemplateRunError struct {
+	Err         error          `json:"-"`
+	Steps       []TemplateStep `json:"steps,omitempty"`
+	StepsSHA256 string         `json:"steps_sha256,omitempty"`
+	DurationMs  int64          `json:"duration_ms"`
+	NodeVersion string         `json:"node_version,omitempty"`
+	NodeCommit  string         `json:"node_commit,omitempty"`
+	StderrTail  string         `json:"stderr_tail,omitempty"`
+}
+
+func (e *TemplateRunError) Error() string {
+	if e == nil || e.Err == nil {
+		return "run_job_template: run failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *TemplateRunError) Unwrap() error { return e.Err }
+
+// withTemplateRunTelemetry copies a TemplateRunError's telemetry onto a
+// failure or retry result. The "error" key the result already carries wins.
+func withTemplateRunTelemetry(res *JobResult, err error) *JobResult {
+	var runErr *TemplateRunError
+	if !errors.As(err, &runErr) || runErr == nil {
+		return res
+	}
+	for k, v := range structToMap(runErr) {
+		if _, taken := res.Output[k]; !taken {
+			res.Output[k] = v
+		}
+	}
+	return res
 }
 
 // TemplateRunOps is the live side-effect surface behind RUN_JOB_TEMPLATE,
@@ -195,9 +256,9 @@ func (h *RunJobTemplateHandler) Execute(ctx context.Context, job *Job, stream St
 	res, err := h.cfg.Ops.Run(ctx, req)
 	if err != nil {
 		if errors.Is(err, ErrTemplateTransient) {
-			return h.retry(fmt.Errorf("RUN_JOB_TEMPLATE: run %q: %w", req.TemplateKey, err)), nil
+			return withTemplateRunTelemetry(h.retry(fmt.Errorf("RUN_JOB_TEMPLATE: run %q: %w", req.TemplateKey, err)), err), nil
 		}
-		return h.failure(fmt.Errorf("RUN_JOB_TEMPLATE: run %q: %w", req.TemplateKey, err)), nil
+		return withTemplateRunTelemetry(h.failure(fmt.Errorf("RUN_JOB_TEMPLATE: run %q: %w", req.TemplateKey, err)), err), nil
 	}
 	if res == nil {
 		return h.failure(fmt.Errorf("RUN_JOB_TEMPLATE: ops returned no result")), nil

@@ -425,6 +425,11 @@ func (s *Supervisor) reset(ctx context.Context) error {
 	return s.resetLocked(ctx)
 }
 
+// ResetFailedReason prefixes the not-ready reason of a supervisor whose job
+// account reset failed. A controller with a Reimage hook replaces the whole
+// runtime when it sees it.
+const ResetFailedReason = "job account reset failed"
+
 func (s *Supervisor) resetLocked(ctx context.Context) error {
 	s.mu.Lock()
 	s.dirty = "job account reset in progress"
@@ -432,7 +437,7 @@ func (s *Supervisor) resetLocked(ctx context.Context) error {
 	err := s.cfg.Reset(ctx)
 	s.mu.Lock()
 	if err != nil {
-		s.dirty = "job account reset failed: " + err.Error()
+		s.dirty = ResetFailedReason + ": " + err.Error()
 	} else {
 		s.dirty = ""
 	}

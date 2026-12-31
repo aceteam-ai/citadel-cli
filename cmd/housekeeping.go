@@ -174,6 +174,7 @@ func newHousekeepingCommand(now func() time.Time) *cobra.Command {
 	}
 	receipt.Flags().StringVar(&receiptDir, "journal-dir", "", "Explicit absolute existing private journal directory (no default or creation)")
 	parent.AddCommand(receipt)
+	parent.AddCommand(newHousekeepingRunCommand(housekeeping.DefaultNativePruneEnv))
 	return parent
 }
 
@@ -266,24 +267,30 @@ func sameHousekeepingRootPath(path string, before os.FileInfo) bool {
 	return err == nil && current.IsDir() && current.Mode()&os.ModeSymlink == 0 && os.SameFile(before, current)
 }
 
-func inspectHousekeepingPolicy(parent context.Context, now time.Time, path string) (housekeeping.Input, error) {
+// readHousekeepingPolicyFile opens one regular policy file without following a
+// final symlink and parses it with the bounded policy reader.
+func readHousekeepingPolicyFile(path string) (housekeeping.Policy, error) {
 	if !filepath.IsAbs(path) {
-		return housekeeping.Input{}, housekeeping.ErrInput
+		return housekeeping.Policy{}, housekeeping.ErrInput
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return housekeeping.Input{}, housekeeping.ErrInput
+		return housekeeping.Policy{}, housekeeping.ErrInput
 	}
 	file, err := openHousekeepingPolicy(path)
 	if err != nil {
-		return housekeeping.Input{}, housekeeping.ErrInput
+		return housekeeping.Policy{}, housekeeping.ErrInput
 	}
 	defer file.Close()
 	opened, statErr := file.Stat()
-	if statErr != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return housekeeping.Input{}, housekeeping.ErrInput
+	if statErr != nil || !housekeepingPolicyTrusted(opened) || !os.SameFile(info, opened) {
+		return housekeeping.Policy{}, housekeeping.ErrInput
 	}
-	policy, err := housekeeping.ReadPolicy(file)
+	return housekeeping.ReadPolicy(file)
+}
+
+func inspectHousekeepingPolicy(parent context.Context, now time.Time, path string) (housekeeping.Input, error) {
+	policy, err := readHousekeepingPolicyFile(path)
 	if err != nil {
 		return housekeeping.Input{}, err
 	}
@@ -306,6 +313,9 @@ func inspectHousekeepingPolicy(parent context.Context, now time.Time, path strin
 				return housekeeping.Input{}, housekeeping.ErrInput
 			}
 		}
+		// The overlap check and each root's later Lstat are separate lookups,
+		// which is enough for advisory output. A cleanup step must not reuse
+		// this as proof that targets exclude one another.
 		resolvedRoots = append(resolvedRoots, resolved)
 		rootInfos = append(rootInfos, info)
 		one, err := inspectHousekeepingRoot(ctx, now, target.Root, target.ID, target.Kind, target.MinimumAgeHours, target.KeepFreeBytes)

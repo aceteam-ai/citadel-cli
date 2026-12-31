@@ -59,8 +59,11 @@ user information, port, path or query. Account and profile are simple names.
    zip, builds a temporary NSIS installer to export its uninstaller, signs and
    verifies that uninstaller, and builds the final setup with both signed
    inputs. It signs and verifies the final setup executable. The signer token
-   is passed only to jsign, never to NSIS or 7-Zip.
-5. It extracts both embedded executables from the final setup with 7-Zip,
+   is passed only to jsign, never to NSIS or 7-Zip. For amd64 it first takes the
+   unsigned `citadel-desktop.exe` out of the CI draft setup, requires its digest
+   to equal `desktop_app_sha256` in the CI receipt, signs and verifies it, and
+   packs that signed app into both builds.
+5. It extracts every embedded executable from the final setup with 7-Zip,
    checks their digests against the signed inputs, and verifies their
    signatures again. Any problem fails the stage before any remote write.
 6. It replaces only the four Windows assets and uploads `windows-stage.json`.
@@ -128,13 +131,14 @@ fails and the stage refuses.
 
 ## Receipt and the manifest-signing step
 
-`windows-stage.json` is a closed, version 2 record: tag, source commit, release
+`windows-stage.json` is a closed, version 3 record: tag, source commit, release
 ID, all eight original digests, and for each Windows asset the old and new
 digest plus, per signed file, the unsigned and signed SHA-256, the signer
 subject and the booleans `signature_verified`, `eku_verified` and `timestamped`.
 For each setup executable, `files` contains the signed wrapper, embedded
-`citadel.exe` and embedded `Uninstall.exe`. The `citadel.exe` row must equal the
-matching signed zip member row. It contains no credential, token or account name.
+`citadel.exe` and embedded `Uninstall.exe`, plus `citadel-desktop.exe` for amd64
+only. The `citadel.exe` row must equal the matching signed zip member row, and
+the app row's unsigned digest must equal the CI receipt's `desktop_app_sha256`. It contains no credential, token or account name.
 
 `--sign-draft` requires `CITADEL_WINDOWS_STAGE_SHA256` set to the digest the
 Windows stage printed, the same out-of-band pattern as the Apple receipt. It then
@@ -184,7 +188,7 @@ fixed text only.
 | `osslsigncode` 2.x | `PATH` |
 | `openssl` 3.x | `PATH` |
 | NSIS 3.08+ (`makensis`) | `PATH`; the Windows stage exports and repackages the uninstaller locally |
-| 7-Zip (`7z`) | `PATH`; the Windows stage extracts and verifies both embedded executables |
+| 7-Zip (`7z`) | `PATH`; the Windows stage extracts the unsigned app and verifies the embedded executables |
 | Trust roots | `CITADEL_AUTHENTICODE_CA_FILE`, absolute path to a PEM file (see Trust roots) |
 
 The pinned jsign release and its download URL are constants in

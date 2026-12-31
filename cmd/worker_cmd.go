@@ -137,7 +137,7 @@ var workerStartCmd = &cobra.Command{
 
 var workerStopCmd = &cobra.Command{
 	Use:          "stop",
-	Short:        "Stop the background worker and its supervisor",
+	Short:        "Stop the background worker, its supervisor and a running local model",
 	Args:         cobra.NoArgs,
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -152,7 +152,8 @@ var workerStopCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		return stopUserWorker(nodeDir, userWorkerStopTimeout, cmd.OutOrStdout())
+		modelErr := stopModelHostForReplace(cmd.Context(), modelHostDir(), cmd.OutOrStdout())
+		return errors.Join(stopUserWorker(nodeDir, userWorkerStopTimeout, cmd.OutOrStdout()), modelErr)
 	},
 }
 

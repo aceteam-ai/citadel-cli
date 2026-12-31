@@ -75,7 +75,11 @@ func TestAbsolutePathEnvForWindowsKeepsPathUnchanged(t *testing.T) {
 
 func TestAbsolutePathEnvForUnixDropsEmptyAndRelative(t *testing.T) {
 	sep := string(os.PathListSeparator)
-	abs1, abs2 := filepath.Join(string(filepath.Separator), "abs1"), filepath.Join(string(filepath.Separator), "abs2")
+	// The goos argument only selects the policy; IsAbs still uses the host's
+	// rules, so the absolute entries come from a real host temp directory (a
+	// bare leading separator is not absolute on Windows).
+	base := t.TempDir()
+	abs1, abs2 := filepath.Join(base, "abs1"), filepath.Join(base, "abs2")
 	for _, goos := range []string{"linux", "darwin"} {
 		if got := absolutePathEnvFor(goos, abs1+sep+abs2, ""); got != abs1+sep+abs2 {
 			t.Errorf("%s: clean list changed: %q", goos, got)

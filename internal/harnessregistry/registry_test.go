@@ -63,6 +63,9 @@ func compileSchema(t *testing.T) *jsonschema.Schema {
 	t.Helper()
 	c := jsonschema.NewCompiler()
 	c.Draft = jsonschema.Draft2020
+	// Draft 2020 treats format as an annotation by default; assert it so the
+	// stderr pattern "regex" format is checked like Parse checks it.
+	c.AssertFormat = true
 	if err := c.AddResource("registry.schema.json", bytes.NewReader(SchemaJSON())); err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +136,35 @@ func TestParseAndSchemaRefuseBadDocuments(t *testing.T) {
 		{name: "VERIFY signal with patterns", edit: func(m map[string]any) {
 			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "VERIFY", "stderr_patterns": []any{"x"}}
 		}},
+		// citadel-cli#2228: Parse and the schema agree on lists and signals.
+		{name: "VERIFY signal with empty lists", edit: func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "VERIFY", "exit_codes": []any{}, "stderr_patterns": []any{}}
+		}},
+		{name: "observed signal with no codes", edit: func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed"}
+		}},
+		{name: "observed signal with empty lists", edit: func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed", "exit_codes": []any{}, "stderr_patterns": []any{}}
+		}},
+		{name: "observed signal with null codes", edit: func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed", "exit_codes": nil, "stderr_patterns": []any{"x"}}
+		}},
+		{name: "stderr pattern that does not compile", edit: func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed", "stderr_patterns": []any{"("}}
+		}},
+		{name: "absent aliases", edit: func(m map[string]any) { delete(harnessAt(m, 0), "aliases") }},
+		{name: "null aliases", edit: func(m map[string]any) { harnessAt(m, 0)["aliases"] = nil }},
+		{name: "absent tested_versions", edit: func(m map[string]any) { delete(harnessAt(m, 0), "tested_versions") }},
+		{name: "null tested_versions", edit: func(m map[string]any) { harnessAt(m, 0)["tested_versions"] = nil }},
+		{name: "absent models", edit: func(m map[string]any) { delete(harnessAt(m, 0)["gateway"].(map[string]any), "models") }},
+		{name: "null models", edit: func(m map[string]any) { harnessAt(m, 0)["gateway"].(map[string]any)["models"] = nil }},
+		{name: "absent instruction reads", edit: func(m map[string]any) {
+			delete(harnessAt(m, 0)["instructions"].(map[string]any), "reads")
+		}},
+		{name: "null instruction reads", edit: func(m map[string]any) {
+			harnessAt(m, 0)["instructions"].(map[string]any)["reads"] = nil
+		}},
+		{name: "null harnesses", edit: func(m map[string]any) { m["harnesses"] = nil }},
 		{name: "unknown template id", edit: func(m map[string]any) {
 			harnessAt(m, 0)["gateway"].(map[string]any)["base_url"] = map[string]any{"kind": "template", "name": "evil", "slot": "baseURL"}
 		}},
@@ -630,5 +662,43 @@ func TestEmbeddedRegistryHasNoPrivateDetails(t *testing.T) {
 		if loc := re.FindStringIndex(data); loc != nil {
 			t.Errorf("registry matches %s at %q", re, data[loc[0]:loc[1]])
 		}
+	}
+}
+
+// A well-formed observed signal, and empty lists where a list may be empty, are
+// accepted by Parse and the schema alike (citadel-cli#2228).
+func TestParseAndSchemaAcceptObservedSignalsAndEmptyLists(t *testing.T) {
+	schema := compileSchema(t)
+	for name, edit := range map[string]func(m map[string]any){
+		"exit codes only": func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed", "exit_codes": []any{1}}
+		},
+		"patterns only": func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed", "stderr_patterns": []any{`(?i)rate limit`}}
+		},
+		"codes and an empty pattern list": func(m map[string]any) {
+			harnessAt(m, 0)["signals"].(map[string]any)["crash"] = map[string]any{"source": "observed", "exit_codes": []any{2}, "stderr_patterns": []any{}}
+		},
+		"empty aliases and tested versions": func(m map[string]any) {
+			harnessAt(m, 0)["aliases"] = []any{}
+			harnessAt(m, 0)["tested_versions"] = []any{}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := embeddedMap(t)
+			edit(m)
+			data, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Parse(data); err != nil {
+				t.Fatalf("Parse refused: %v", err)
+			}
+			var generic any
+			_ = json.Unmarshal(data, &generic)
+			if err := schema.Validate(generic); err != nil {
+				t.Fatalf("schema refused: %v", err)
+			}
+		})
 	}
 }

@@ -238,8 +238,12 @@ func TestRunSvcInstall_ProceedsWhenNoActiveUnit(t *testing.T) {
 // re-install case: the active unit IS the one about to be installed.
 func TestRunSvcInstall_ProceedsWhenActiveUnitMatches(t *testing.T) {
 	mgr := &fakeInstallManager{}
+	userMode, err := resolveUserMode()
+	if err != nil {
+		t.Fatalf("resolveUserMode: %v", err)
+	}
 	withRunSvcInstallSeams(t, func() (service.ManagedUnit, bool) {
-		return service.ManagedUnit{Name: service.ServiceName, UserMode: resolveUserMode()}, true
+		return service.ManagedUnit{Name: service.ServiceName, UserMode: userMode}, true
 	}, mgr, false /* force */)
 
 	if err := runSvcInstall(nil, nil); err != nil {
@@ -247,5 +251,42 @@ func TestRunSvcInstall_ProceedsWhenActiveUnitMatches(t *testing.T) {
 	}
 	if !mgr.installCalled {
 		t.Error("expected mgr.Install to be called for an idempotent re-install")
+	}
+}
+
+// TestResolveUserModeFor pins #1501: root with no flags installs the system
+// unit (matching init_service.go), root with --user is refused, and non-root
+// keeps the user default.
+func TestResolveUserModeFor(t *testing.T) {
+	cases := []struct {
+		name                          string
+		system, user, windows, isRoot bool
+		wantUser, wantErr             bool
+	}{
+		{name: "non-root default", wantUser: true},
+		{name: "non-root --user", user: true, wantUser: true},
+		{name: "non-root --system", system: true},
+		{name: "root default is system", isRoot: true},
+		{name: "root --system", system: true, isRoot: true},
+		{name: "root --user refused", user: true, isRoot: true, wantErr: true},
+		{name: "windows default", windows: true},
+		{name: "windows admin default", windows: true, isRoot: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveUserModeFor(tc.system, tc.user, tc.windows, tc.isRoot)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil {
+				if !strings.Contains(err.Error(), "--system") {
+					t.Fatalf("refusal should name --system: %v", err)
+				}
+				return
+			}
+			if got != tc.wantUser {
+				t.Fatalf("userMode = %v, want %v", got, tc.wantUser)
+			}
+		})
 	}
 }

@@ -22,6 +22,10 @@ func acquireRecoveryMutationLock(context.Context, string) (*mutationLock, error)
 
 func (l *mutationLock) Release() error { return nil }
 
+func createStageFile(dir string, _ installedIdentity) (*os.File, error) {
+	return os.CreateTemp(dir, ".citadel-update-stage-")
+}
+
 func setStageOwner(*os.File, installedIdentity) error {
 	return fmt.Errorf("update transaction unsupported on this platform")
 }

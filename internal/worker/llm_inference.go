@@ -97,6 +97,10 @@ type LLMInferenceHandler struct {
 	loadWait              func(context.Context, time.Duration) bool
 	loadProgressEvery     time.Duration
 
+	// livenessEvery overrides the liveness progress cadence
+	// (inference_liveness.go) in tests. Zero means inferenceLivenessEvery.
+	livenessEvery time.Duration
+
 	// requestRecorder records a node-routed request against the resolved
 	// backend name (citadel #691) -- the worker's half of the last_request_at
 	// fix; the gateway's is internal/gateway.Server.requestRecorder. Defaults to
@@ -164,9 +168,11 @@ func NewLLMInferenceHandler() *LLMInferenceHandler {
 			// vllm/llamacpp/bonsai host ports come from the citadel registry so a
 			// per-node CITADEL_*_HOST_PORT override is honored (same source the
 			// engines' compose publishes resolve).
-			"vllm":     externalengine.VLLMBaseURL(),
-			"llamacpp": fmt.Sprintf("http://localhost:%d", services.LlamacppHostPort),
-			"bonsai":   fmt.Sprintf("http://localhost:%d", services.BonsaiHostPort),
+			"vllm":       externalengine.VLLMBaseURL(),
+			"llamacpp":   fmt.Sprintf("http://localhost:%d", services.LlamacppHostPort),
+			"llamampere": fmt.Sprintf("http://localhost:%d", services.LlamAmpereHostPort),
+			"bonsai":     fmt.Sprintf("http://localhost:%d", services.BonsaiHostPort),
+			"basalt":     fmt.Sprintf("http://localhost:%d", services.BasaltHostPort),
 			// unlimited-ocr (Baidu Unlimited-OCR) is served by vLLM on its own
 			// registry host port; route inference there (multimodal image content
 			// is carried by executeChatCompletionsAt via #625).
@@ -442,6 +448,11 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 	// exact no-op conditions (a failure/model_warming/model_unavailable
 	// result, or the guardrail simply being off, leave Output untouched).
 	var result *JobResult
+	// Liveness progress while the engine request is in flight
+	// (citadel-cli#1571). stopLiveness runs before Execute returns, so no tick
+	// follows the terminal event the Runner publishes.
+	stream, stopLiveness := h.startInferenceLiveness(ctx, stream, payload.Stream)
+	defer stopLiveness()
 	switch payload.Backend {
 	case "vllm":
 		result, err = h.executeVLLM(ctx, stream, payload, job.ID)
@@ -451,10 +462,15 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 		result, err = h.executeOllamaWithColdLoadProgress(ctx, stream, payload)
 	case "llamacpp":
 		result, err = h.executeLlamaCppAt(ctx, stream, payload, h.baseURL("llamacpp"), job.ID)
+	case "llamampere":
+		// llamAmpere is a llama.cpp fork serving the same API on its own port.
+		result, err = h.executeLlamaCppAt(ctx, stream, payload, h.baseURL("llamampere"), job.ID)
 	case "bonsai":
 		// Bonsai serves the identical llama.cpp-server API on its own host port
 		// (PrismML fork). Reuse the llama.cpp request/stream path pointed at it.
 		result, err = h.executeLlamaCppAt(ctx, stream, payload, h.baseURL("bonsai"), job.ID)
+	case "basalt":
+		result, err = h.executeBasalt(ctx, stream, payload, job.ID)
 	case "unlimited-ocr":
 		// Baidu Unlimited-OCR is a vLLM OpenAI engine on its own host port; use the
 		// chat-completions path so multimodal image_url content (#625) reaches it.
@@ -462,6 +478,7 @@ func (h *LLMInferenceHandler) Execute(ctx context.Context, job *Job, stream Stre
 	default:
 		return h.failure(fmt.Errorf("unsupported backend: %s", payload.Backend)), nil
 	}
+	stopLiveness()
 	attachSampling(payload, result)
 	ensureUsage(result)
 	h.applyTrustEngine(payload, job.ID, result)
@@ -641,6 +658,25 @@ func (h *LLMInferenceHandler) executeSGLang(ctx context.Context, stream StreamWr
 	return h.executeCompletions(ctx, stream, payload, h.baseURL("sglang"), "SGLang")
 }
 
+// executeBasalt handles inference via Basalt's OpenAI-compatible API
+// (citadel-cli#2613), choosing chat or text completions like executeVLLM.
+func (h *LLMInferenceHandler) executeBasalt(ctx context.Context, stream StreamWriter, payload *jobs.LLMInferencePayload, jobID string) (*JobResult, error) {
+	if len(payload.Messages) > 0 {
+		return h.executeChatCompletionsAt(ctx, stream, payload, h.baseURL("basalt"), jobID)
+	}
+	return h.executeCompletions(ctx, stream, payload, h.baseURL("basalt"), "Basalt")
+}
+
+// omitModelForSinglePackEngine drops `model` from a Basalt request. The server
+// holds one pack and, unlike llama-server, answers 404 to any other model name,
+// while a job may name the repo the pack came from; a request with no model is
+// answered by the one it serves.
+func omitModelForSinglePackEngine(reqPayload map[string]any, backend string) {
+	if backend == "basalt" {
+		delete(reqPayload, "model")
+	}
+}
+
 // executeCompletions runs a prompt-style /v1/completions request (vLLM/SGLang
 // share the OpenAI text-completions format).
 func (h *LLMInferenceHandler) executeCompletions(ctx context.Context, stream StreamWriter, payload *jobs.LLMInferencePayload, baseURL, engine string) (*JobResult, error) {
@@ -660,6 +696,7 @@ func (h *LLMInferenceHandler) executeCompletions(ctx context.Context, stream Str
 	if len(payload.Stop) > 0 {
 		reqPayload["stop"] = payload.Stop
 	}
+	omitModelForSinglePackEngine(reqPayload, payload.Backend)
 	requestStreamUsage(reqPayload)
 	requestRunningUsage(reqPayload, payload.Backend)
 
@@ -1546,6 +1583,7 @@ func (h *LLMInferenceHandler) executeChatCompletionsAt(ctx context.Context, stre
 		"temperature": openAITemperature(payload),
 		"stream":      payload.Stream,
 	}
+	omitModelForSinglePackEngine(reqPayload, payload.Backend)
 	if payload.Seed != nil {
 		reqPayload["seed"] = *payload.Seed
 	}

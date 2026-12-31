@@ -213,12 +213,14 @@ func transitionStep(want ModuleAssignment, cur InstalledModule) (Step, bool) {
 			}, true
 		}
 	case StatusStopped:
-		if cur.Health == HealthRunning {
+		// A module in error may still have containers up (a workspace that lost
+		// its egress guard), so a stop must reach it too.
+		if cur.Health == HealthRunning || cur.Health == HealthError {
 			return Step{
 				Action:     ActionStop,
 				Name:       cur.Name,
 				Assignment: want,
-				Reason:     "desired stopped, currently running",
+				Reason:     "desired stopped, currently " + string(cur.Health),
 			}, true
 		}
 	}

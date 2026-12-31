@@ -68,6 +68,13 @@ The manifest's `/system` check is **transport liveness only**: existing
 does not prove the password works. C8 adds strict authenticated host readiness;
 no general catalog-auth framework or auth weakening is introduced here.
 
+The C8 host monitor (`status.RadiologyMonitor`, wired by `citadel work` when the
+module is installed) probes `GET /system` on `127.0.0.1:8216` with the module's
+own generated secret, ignores proxies, refuses redirects, bounds the body and
+requires HTTP 200 with a non-empty string `Version`. It never restarts or
+reconfigures Orthanc. The optional heartbeat `radiology` block carries only fixed
+state and reason tokens, and reports the bridge as `absent` because C1 ships none.
+
 OHIF and Orthanc Explorer 2 are hard-disabled. C1 intentionally offers no
 `RADIOLOGY_VIEWER=true` setting. Enabling a viewer is not supported until a
 separately reviewed node-authenticated `EXPOSE_SET` route and a fixed

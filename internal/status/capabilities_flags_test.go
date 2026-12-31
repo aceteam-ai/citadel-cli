@@ -329,3 +329,22 @@ func TestCobrowseRecoveryCapabilityJSONAndLiveProvider(t *testing.T) {
 		t.Fatal("cached capability survived missing live provider")
 	}
 }
+
+func TestPopulateServicesAdvertisesLlamAmpereOnlyOnAmpere(t *testing.T) {
+	original := engineGPUComputeCapsFn
+	t.Cleanup(func() { engineGPUComputeCapsFn = original })
+	for _, tc := range []struct {
+		caps []string
+		want bool
+	}{{[]string{"8.6"}, true}, {[]string{"8.9"}, false}, {[]string{"8.6", "8.0"}, false}, {nil, false}} {
+		engineGPUComputeCapsFn = func() []string { return tc.caps }
+		caps := &NodeCapabilities{}
+		populateServices(caps, "linux", func() int { return 1 })
+		if slices.Contains(caps.AvailableServices, "llamampere") != tc.want {
+			t.Errorf("caps %v: advertised = %v, want llamampere=%v", tc.caps, caps.AvailableServices, tc.want)
+		}
+		if !slices.Contains(caps.AvailableServices, "llamacpp") {
+			t.Errorf("caps %v: llamacpp withheld", tc.caps)
+		}
+	}
+}

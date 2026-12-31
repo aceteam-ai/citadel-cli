@@ -118,6 +118,10 @@ func TestSchemaPayloadBoundaries(t *testing.T) {
 		{"models.reported", `{"ids":["synthetic-model"]}`, `{"ids":["synthetic-model","synthetic-model"]}`},
 		{"session.started", `{"capabilities":{"resume":true,"steer":false,"questions":true,"usage":false}}`, `{"capabilities":{"resume":true,"steer":false,"questions":true}}`},
 		{"turn.completed", `{"outcome":"unknown","tool_errors":1,"denials":1}`, `{"outcome":"completed","tool_errors":-1,"denials":0}`},
+		{"turn.completed", `{"outcome":"failed","tool_errors":0,"denials":0,"reason":"refusal"}`, `{"outcome":"completed","tool_errors":0,"denials":0,"reason":"refusal"}`},
+		{"turn.completed", `{"outcome":"failed","tool_errors":0,"denials":0,"reason":"max_turn_requests"}`, `{"outcome":"failed","tool_errors":0,"denials":0,"reason":"peer text"}`},
+		{"usage.reported", `{"model":"","input_tokens":null,"output_tokens":null,"cached_tokens":null,"context_tokens":1,"context_window":2,"cost":{"amount":0,"currency":"EUR"}}`, `{"model":"","input_tokens":null,"output_tokens":null,"cached_tokens":null,"cost":{"amount":-1,"currency":"EUR"}}`},
+		{"usage.reported", `{"model":"","input_tokens":1,"output_tokens":2,"cached_tokens":3}`, `{"model":"","input_tokens":null,"output_tokens":null,"cached_tokens":null,"context_tokens":null}`},
 		{"session.error", `{"code":"native_error","retryable":false}`, `{"code":"peer secret diagnostic","retryable":true}`},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {

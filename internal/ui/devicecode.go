@@ -28,6 +28,9 @@ type DeviceCodeModel struct {
 
 type tickMsg time.Time
 
+// openBrowser is the OS browser opener; a test seam.
+var openBrowser = platform.OpenURL
+
 // NewDeviceCodeModel creates a new device code display model
 func NewDeviceCodeModel(userCode, verificationURI string, expiresIn int) DeviceCodeModel {
 	now := time.Now()
@@ -73,9 +76,10 @@ func (m DeviceCodeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.copyMessageTime = time.Now()
 			return m, nil
 		case "b", "B":
-			// Open browser
-			completeURL := m.verificationURI + "?code=" + m.userCode
-			if err := platform.OpenURL(completeURL); err != nil {
+			// Open the bare verification page. The user code stays in this
+			// terminal: an opener's argv is readable by other local users
+			// (/proc/*/cmdline on Linux), who could approve the code first.
+			if err := openBrowser(BrowserVerificationURL(m.verificationURI)); err != nil {
 				m.copyMessage = "⚠️  Could not open browser: " + err.Error()
 			} else {
 				m.copyMessage = "✓ Opening browser..."

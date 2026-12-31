@@ -15,6 +15,7 @@ import (
 	"github.com/aceteam-ai/citadel-cli/internal/jobs"
 	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/platform"
+	"github.com/aceteam-ai/citadel-cli/internal/session"
 )
 
 // LegacyHandlerAdapter wraps a jobs.JobHandler to implement worker.JobHandler.
@@ -63,6 +64,42 @@ func newDesktopLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, ena
 	a := newGatedLegacyHandlerAdapter(jobType, handler, enabled)
 	a.passcodeGate = func(presented string) error {
 		if reason := jobs.DesktopGateReason(gate, presented); reason != "" {
+			return jobs.DesktopRefusal(reason)
+		}
+		// Only an authorized job learns whether the screen is reachable. A
+		// worker that cannot reach the console desktop (Windows session 0 with
+		// no session helper, or nobody signed in) refuses at once with a typed
+		// reason instead of letting the capture time out.
+		if reason, msg := desktopReachable(); reason != "" {
+			return &jobs.ShellRefusal{Reason: reason, Message: msg}
+		}
+		return nil
+	}
+	return a
+}
+
+// desktopReachable is the console reachability probe desktop jobs run after
+// their gates pass. A variable so tests can stand in for a Windows console.
+var desktopReachable = session.CheckDesktopReachable
+
+// newBrowserLegacyHandlerAdapter applies the live browser permission and node
+// passcode to dispatched browser jobs. A locally enrolled setup-page posture
+// grants only the session job; its public-only egress guard remains mandatory.
+func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opts LegacyHandlerOpts) *LegacyHandlerAdapter {
+	setupSession := func() bool {
+		return jobType == JobTypeCobrowseSession && opts.SetupPostureEnabled != nil && opts.SetupPostureEnabled()
+	}
+	browserEnabled := func() bool { return opts.BrowserEnabled != nil && opts.BrowserEnabled() }
+	a := newGatedLegacyHandlerAdapter(jobType, handler, browserEnabled)
+	passcode := jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle}
+	a.passcodeGate = func(presented string) error {
+		if setupSession() {
+			return nil
+		}
+		if passcode.State == nil {
+			return jobs.DesktopRefusal(jobs.ReasonPasscodeUnavailable)
+		}
+		if reason := jobs.ShellGateReason(passcode, presented); reason != "" {
 			return jobs.DesktopRefusal(reason)
 		}
 		return nil
@@ -162,14 +199,16 @@ func (a *LegacyHandlerAdapter) Execute(ctx context.Context, job *Job, stream Str
 			// its decimal form instead of fmt.Sprint's scientific notation for
 			// large float64s. The handler rejects fractions, non-finite values
 			// and out-of-range integers. Other job payload semantics are unchanged.
-			if (a.jobType == JobTypeFileFetch || a.jobType == JobTypeObjectPull) && (k == "max_bytes" || k == "expected_size") {
+			if ((a.jobType == JobTypeFileFetch || a.jobType == JobTypeObjectPull) && (k == "max_bytes" || k == "expected_size")) ||
+				(a.jobType == JobTypeFileWriteChunk && (k == "offset" || k == "total_size")) {
 				if number, ok := v.(float64); ok {
 					nexusJob.Payload[k] = strconv.FormatFloat(number, 'f', -1, 64)
 					continue
 				}
 			}
-			// A JSON number node id must stay decimal ("1000000", not "1e+06").
-			if a.jobType == JobTypeCobrowseSession && k == "backend_node_id" {
+			// A JSON number node id, chooser id or console position must stay
+			// decimal ("1000000", not "1e+06"); the actions parse them with strconv.
+			if a.jobType == JobTypeCobrowseSession && (k == "backend_node_id" || k == "chooser_id" || k == "since_seq" || k == "limit") {
 				if number, ok := v.(float64); ok {
 					nexusJob.Payload[k] = strconv.FormatFloat(number, 'f', -1, 64)
 					continue
@@ -361,11 +400,16 @@ type LegacyHandlerOpts struct {
 	// desktop handlers stay registered behind a per-dispatch fail-closed gate so
 	// APPLY_DEVICE_CONFIG changes take effect without restarting the worker.
 	DesktopEnabled func() bool
+	// BrowserEnabled is the live permission for isolated co-browse jobs. Nil denies.
+	BrowserEnabled func() bool
 	// DesktopPasscodeState reads the node's passcode state once per desktop job
 	// (jobs.DesktopGate.Load). It must return an error, never Set=false, when the
 	// state cannot be read. Required whenever desktop handlers are registered:
 	// nil refuses every desktop job.
 	DesktopPasscodeState func() (jobs.PasscodeState, error)
+	// SetupPostureEnabled reports a locally enrolled, public-only browser posture.
+	// It waives the session passcode under public-only egress, never Browser permission.
+	SetupPostureEnabled func() bool
 	// ShellPasscodeState, when set, replaces ShellHasPasscode and
 	// ShellVerifyPasscode for SHELL_COMMAND with one strict read of the node's
 	// passcode state (jobs.ShellGate.State).
@@ -481,12 +525,8 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		NewLegacyHandlerAdapter(JobTypeModelCacheEvict, &jobs.ModelCacheEvictHandler{}),
 		NewLegacyHandlerAdapter(JobTypeAndroidBuild, jobs.NewAndroidBuildHandler(opts.WorkspaceDir)),
 		NewLegacyHandlerAdapter(JobTypeGomobileBuild, jobs.NewGomobileBuildHandler(opts.WorkspaceDir)),
-		NewLegacyHandlerAdapter(JobTypeCobrowse, jobs.NewCobrowseHandler()),
-		// Interactive browser sessions (issue #793): isolated, concurrent
-		// start/status/stop sessions. Registered unconditionally like COBROWSE — the
-		// manager needs no workspace or config dir, and each action is a short
-		// lifecycle call against the node-local session manager.
-		NewLegacyHandlerAdapter(JobTypeCobrowseSession, cobrowseSessionHandlerFor(opts)),
+		newBrowserLegacyHandlerAdapter(JobTypeCobrowse, jobs.NewCobrowseHandler(), opts),
+		newBrowserLegacyHandlerAdapter(JobTypeCobrowseSession, cobrowseSessionHandlerFor(opts), opts),
 		// Resource snapshot (issue #427): returns the node's full GPU/host
 		// resource-consumer picture over the fabric. Registered unconditionally
 		// like the inference handlers — it needs no workspace sandbox, and gating
@@ -600,6 +640,13 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 			return files && pullHandler.Configured()
 		}
 		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeObjectPull, pullHandler, pullEnabled))
+		chunkHandler := jobs.NewFileWriteChunkHandler(opts.WorkspaceDir)
+		chunkHandler.RequiredQueue = pullHandler.RequiredQueue
+		chunkHandler.Disabled = opts.FilesDisabled
+		chunkHandler.Enabled = opts.FilesEnabled
+		handlers = append(handlers, newGatedLegacyHandlerAdapter(JobTypeFileWriteChunk, chunkHandler, func() bool {
+			return permissionEnabled(opts.FilesEnabled, opts.FilesDisabled) && chunkHandler.Configured()
+		}))
 
 		writeBytesHandler := jobs.NewFileWriteBytesHandler(opts.WorkspaceDir)
 		writeBytesHandler.Disabled = opts.FilesDisabled
@@ -749,7 +796,13 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		h.refusal = func() *jobs.ShellRefusal { return refusals.RefusalFor(jobType) }
 		result[i] = h
 	}
-	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}), refusals)
+	result = append(result, newContainerJobHandlers(opts.PermissionsDir, goos)...)
+	return append(result, NewSynthesizeSpeechStreamHandler(SynthesizeSpeechStreamConfig{}),
+		&CobrowseTaskHandler{
+			orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID,
+			browserEnabled: opts.BrowserEnabled,
+			passcode:       jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle},
+		}, refusals)
 }
 
 // newMeetingJoinHandler wires opts.MeetingProfileDir into the handler so a

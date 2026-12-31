@@ -6,11 +6,9 @@ import (
 	"net/http"
 )
 
-// Server exposes the node-local RAG capability over the status server's HTTP
-// mux. It mirrors internal/workflow's Server.RegisterRoutes: routes are gated by
-// the caller-supplied auth middleware (requireVPNOrAuth), so the backend can
-// reach them over the mesh after org validation and a local caller must present
-// a token. No new listener/port — it reuses the existing status server.
+// Server exposes the node-local RAG capability on the status server's mTLS
+// control listener behind requireCoordinator (RegisterControlRoutes); the
+// plaintext listener only gets fail-closed 403 stubs (RegisterRoutes).
 type Server struct {
 	svc *Service
 }

@@ -145,3 +145,84 @@ func TestLocalSeatEditsUnknownIDsAndStaleFlagsAreRefused(t *testing.T) {
 		t.Fatal("duplicate declaration accepted")
 	}
 }
+
+func TestAdoptDefaultSeatBindsExistingDirectoryWithoutChangingVendorFiles(t *testing.T) {
+	s, before, request := localAddFixture(t)
+	home, _ := before.document.resolve(request.Owner)
+	request.ID, request.ConfigDir = "codex-default", filepath.Join(home, ".codex")
+	if err := os.Mkdir(request.ConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(request.ConfigDir, "vendor.fixture")
+	if err := os.WriteFile(marker, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddLocalSeat(context.Background(), before, request); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatal("ordinary add used the reserved default identity")
+	}
+	added, err := s.AdoptDefaultSeat(context.Background(), before, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seat := added.Seats()[0]
+	if seat.ID != "codex-default" || seat.ConfigDir != request.ConfigDir || seat.Enabled || seat.Auth != AuthUnknown || seat.AccountDigest != "" || seat.PlanType != "" || len(seat.Models) != 0 {
+		t.Fatal("adoption invented observed identity or authority")
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "unchanged" {
+		t.Fatal("adoption changed vendor state")
+	}
+	if _, err := s.AdoptDefaultSeat(context.Background(), added, request); err == nil {
+		t.Fatal("duplicate default binding accepted")
+	}
+}
+
+func TestAdoptDefaultSeatRefusesUnsafeOrStaleBinding(t *testing.T) {
+	for _, kind := range []string{"missing", "public", "symlink", "wrong-path", "wrong-id", "wrong-harness", "already-bound", "stale"} {
+		t.Run(kind, func(t *testing.T) {
+			s, before, request := localAddFixture(t)
+			home, _ := before.document.resolve(request.Owner)
+			request.ID, request.ConfigDir = "codex-default", filepath.Join(home, ".codex")
+			if kind != "missing" && kind != "symlink" {
+				if err := os.Mkdir(request.ConfigDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch kind {
+			case "public":
+				if err := os.Chmod(request.ConfigDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Symlink(home, request.ConfigDir); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-path":
+				request.ConfigDir = filepath.Join(home, "other")
+			case "wrong-id":
+				request.ID = "other-default"
+			case "wrong-harness":
+				request.Harness = Claude
+			case "already-bound":
+				other := Seat{Identity: Identity{ID: "other-seat", Harness: Codex, Owner: request.Owner, ConfigDir: request.ConfigDir}, Label: "Other", Entitlement: "consumer", DataCeiling: "public", Auth: AuthUnknown}
+				var err error
+				before, err = s.UpdateRegistry(context.Background(), before, []Seat{other})
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "stale":
+				other := Seat{Identity: Identity{ID: "other-seat", Harness: Codex, Owner: request.Owner, ConfigDir: filepath.Join(home, "other")}, Label: "Other", Entitlement: "consumer", DataCeiling: "public", Auth: AuthUnknown}
+				if _, err := s.UpdateRegistry(context.Background(), before, []Seat{other}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.AdoptDefaultSeat(context.Background(), before, request); err == nil {
+				t.Fatal("unsafe or stale default binding accepted")
+			}
+			if kind == "missing" {
+				if _, err := os.Lstat(request.ConfigDir); !os.IsNotExist(err) {
+					t.Fatal("refused adoption created a vendor directory")
+				}
+			}
+		})
+	}
+}

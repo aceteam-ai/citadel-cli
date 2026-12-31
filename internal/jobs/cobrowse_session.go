@@ -45,6 +45,7 @@ import (
 const (
 	CobrowseSessionActionStart          = "start"
 	CobrowseSessionActionStatus         = "status"
+	CobrowseSessionActionResult         = "action_result"
 	CobrowseSessionActionStop           = "stop"
 	CobrowseSessionActionListDownloads  = "list_downloads"
 	CobrowseSessionActionReadDownload   = "read_download"
@@ -54,6 +55,11 @@ const (
 	// master-PIN model a forgotten PIN can never unlock the profile again, so
 	// reset is the only escape hatch and must work without it.
 	CobrowseSessionActionReset = "reset"
+	// CobrowseSessionActionLockProfiles seals and stops every session on this
+	// node that runs a saved (persistent) profile, through the same custody
+	// stop a recovery stop uses. Throwaway sessions keep running. It needs no
+	// secret and is safe to repeat (citadel-cli#2596).
+	CobrowseSessionActionLockProfiles = "lock_profiles"
 
 	// Session-scoped CDP scripting actions (issue #978). Each requires
 	// "session_id"; see startSession's PIN handling note -- none of these read
@@ -67,7 +73,28 @@ const (
 	CobrowseSessionActionKey           = "key"
 	CobrowseSessionActionScroll        = "scroll"
 	CobrowseSessionActionSetViewport   = "set_viewport"
-	CobrowseSessionActionExtract       = "extract"
+	// CobrowseSessionActionConsoleRead pages through the session's captured
+	// console (platform.ConsoleCaptureV1).
+	CobrowseSessionActionConsoleRead = "console_read"
+	// CobrowseSessionActionSetDevice applies a device preset (platform.DevicePresetsV1).
+	CobrowseSessionActionSetDevice  = "set_device"
+	CobrowseSessionActionExtract    = "extract"
+	CobrowseSessionActionFormSchema = "form_schema"
+	// CobrowseSessionActionSnapshot lists the page's visible controls, headings
+	// and text (platform.SnapshotV1).
+	CobrowseSessionActionSnapshot = "snapshot"
+	// CobrowseSessionActionFindText finds visible elements by their text
+	// (platform.FindTextV1).
+	CobrowseSessionActionFindText = "find_text"
+	// CobrowseSessionActionFill fills up to 50 fields in one job
+	// (platform.BatchFillV1); see parseFillAction for the payload.
+	CobrowseSessionActionFill = "fill"
+	// CobrowseSessionActionNetworkRead pages the session's redacted request log
+	// (platform.NetworkCaptureV1).
+	CobrowseSessionActionNetworkRead = "network_read"
+	// CobrowseSessionActionSetThrottle applies one network preset to the active
+	// page (platform.NetworkThrottleV1).
+	CobrowseSessionActionSetThrottle = "set_throttle"
 	// Driver arbitration actions (issue #978): hand a session's scripting
 	// control to the human, or return it to the agent.
 	CobrowseSessionActionHandoff = "handoff"
@@ -101,6 +128,9 @@ type CobrowseSessionHandler struct {
 	recoveryOrgID  string
 	recoveryRoot   func() string
 	recoveryOps    func(*nexus.Job) recoveryBrowserOps
+
+	// sealed overrides the sealed unlock dependencies (tests).
+	sealed *sealedDeps
 }
 
 func (h *CobrowseSessionHandler) filesAllowed() bool {
@@ -130,25 +160,45 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 	if mgr == nil {
 		mgr = platform.GetCobrowseSessionManager()
 	}
+	if actionID, present := job.Payload["action_id"]; present && job.Payload["action"] != CobrowseSessionActionResult {
+		if job.Payload["action"] != CobrowseSessionActionClick {
+			return nil, fmt.Errorf("action_id is unsupported for this action")
+		}
+		return mgr.RunActionOnce(job.Payload["session_id"], actionID, job.Payload,
+			func() ([]byte, error) { return h.executeWithManager(ctx, job, mgr) })
+	}
+	return h.executeWithManager(ctx, job, mgr)
+}
+
+func (h *CobrowseSessionHandler) executeWithManager(ctx JobContext, job *nexus.Job, mgr *platform.CobrowseSessionManager) ([]byte, error) {
 	action, id, target := job.Payload["action"], job.Payload["session_id"], job.Payload["target_id"]
 	tracked := id != "" && mgr.SessionTargetsEnabled(id)
 	var out []byte
 	var err error
 	run := func() error { out, err = h.execute(ctx, job, mgr); return err }
 	switch action {
-	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll, CobrowseSessionActionHandoff, CobrowseSessionActionResume:
+	case CobrowseSessionActionNavigate, CobrowseSessionActionClick, CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll, CobrowseSessionActionFill:
+		if id != "" && (tracked || target != "" || job.Payload["approval"] != "" || mgr.SessionEffectGuardRequested(id)) {
+			err = mgr.WithEffectActionApproval(id, target, job.Payload["approval"], run)
+		} else {
+			err = run()
+		}
+	case CobrowseSessionActionHandoff, CobrowseSessionActionResume:
 		if id != "" && (tracked || target != "") {
 			err = mgr.WithTargetAssertion(id, target, run)
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget:
+	case CobrowseSessionActionScreenshot, CobrowseSessionActionExtract, CobrowseSessionActionInspectTarget, CobrowseSessionActionFormSchema, CobrowseSessionActionSnapshot, CobrowseSessionActionFindText:
+		if (action == CobrowseSessionActionFormSchema || action == CobrowseSessionActionSnapshot || action == CobrowseSessionActionFindText) && target != "" {
+			return nil, fmt.Errorf("target_id is not supported for %s", action)
+		}
 		if id != "" && tracked {
 			err = mgr.WithTargetAssertion(id, "", run)
 		} else {
 			err = run()
 		}
-	case CobrowseSessionActionSetViewport:
+	case CobrowseSessionActionSetViewport, CobrowseSessionActionSetDevice:
 		err = run()
 	case CobrowseSessionActionStatus:
 		// Status validates target_id after parsing the thumbnail option.
@@ -180,6 +230,19 @@ func (h *CobrowseSessionHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte
 	return out, nil
 }
 
+// endedStatusResult is the status of a session that ended with a recorded
+// reason. A session sealed by lock_profiles also carries profile_locked_at.
+func endedStatusResult(id string, e platform.EndedSession) ([]byte, error) {
+	out := map[string]any{
+		"id": id, "state": "ended", "ended_reason": e.Reason,
+		"detail": e.Detail, "ended_at": e.At,
+	}
+	if e.ProfileLockedAt != "" {
+		out["profile_locked_at"] = e.ProfileLockedAt
+	}
+	return json.Marshal(out)
+}
+
 func decorateTargetResult(out []byte, st platform.CobrowseSessionStatus) ([]byte, error) {
 	if len(st.Features) == 0 {
 		return out, nil
@@ -209,19 +272,94 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 	// never logged here or passed anywhere but nodevault's Unlock.
 	ctx.Log("info", "     - [Job %s] browser-session action: %s", job.ID, action)
 
+	if action == CobrowseSessionActionStart && hasSealedFields(job) {
+		if hasRecoveryScope(job) {
+			return nil, fmt.Errorf("a sealed profile start does not support recovery scope yet")
+		}
+		return h.sealedStart(mgr, job)
+	}
 	if action == "job_status" || action == "stop_by_job_id" || (action == "start" && hasRecoveryScope(job)) {
 		return h.recoverJob(action, job, mgr)
 	}
 
+	expectedSite, err := parseExpectedSite(action, job.Payload)
+	if err != nil {
+		return nil, err
+	}
+
 	switch action {
 	case "capabilities":
-		features := []string{"viewport", "egress_guard"}
+		features := []string{"viewport", "egress_guard", "cobrowse.form_schema.v1"}
 		if mgr.TargetsEnabled() {
 			features = append(features, "tabs")
 		}
-		return json.Marshal(map[string]any{"features": features})
+		features = append(features, platform.BatchFillV1, platform.SnapshotV1, platform.FindTextV1, platform.DevicePresetsV1, platform.ConsoleCaptureV1)
+		out := map[string]any{}
+		out["profile_isolation"] = platform.ProfileIsolation()
+		out["features"] = h.sealedCapabilities(ctx, out, features)
+		return json.Marshal(out)
+	case CobrowseSessionActionUnlockChallenge:
+		return h.unlockChallenge(job)
 	case CobrowseSessionActionStart:
+		if job.Payload["effect_guard"] == "standby_v1" && (!h.recoveryBound() || job.SourceQueue != fmt.Sprintf("jobs:v1:shell:org_%s:node:%s", h.recoveryOrgID, h.recoveryNodeID)) {
+			return nil, fmt.Errorf("effect guard standby requires the bound node stream")
+		}
 		return startSession(mgr, job)
+	case "arm_effect_guard":
+		if !h.recoveryBound() || job.SourceQueue != fmt.Sprintf("jobs:v1:shell:org_%s:node:%s", h.recoveryOrgID, h.recoveryNodeID) {
+			return nil, fmt.Errorf("effect guard arm requires the bound node stream")
+		}
+		if job.Payload["approval_id"] == "" {
+			return nil, fmt.Errorf("effect guard arm requires approval_id")
+		}
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("effect guard arm requires session_id")
+		}
+		sites, err := parseEffectSites(job.Payload["granted_sites"])
+		if err != nil {
+			return nil, err
+		}
+		st, err := mgr.ArmEffectGuard(id, job.Payload["approval_id"], sites)
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+	case "effect_decision":
+		if !h.recoveryBound() || job.SourceQueue != fmt.Sprintf("jobs:v1:shell:org_%s:node:%s", h.recoveryOrgID, h.recoveryNodeID) {
+			return nil, fmt.Errorf("effect decision requires the bound node stream")
+		}
+		id, effectID := job.Payload["session_id"], job.Payload["effect_id"]
+		if id == "" || effectID == "" {
+			return nil, fmt.Errorf("effect decision requires session_id and effect_id")
+		}
+		decision := job.Payload["decision"]
+		if decision != "allow" && decision != "deny" {
+			return nil, fmt.Errorf("effect decision must be allow or deny")
+		}
+		if err := mgr.ServerDecideEffect(id, effectID, decision == "allow"); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]string{"session_id": id, "effect_id": effectID, "decision": decision})
+	case CobrowseSessionActionResult:
+		id, actionID := job.Payload["session_id"], job.Payload["action_id"]
+		if id == "" || actionID == "" {
+			return nil, fmt.Errorf("action_result requires session_id and action_id")
+		}
+		result, actionErr, found, pending, err := mgr.ActionResult(id, actionID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return json.Marshal(map[string]any{"found": false, "reason": "missing_or_evicted"})
+		}
+		if pending {
+			return json.Marshal(map[string]any{"found": true, "pending": true})
+		}
+		if actionErr != nil {
+			return json.Marshal(map[string]any{"found": true, "error": actionErr.Error()})
+		}
+		return json.Marshal(map[string]any{"found": true, "result": json.RawMessage(result)})
 
 	case CobrowseSessionActionStatus:
 		// With a session_id, report that one session. Without, list every session --
@@ -247,10 +385,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		st, ok := mgr.SessionStatus(id)
 		if !ok {
 			if e, ended := mgr.EndedSession(id); ended {
-				return json.Marshal(map[string]any{
-					"id": id, "state": "ended", "ended_reason": e.Reason,
-					"detail": e.Detail, "ended_at": e.At,
-				})
+				return endedStatusResult(id, e)
 			}
 			return nil, fmt.Errorf("no such browser session: %q", id)
 		}
@@ -292,6 +427,82 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		case <-deadline:
 		}
 		return out, nil
+
+	case CobrowseSessionActionFormSchema:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("form_schema requires a 'session_id' field")
+		}
+		schema, err := mgr.FormSchema(id)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(schema)
+
+	case CobrowseSessionActionConsoleRead:
+		id, since, limit, err := parseConsoleRead(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		page, err := mgr.ConsoleRead(id, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(page)
+
+	case CobrowseSessionActionSnapshot:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("snapshot requires a 'session_id' field")
+		}
+		if job.Payload["frame"] != "" {
+			return nil, fmt.Errorf("frame is not supported for snapshot")
+		}
+		snapshot, err := mgr.Snapshot(id)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(snapshot)
+
+	case CobrowseSessionActionFindText:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("find_text requires a 'session_id' field")
+		}
+		if job.Payload["frame"] != "" {
+			return nil, fmt.Errorf("frame is not supported for find_text")
+		}
+		exact := job.Payload["exact"]
+		if exact != "" && exact != "true" && exact != "false" {
+			return nil, fmt.Errorf("find_text 'exact' must be true or false")
+		}
+		found, err := mgr.FindText(id, job.Payload["text"], exact == "true")
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(found)
+
+	case CobrowseSessionActionSetThrottle:
+		id, preset := job.Payload["session_id"], job.Payload["preset"]
+		if id == "" || preset == "" {
+			return nil, fmt.Errorf("set_throttle requires session_id and preset")
+		}
+		st, err := mgr.SetThrottle(id, preset)
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+
+	case CobrowseSessionActionNetworkRead:
+		id, since, limit, err := parseNetworkRead(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		page, err := mgr.NetworkRead(id, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(page)
 
 	case CobrowseSessionActionListDownloads:
 		id := job.Payload["session_id"]
@@ -340,6 +551,10 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		st.OpenTargets = 0
 		return decorateTargetResult(out, st)
 
+	case CobrowseSessionActionLockProfiles:
+		res := mgr.LockProfiles()
+		return json.Marshal(map[string]any{"stopped": res.Locked, "failed": res.Failed})
+
 	case CobrowseSessionActionReset:
 		name := job.Payload["profile"]
 		if name == "" {
@@ -384,21 +599,44 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		return sessionStatusResult(st)
 
+	case CobrowseSessionActionSetDevice:
+		id := job.Payload["session_id"]
+		if id == "" {
+			return nil, fmt.Errorf("set_device requires a 'session_id' field")
+		}
+		st, err := mgr.SetDevice(id, job.Payload["target_id"], job.Payload["device"])
+		if err != nil {
+			return nil, err
+		}
+		return sessionStatusResult(st)
+
 	case CobrowseSessionActionScreenshot:
 		id := job.Payload["session_id"]
 		if id == "" {
 			return nil, fmt.Errorf("screenshot requires a 'session_id' field")
 		}
+		fullPage := false
+		switch job.Payload["full_page"] {
+		case "", "false":
+		case "true":
+			fullPage = true
+		default:
+			return nil, fmt.Errorf("screenshot 'full_page' must be true or false")
+		}
 		var img string
 		var st platform.CobrowseSessionStatus
 		var page platform.CobrowseTarget
 		var err error
-		if !mgr.SessionTargetsEnabled(id) && job.Payload["target_id"] == "" {
+		if !fullPage && !mgr.SessionTargetsEnabled(id) && job.Payload["target_id"] == "" {
 			// Preserve main's single-connection screenshot and status read for
 			// legacy sessions; tracked reads also carry the selected page.
 			img, st, err = mgr.ScreenshotStatus(id)
 		} else {
-			img, page, err = mgr.ScreenshotTarget(id, job.Payload["target_id"])
+			if fullPage {
+				img, page, err = mgr.ScreenshotFullPage(id, job.Payload["target_id"])
+			} else {
+				img, page, err = mgr.ScreenshotTarget(id, job.Payload["target_id"])
+			}
 			if err == nil {
 				var ok bool
 				st, ok = mgr.SessionStatus(id)
@@ -427,11 +665,14 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		}
 		var st platform.CobrowseSessionStatus
 		if frame := job.Payload["frame"]; frame != "" {
-			_, guarded := job.Payload["expected_target_token"]
-			if hasCoords || guarded {
-				return nil, fmt.Errorf("frame click requires a selector without coordinates or a target token")
+			if hasCoords {
+				return nil, fmt.Errorf("frame click requires a selector without coordinates")
 			}
-			st, err = mgr.ClickFrame(id, frame, selector)
+			if expected, guarded := job.Payload["expected_target_token"]; guarded {
+				st, err = mgr.ClickFrameGuarded(id, frame, selector, expected)
+			} else {
+				st, err = mgr.ClickFrame(id, frame, selector)
+			}
 		} else if expected, guarded := job.Payload["expected_target_token"]; guarded {
 			st, err = mgr.ClickGuarded(id, selector, x, y, expected)
 		} else {
@@ -462,7 +703,11 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if kind == "click" && (selector == "") == !hasCoords {
 			return nil, fmt.Errorf("inspect_target requires exactly one selector or coordinate pair")
 		}
-		info, err := mgr.InspectTarget(id, platform.TargetProbe{Kind: kind, Selector: selector, X: x, Y: y})
+		frame := job.Payload["frame"]
+		if frame != "" && hasCoords {
+			return nil, fmt.Errorf("inspect_target with a frame requires a selector without coordinates")
+		}
+		info, err := mgr.InspectTarget(id, platform.TargetProbe{Kind: kind, Selector: selector, X: x, Y: y, Frame: frame})
 		if err != nil {
 			return nil, err
 		}
@@ -474,11 +719,24 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 			return nil, err
 		}
 		opts.Frame = job.Payload["frame"]
+		opts.ExpectedSite = expectedSite
 		st, err := mgr.TypeWith(id, text, opts)
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
 		return sessionStatusResult(st)
+
+	case CobrowseSessionActionFill:
+		id, fields, opts, err := parseFillAction(job.Payload)
+		if err != nil {
+			return nil, err
+		}
+		opts.Budget = fillBudget(ctx, job.Payload)
+		res, err := mgr.Fill(id, fields, opts)
+		if err != nil {
+			return nil, err
+		}
+		return fillResult(res)
 
 	case CobrowseSessionActionSelect:
 		id, selector := job.Payload["session_id"], job.Payload["selector"]
@@ -486,7 +744,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if id == "" || selector == "" || (value == "" && label == "") || (value != "" && label != "") {
 			return nil, fmt.Errorf("select requires session_id, selector, and exactly one of value or label")
 		}
-		selected, err := mgr.SelectFrame(id, job.Payload["frame"], selector, value, label)
+		selected, err := mgr.SelectOnSite(id, job.Payload["frame"], selector, value, label, expectedSite)
 		if err != nil {
 			return nil, err
 		}
@@ -497,7 +755,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if err != nil {
 			return nil, err
 		}
-		st, err := mgr.KeyWith(id, key, modifiers)
+		st, err := mgr.KeyOnSite(id, key, modifiers, expectedSite)
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
@@ -523,7 +781,7 @@ func (h *CobrowseSessionHandler) execute(ctx JobContext, job *nexus.Job, mgr *pl
 		if job.Payload["selector"] == "" && !hasCoords {
 			return nil, fmt.Errorf("scroll requires selector or both x and y")
 		}
-		st, err := mgr.Scroll(id, job.Payload["selector"], x, y, dx, dy)
+		st, err := mgr.ScrollOnSite(id, job.Payload["selector"], x, y, dx, dy, expectedSite)
 		if err != nil {
 			return actionFailureResult(err, job.Payload["report_partial"] == "true")
 		}
@@ -726,6 +984,27 @@ func parseExtractMaxChars(payload map[string]string) (int, error) {
 	return n, nil
 }
 
+// parseNetworkRead validates a network_read payload: session_id, and the
+// optional since_seq and limit.
+func parseNetworkRead(payload map[string]string) (string, uint64, int, error) {
+	id, since, limit := payload["session_id"], uint64(0), platform.DefaultNetworkReadLimit
+	if id == "" {
+		return "", 0, 0, fmt.Errorf("network_read requires a 'session_id' field")
+	}
+	var err error
+	if raw := payload["since_seq"]; raw != "" {
+		if since, err = strconv.ParseUint(raw, 10, 64); err != nil {
+			return "", 0, 0, fmt.Errorf("network_read 'since_seq' must be a non-negative integer")
+		}
+	}
+	if raw := payload["limit"]; raw != "" {
+		if limit, err = strconv.Atoi(raw); err != nil || limit < 1 {
+			return "", 0, 0, fmt.Errorf("network_read 'limit' must be a positive integer")
+		}
+	}
+	return id, since, limit, nil
+}
+
 // parseAttrNames splits the extract action's optional "attrs" field (a
 // comma-separated attribute name list, e.g. "href,id") into a slice, trimming
 // whitespace and dropping empty entries. An empty/absent field yields no
@@ -760,6 +1039,7 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 		return nil, err
 	}
 	var effectSites map[string]struct{}
+	effectStandby := false
 	switch job.Payload["effect_guard"] {
 	case "":
 		if job.Payload["granted_sites"] != "" {
@@ -770,10 +1050,22 @@ func startSession(mgr *platform.CobrowseSessionManager, job *nexus.Job) ([]byte,
 		if err != nil {
 			return nil, err
 		}
+	case "standby_v1":
+		if job.Payload["granted_sites"] != "" {
+			return nil, fmt.Errorf("standby cannot carry granted_sites")
+		}
+		effectStandby = true
 	default:
 		return nil, fmt.Errorf("unsupported effect_guard mode")
 	}
 	start := func(profile platform.SessionProfile) (platform.CobrowseSessionStatus, error) {
+		if effectStandby {
+			w, h := 0, 0
+			if hasViewport {
+				w, h = width, height
+			}
+			return mgr.StartSessionWithEffectStandby(job.Payload["url"], profile, job.Payload["download"] == "deny", w, h)
+		}
 		if job.Payload["download"] == "deny" {
 			w, h := 0, 0
 			if hasViewport {
@@ -981,6 +1273,25 @@ func sessionListResult(list []platform.CobrowseSessionStatus) ([]byte, error) {
 	return json.Marshal(map[string]any{"sessions": sessions, "host": platform.CobrowseHostInfo()})
 }
 
+// parseConsoleRead validates a console_read payload: session_id and the optional
+// since_seq and limit. The node returns platform.MaxConsoleEntries at most.
+func parseConsoleRead(payload map[string]string) (id string, since uint64, limit int, err error) {
+	if id = payload["session_id"]; id == "" {
+		return "", 0, 0, fmt.Errorf("console_read requires a 'session_id' field")
+	}
+	if raw := payload["since_seq"]; raw != "" {
+		if since, err = strconv.ParseUint(raw, 10, 64); err != nil {
+			return "", 0, 0, fmt.Errorf("console_read 'since_seq' must be a non-negative integer")
+		}
+	}
+	if raw := payload["limit"]; raw != "" {
+		if limit, err = strconv.Atoi(raw); err != nil || limit <= 0 {
+			return "", 0, 0, fmt.Errorf("console_read 'limit' must be a positive integer")
+		}
+	}
+	return id, since, limit, nil
+}
+
 // parseTypeAction validates a type payload: session_id, text, and the optional
 // selector and clear (citadel-cli#1730). Empty text is allowed only with clear.
 // Refusals name the field, never its value.
@@ -1006,6 +1317,29 @@ func parseTypeAction(payload map[string]string) (string, string, platform.TypeOp
 		return "", "", opts, fmt.Errorf("type requires a 'text' field (empty text is allowed only with clear)")
 	}
 	return id, text, opts, nil
+}
+
+// parseExpectedSite reads the optional expected_site of type, select, key and
+// scroll. A present value must be a site key. The other actions that put input
+// or files into the page have their own fence or none, so they refuse the field
+// instead of running unfenced for a caller that asked for one. An action that
+// sends the page no input (status, set_viewport) ignores it.
+func parseExpectedSite(action string, payload map[string]string) (string, error) {
+	site, present := payload["expected_site"]
+	if !present {
+		return "", nil
+	}
+	switch action {
+	case CobrowseSessionActionType, CobrowseSessionActionSelect, CobrowseSessionActionKey, CobrowseSessionActionScroll:
+	case CobrowseSessionActionClick, CobrowseSessionActionFill, CobrowseSessionActionNavigate, CobrowseSessionActionSetFileInput:
+		return "", fmt.Errorf("expected_site is not supported for %s", action)
+	default:
+		return "", nil
+	}
+	if !browserurl.ValidExpectedSite(site) {
+		return "", platform.ErrExpectedSiteInvalid
+	}
+	return site, nil
 }
 
 // parseKeyAction validates a key payload: session_id, key, and the optional

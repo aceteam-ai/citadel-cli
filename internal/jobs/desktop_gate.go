@@ -60,6 +60,8 @@ func DesktopGateReason(g DesktopGate, presentedPasscode string) string {
 // {"reason","message"} shape for every passcode-gated surface.
 func DesktopRefusal(reason string) *ShellRefusal {
 	switch reason {
+	case ReasonPasscodeNotSet:
+		return &ShellRefusal{Reason: reason, Message: "a node passcode must be configured before this job can run"}
 	case ReasonPasscodeUnavailable:
 		return &ShellRefusal{Reason: reason, Message: msgPasscodeUnavailable}
 	case ReasonPasscodeThrottled:

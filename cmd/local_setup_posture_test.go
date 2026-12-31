@@ -124,7 +124,7 @@ func TestSetupEnrollWritesTheCoBrowseOnlyPosture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := config.Permissions{CobrowsePublicOnly: true, SetupPosture: config.SetupPostureCobrowseOnly}
+	want := config.Permissions{Browser: true, CobrowsePublicOnly: true, SetupPosture: config.SetupPostureCobrowseOnly}
 	if *p != want {
 		t.Fatalf("posture: got %+v, want every surface off and public-only on", *p)
 	}
@@ -132,7 +132,7 @@ func TestSetupEnrollWritesTheCoBrowseOnlyPosture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range []string{"console: false", "desktop: false", "files: false", "services: false", "ssh: false", "provision: false", "shell: false", "cobrowse_public_only: true", "setup_posture: cobrowse_only"} {
+	for _, line := range []string{"browser: true", "console: false", "desktop: false", "files: false", "services: false", "ssh: false", "provision: false", "shell: false", "cobrowse_public_only: true", "setup_posture: cobrowse_only"} {
 		if !bytes.Contains(raw, []byte(line)) {
 			t.Errorf("the permissions file must say %q explicitly:\n%s", line, raw)
 		}
@@ -490,7 +490,7 @@ func TestSetNodeSurfaceRefusesADamagedFile(t *testing.T) {
 func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 	rt := newLocalCobrowseRuntime(localCobrowseOptions{ownerDir: func() string { return t.TempDir() }, browser: newCmdFakeBrowser(), policy: allowAllURLs})
 	defer rt.close()
-	names := []string{"local_permission_set", "local_files_enable", "local_shell_enable", "local_node_permissions", "local_disconnect", "local_worker_start", "local_passcode_set", "local_node_passcode", "local_set_passcode"}
+	names := []string{"local_permission_set", "local_files_enable", "local_shell_enable", "local_node_permissions", "local_disconnect", "local_worker_start", "local_passcode_set", "local_node_passcode", "local_set_passcode", "local_update_enable", "local_reveal", "local_connect_replace", "local_share_compute", "local_compute_enable"}
 	var lines []string
 	for i, n := range names {
 		lines = append(lines, `{"jsonrpc":"2.0","id":`+jsonString2(i+1)+`,"method":"tools/call","params":{"name":"`+n+`","arguments":{"surface":"shell","enabled":true}}}`)
@@ -504,7 +504,7 @@ func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 	}
 
 	allowed := map[string][]string{
-		"setNodeSurface(":              {"local_setup_posture.go", "permission.go"},
+		"setNodeSurface(":              {"local_setup_posture.go", "permission.go", "permission_browser.go"},
 		"setNodePasscode(":             {"local_setup_posture.go", "passcode.go"},
 		"setShellPermission(":          {"permission.go"},
 		"setHarnessPermission(":        {"permission_harness.go"},
@@ -514,8 +514,12 @@ func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 		"setupPostureQuarantine":       {"local_setup.go", "local_setup_posture.go"},
 		"savePermissionsChecked(":      {"node_permissions.go"},
 		"newNodePermissionHooks(":      {"local_setup.go", "local_setup_posture.go"},
-		"viewerNodePermissions(":       {"local.go", "local_setup_posture.go", "mcp.go"},
+		"viewerNodePermissions(":       {"local.go", "local_serve.go", "local_setup_posture.go", "mcp.go"},
 		"disconnectThisPC(":            {"local_disconnect.go", "local_setup.go"},
+		"revealForSetup(":              {"local_setup.go", "local_setup_reveal.go"},
+		"platform.RevealPath":          {"local_setup.go"},
+		"updates.turnOn":               {"local_setup.go"},
+		"setupConnect(":                {"local_setup.go"},
 		"startSetupWorker(":            {"local_setup.go", "local_setup_worker.go"},
 		"writeSetupPosture":            {"appliance.go", "local_setup.go", "local_setup_posture.go"},
 	}
@@ -545,7 +549,7 @@ func TestNodePermissionGrantHasNoMCPPath(t *testing.T) {
 		}
 	}
 	// The viewer hook is passed only as the viewer's option, never to a tool.
-	for _, name := range []string{"mcp.go", "local.go"} {
+	for _, name := range []string{"mcp.go", "local.go", "local_serve.go"} {
 		src, _ := os.ReadFile(name)
 		for _, line := range strings.Split(string(src), "\n") {
 			if strings.Contains(line, "viewerNodePermissions(") && !strings.Contains(line, "nodePermissions: viewerNodePermissions()") {
@@ -789,6 +793,17 @@ func TestStartSetupWorker(t *testing.T) {
 		calls = nil
 		if _, err := startSetupWorker(recordWorker(&calls, "windows", c.offered, c.posture, nil, nil, nil)); err == nil || len(calls) != 0 {
 			t.Fatalf("offered=%v posture=%v: %v %v", c.offered, c.posture, err, calls)
+		}
+	}
+	for _, c := range []struct {
+		err  error
+		copy string
+	}{{errMachineServiceRuns, workerMachineServiceCopy}, {boom, workerServiceUnknownCopy}} {
+		calls = nil
+		d := recordWorker(&calls, "windows", true, true, nil, nil, nil)
+		d.noMachineSvc = func() error { return c.err }
+		if _, err := startSetupWorker(d); err == nil || err.Error() != c.copy || len(calls) != 0 {
+			t.Fatalf("administrator service %v: %v %v", c.err, err, calls)
 		}
 	}
 	cases := []struct {

@@ -138,6 +138,13 @@ func composeEnvForServiceValues(serviceName string, svc Service, storeCfg svcpor
 	// aceteam-ai/citadel-cli#1269: GPU-aware tei image tag / CPU thread opt-in.
 	// No-op for every non-tei service.
 	env = append(env, teiComposeEnvEntries(serviceName, svc.Threads)...)
+	// aceteam-ai/citadel-cli#2171: the manifest memory cap for the llama-server
+	// engines (explicit empty entry otherwise). A refused value starts uncapped
+	// here, logged; the strict start paths refuse it instead.
+	env, mlErr := svcports.MemoryLimitComposeEnv(env, serviceName, svc.MemoryLimit)
+	if mlErr != nil {
+		Log("memory_limit: %s: %v; starting without a memory cap", serviceName, mlErr)
+	}
 	// aceteam-ai/citadel-cli#2203: the manifest's model_store mount for
 	// llamacpp/bonsai (explicit empty entries otherwise), BEFORE the extra-args
 	// entry so that stays the final one. A refused store degrades to the default

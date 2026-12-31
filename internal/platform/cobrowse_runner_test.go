@@ -310,6 +310,7 @@ func TestBuildChromeArgs_ProxyAndQuiet(t *testing.T) {
 		"--webrtc-ip-handling-policy=disable_non_proxied_udp",
 		"--disable-extensions",
 		"--disable-quic",
+		"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
 		"--disable-background-networking",
 		"--disable-component-update",
 	} {

@@ -78,6 +78,8 @@ type pveMock struct {
 	cloneTaskRunningPolls int
 	// cloneTaskPollFailures makes this many clone task polls fail.
 	cloneTaskPollFailures int
+	// deleteTaskNeverEnds keeps every delete task reporting "running".
+	deleteTaskNeverEnds bool
 
 	// Guest identity served by GET .../config for lifecycle guard tests.
 	guestTags        string
@@ -148,6 +150,10 @@ func (m *pveMock) handler(w http.ResponseWriter, r *http.Request) {
 				w.Write([]byte(`{"data":{"status":"running"}}`))
 				return
 			}
+		}
+		if m.deleteTaskNeverEnds && strings.Contains(path, "qmdestroy") {
+			w.Write([]byte(`{"data":{"status":"running"}}`))
+			return
 		}
 		if m.failCloneTask && strings.Contains(path, "qmclone") {
 			w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"ERROR"}}`))
@@ -719,6 +725,29 @@ func TestResumeRunningGuestIsNoop(t *testing.T) {
 	}
 }
 
+func TestResumeUnexpectedStateIsTerminalRefusal(t *testing.T) {
+	// A guest in a state resume has no branch for must be refused with
+	// ErrRefused, which the handler fails terminally, rather than a plain error
+	// that is retried until the job lands in the DLQ. Nothing may be mutated.
+	for _, tc := range []struct{ status, qmp string }{
+		{status: "running", qmp: "inmigrate"},
+		{status: "running", qmp: "prelaunch"},
+		{status: "unknown"},
+	} {
+		t.Run(tc.status+"/"+tc.qmp, func(t *testing.T) {
+			mock := &pveMock{t: t, status: tc.status, qmpStatus: tc.qmp}
+			p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+			err := p.Resume(context.Background(), lifecycleRef(105))
+			if !errors.Is(err, ErrRefused) {
+				t.Fatalf("expected an ErrRefused refusal, got %v", err)
+			}
+			if mock.mutated() {
+				t.Errorf("a refused resume must not mutate the guest, calls: %v", mock.mutations)
+			}
+		})
+	}
+}
+
 func TestSuspendWaitsForTaskBeforeReturning(t *testing.T) {
 	// status/current keeps reporting the pre-suspend state until the suspend
 	// task's status GET has been served; a read-back after Suspend returns must
@@ -971,6 +1000,32 @@ func TestSnapshotDiscardsCloneOnTemplateFailure(t *testing.T) {
 	}
 	if !errors.Is(err, ErrVerification) {
 		t.Errorf("expected a terminal verification error, got %v", err)
+	}
+	assertCloneDiscarded(t, mock)
+}
+
+func TestSnapshotDiscardIsBounded(t *testing.T) {
+	// The discard after a failed template step runs on a detached context, so a
+	// cancelled job still cleans up. That context must still have a deadline:
+	// a delete task that never ends must not hold the job past discardTimeout.
+	original := discardTimeout
+	discardTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { discardTimeout = original })
+
+	mock := &pveMock{t: t, status: "stopped", nextID: "106", failTemplate: true, deleteTaskNeverEnds: true}
+	p, _ := newTestProvisioner(t, mock, ProvisioningConfig{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Snapshot(context.Background(), lifecycleRef(105))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrVerification) {
+			t.Errorf("expected a terminal verification error, got %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Snapshot did not return: the clone discard has no deadline")
 	}
 	assertCloneDiscarded(t, mock)
 }

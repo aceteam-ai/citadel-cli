@@ -230,7 +230,7 @@ func TestServiceModelEnvVarAgreesWithHotswap(t *testing.T) {
 		}
 	}
 	for name := range serviceModelEnvVar {
-		if embeddedservices.IsGGUFModelEngine(name) && !strings.Contains(embeddedservices.ServiceMap[name], "${"+serviceModelEnvVar[name]) {
+		if embeddedservices.IsModelFileEngine(name) && !strings.Contains(embeddedservices.ServiceMap[name], "${"+serviceModelEnvVar[name]) {
 			t.Errorf("%s compose does not interpolate %s", name, serviceModelEnvVar[name])
 		}
 	}

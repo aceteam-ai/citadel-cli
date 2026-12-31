@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/aceteam-ai/citadel-cli/internal/localaudit"
+	"github.com/aceteam-ai/citadel-cli/internal/localcobrowse"
 )
 
 const auditSentinel = "S3ntinel-passphrase-do-not-log"
@@ -94,11 +96,11 @@ func TestLocalAuditRecordsEveryCallWithoutSecrets(t *testing.T) {
 	if agent != agentCalls || user != 1 {
 		t.Fatalf("want one record per call (%d agent, 1 user), got %d agent, %d user", agentCalls, agent, user)
 	}
-	// The four writes that ran (type, navigate, click, key) each have a
-	// pending record written before they reached the browser, and each
-	// outcome links back to it.
-	if pending != 4 {
-		t.Fatalf("want 4 pending records before writes, got %d", pending)
+	// The start's page load and the four writes that ran (type, navigate,
+	// click, key) each have a pending record written before they reached the
+	// browser, and each outcome links back to it.
+	if pending != 5 {
+		t.Fatalf("want 5 pending records before writes, got %d", pending)
 	}
 	pendingAt := map[int64]localaudit.Record{}
 	for _, r := range recs {
@@ -116,8 +118,8 @@ func TestLocalAuditRecordsEveryCallWithoutSecrets(t *testing.T) {
 			linked++
 		}
 	}
-	if linked != 4 {
-		t.Fatalf("want 4 outcomes linked to their pending records, got %d", linked)
+	if linked != 5 {
+		t.Fatalf("want 5 outcomes linked to their pending records, got %d", linked)
 	}
 	// Refused: type before approval, screenshot while the user drives, and
 	// the agent's resume (only the user hands back).
@@ -174,6 +176,50 @@ func TestLocalAuditArgumentRefusalsAreRecorded(t *testing.T) {
 	}
 	if !click || !shot {
 		t.Fatalf("argument refusals must be audited: %+v", recs)
+	}
+}
+
+// Calls refused before the owner exists (first-call argument refusals,
+// OwnerError) never reach the chained log; they go to the unchained refusal
+// log beside it (#1585).
+func TestLocalAuditRecordsPreOwnerRefusals(t *testing.T) {
+	ownerDir := t.TempDir()
+	rt := newLocalCobrowseRuntime(localCobrowseOptions{ownerDir: func() string { return ownerDir }, browser: newCmdFakeBrowser(), policy: allowAllURLs})
+	defer rt.close()
+	// First call, refused for its arguments: no owner, no chained log yet.
+	runLocalBridge(t, rt, nil, call(1, "local_cobrowse_click", nil))
+	// OwnerError: another process holds the owner lock.
+	o, err := localcobrowse.AcquireOwner(ownerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runLocalBridge(t, rt, nil, call(2, "local_cobrowse_start", nil))
+	o.Release()
+
+	dir := filepath.Join(ownerDir, localaudit.DirName)
+	b, err := os.ReadFile(filepath.Join(dir, localaudit.RefusalFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clicks, owner int
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var r localaudit.Record
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case r.IntendedAction == "click" && r.ResultingAction == "refused":
+			clicks++
+		case r.IntendedAction == "start" && r.ResultingAction == "refused":
+			owner++
+		}
+	}
+	if clicks != 1 || owner != 1 {
+		t.Fatalf("want the argument refusal and the OwnerError refusal in %s, got clicks=%d owner=%d:\n%s", localaudit.RefusalFileName, clicks, owner, b)
+	}
+	// The chained log stays empty until an owner exists.
+	if recs, _ := localaudit.Read(dir, localaudit.Filter{}); len(recs) != 0 {
+		t.Fatalf("pre-owner refusals must not enter the chain: %+v", recs)
 	}
 }
 

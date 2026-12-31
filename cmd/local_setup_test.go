@@ -57,6 +57,9 @@ type setupFixture struct {
 	quarantined int
 	disconnect  disconnectDeps
 	worker      setupWorkerDeps
+	workerView  *localviewer.SetupWorker
+	revealed    []string
+	revealErr   error
 }
 
 func newSetupFixture(t *testing.T, updates ...*setupUpdateDeps) *setupFixture {
@@ -112,6 +115,25 @@ func newSetupFixture(t *testing.T, updates ...*setupUpdateDeps) *setupFixture {
 			}
 			return check(dir)
 		},
+		reveal: &setupRevealDeps{
+			env:       func() harnessEnv { return env },
+			logDir:    func() (string, error) { return "/demo/logs", nil },
+			workspace: func() string { return "/demo/workspace" },
+			show:      func(p string) error { f.revealed = append(f.revealed, p); return f.revealErr },
+		},
+		connection: func() localviewer.SetupConnection {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !f.connected {
+				return localviewer.SetupConnection{}
+			}
+			return localviewer.SetupConnection{Registered: true, NodeName: "demo-node", OrgName: "Demo Org"}
+		},
+		workerState: func() *localviewer.SetupWorker {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.workerView
+		},
 		posture: func(dir string) error { return writeSetupPosture(dir, f.meetingDir) },
 		quarantine: func() {
 			f.mu.Lock()
@@ -166,6 +188,12 @@ func newSetupFixture(t *testing.T, updates ...*setupUpdateDeps) *setupFixture {
 		releaseNetwork:  func() error { return nothing },
 		enableAutostart: func() error { return nothing },
 		start:           func(context.Context) error { return nothing },
+		stop:            func() error { return nothing },
+		state: func() *localviewer.SetupWorker {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.workerView
+		},
 	}
 	// The default enrollment never touches the network: it reports a code
 	// and waits to be canceled.
@@ -234,6 +262,8 @@ func TestSetupRoutesAreGuarded(t *testing.T) {
 	}
 	codex := filepath.Join(f.home, ".codex", "config.toml")
 	body := `{"confirm":true,"path":` + jsonString(codex) + `}`
+	replace := `{"confirm":true,"replace":true,"path":` + jsonString(codex) + `,"confirm_replace":` + jsonString(codex) + `}`
+	show := `{"confirm":true,"target":"workspace"}`
 	with := func(k, v string) map[string]string {
 		h := f.good()
 		if v == "" {
@@ -281,6 +311,30 @@ func TestSetupRoutesAreGuarded(t *testing.T) {
 		{"passcode cross-site", "POST", "/api/node-passcode", `{"confirm":true,"passcode":"2468"}`, with("Sec-Fetch-Site", "cross-site"), true},
 		{"worker start with foreign origin", "POST", "/api/setup/worker/start", `{"confirm":true}`, with("Origin", "http://attacker.test"), true},
 		{"worker start without bearer", "POST", "/api/setup/worker/start", `{"confirm":true}`, with("X-Citadel-CSRF", ""), true},
+		// Pause and Resume (#2137).
+		{"worker pause without cookie", "POST", "/api/setup/worker/pause", `{"confirm":true}`, f.good(), false},
+		{"worker pause without bearer", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("X-Citadel-CSRF", ""), true},
+		{"worker pause with foreign origin", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("Origin", "http://attacker.test"), true},
+		{"worker pause without origin", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("Origin", ""), true},
+		{"worker pause cross-site", "POST", "/api/setup/worker/pause", `{"confirm":true}`, with("Sec-Fetch-Site", "cross-site"), true},
+		{"worker resume without cookie", "POST", "/api/setup/worker/resume", `{"confirm":true}`, f.good(), false},
+		{"worker resume without bearer", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("X-Citadel-CSRF", ""), true},
+		{"worker resume with foreign origin", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("Origin", "http://attacker.test"), true},
+		{"worker resume without origin", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("Origin", ""), true},
+		{"worker resume cross-site", "POST", "/api/setup/worker/resume", `{"confirm":true}`, with("Sec-Fetch-Site", "cross-site"), true},
+		// Small actions (#2140 S2).
+		{"replace without bearer", "POST", "/api/setup/connect/codex", replace, with("X-Citadel-CSRF", ""), true},
+		{"replace cross-site", "POST", "/api/setup/connect/codex", replace, with("Sec-Fetch-Site", "cross-site"), true},
+		{"update enable without cookie", "POST", "/api/setup/update/enable", `{"confirm":true}`, f.good(), false},
+		{"update enable without bearer", "POST", "/api/setup/update/enable", `{"confirm":true}`, with("X-Citadel-CSRF", ""), true},
+		{"update enable with foreign origin", "POST", "/api/setup/update/enable", `{"confirm":true}`, with("Origin", "http://attacker.test"), true},
+		{"update enable without origin", "POST", "/api/setup/update/enable", `{"confirm":true}`, with("Origin", ""), true},
+		{"update enable cross-site", "POST", "/api/setup/update/enable", `{"confirm":true}`, with("Sec-Fetch-Site", "cross-site"), true},
+		{"reveal without cookie", "POST", "/api/setup/reveal", show, f.good(), false},
+		{"reveal without bearer", "POST", "/api/setup/reveal", show, with("X-Citadel-CSRF", ""), true},
+		{"reveal with foreign origin", "POST", "/api/setup/reveal", show, with("Origin", "http://attacker.test"), true},
+		{"reveal without origin", "POST", "/api/setup/reveal", show, with("Origin", ""), true},
+		{"reveal cross-site", "POST", "/api/setup/reveal", show, with("Sec-Fetch-Site", "cross-site"), true},
 		{"disconnect without cookie", "POST", "/api/setup/disconnect", `{"confirm":true}`, f.good(), false},
 		{"disconnect cross-site", "POST", "/api/setup/disconnect", `{"confirm":true}`, with("Sec-Fetch-Site", "cross-site"), true},
 		{"disconnect without origin", "POST", "/api/setup/disconnect", `{"confirm":true}`, with("Origin", ""), true},
@@ -307,6 +361,9 @@ func TestSetupRoutesAreGuarded(t *testing.T) {
 	}
 	if _, err := os.Stat(codex); err == nil {
 		t.Fatal("a refused request wrote the config")
+	}
+	if len(f.revealed) != 0 {
+		t.Fatalf("a refused request opened %v", f.revealed)
 	}
 	if n := f.runCount(); n != 0 {
 		t.Fatalf("a refused request started %d enrollment(s)", n)
@@ -724,7 +781,7 @@ func TestSetupPollDoesNotProbeOwnerOrAudit(t *testing.T) {
 		checks, _ := collectLocalDoctor(dd)
 		out := make([]localviewer.SetupCheck, len(checks))
 		for i, c := range checks {
-			out[i] = localviewer.SetupCheck(c)
+			out[i] = setupCheck(c)
 		}
 		return out
 	})

@@ -177,6 +177,16 @@ func TestIsReleaseVersion(t *testing.T) {
 		{"", false},
 		{"  ", false},
 		{"garbage", false},
+		// Local build labels from build.sh/build.ps1 are dev builds.
+		{"v2.250.0-gabc1234", false},
+		{"v2.250.0-gabc1234-dirty", false},
+		{"v2.200.0-5-gabc1234", false},
+		{"v2.200.0-5-gabc1234-dirty", false},
+		{"v2.200.0-dirty", false},
+		// Ordinary prereleases are not build labels.
+		{"v2.250.0-rc1", true},
+		{"v2.250.0-beta.2", true},
+		{"v2.250.0-gamma", true},
 	}
 	for _, tt := range tests {
 		if got := IsReleaseVersion(tt.in); got != tt.want {
@@ -202,6 +212,7 @@ func TestShouldAutoInstall(t *testing.T) {
 		{"real release, not opted out, installs", "v2.45.0", false, "", true},
 		{"dev never auto-installs", "dev", false, "", false},
 		{"empty version never auto-installs", "", false, "", false},
+		{"local build label never auto-installs", "v2.250.0-gabc1234", false, "", false},
 		{"env opt-out suppresses install", "v2.45.0", false, "1", false},
 		{"env opt-out (true) suppresses install", "v2.45.0", false, "true", false},
 		{"env opt-out (yes) suppresses install", "v2.45.0", false, "yes", false},

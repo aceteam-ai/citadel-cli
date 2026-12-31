@@ -497,6 +497,7 @@ func TestModelStoreMountRendersTheOldMountWhenUnset(t *testing.T) {
 		{"llamacpp.yml", "llamacpp", "llamacpp", EnvLlamacppModelStore, EnvLlamacppModelStoreMode},
 		{"llamacpp.darwin.yml", "llamacpp", "llamacpp", EnvLlamacppModelStore, EnvLlamacppModelStoreMode},
 		{"bonsai.yml", "bonsai", "bonsai", EnvBonsaiModelStore, EnvBonsaiModelStoreMode},
+		{"llamampere.yml", "llamampere", "llamacpp", EnvLlamAmpereModelStore, EnvLlamAmpereModelStoreMode},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
 			vols := composeVolumes(t, tc.file, tc.service)

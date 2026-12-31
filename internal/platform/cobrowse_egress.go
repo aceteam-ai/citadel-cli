@@ -107,6 +107,12 @@ var startSessionPublicEffectProxy = func(onRefused func(scheme, host string)) (*
 	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused, HoldTraffic: true})
 }
 
+// A standby session runs without interception until it is armed, so its proxy
+// starts open and adds no address policy the node did not ask for.
+var startSessionStandbyProxy = func(onRefused func(scheme, host string)) (*browserurl.EgressGuard, error) {
+	return browserurl.StartEgressGuardWithOptions(browserurl.EgressGuardOptions{OnRefused: onRefused, AllowAllAddresses: true})
+}
+
 // egressAuditMaxHosts bounds the distinct destinations one session logs, so a
 // page cannot flood the log by requesting many hosts.
 const egressAuditMaxHosts = 32
@@ -242,6 +248,8 @@ func startEgressForLaunch(id string, lo *LaunchOptions, effect, publicOnly bool)
 		if publicOnly {
 			start = startSessionPublicEffectProxy
 		}
+	} else if !publicOnly {
+		start = startSessionStandbyProxy
 	}
 	g, err := start(newEgressAudit(id).refused)
 	if err != nil {

@@ -86,6 +86,12 @@ func (g *gdiCapturer) Init() error {
 }
 
 func (g *gdiCapturer) Capture() (*CaptureResult, error) {
+	return g.CaptureInto(nil)
+}
+
+// CaptureInto captures into buf when it is large enough, so the VNC frame
+// loop can reuse its buffers instead of allocating one per frame.
+func (g *gdiCapturer) CaptureInto(buf []byte) (*CaptureResult, error) {
 	if g.width == 0 || g.height == 0 {
 		if err := g.Init(); err != nil {
 			return nil, err
@@ -143,8 +149,13 @@ func (g *gdiCapturer) Capture() (*CaptureResult, error) {
 		Compression: biRGB,
 	}
 
-	// Allocate pixel buffer
-	pixels := make([]byte, g.width*g.height*4)
+	// Reuse the caller's buffer when it fits, else allocate.
+	size := g.width * g.height * 4
+	pixels := buf
+	if cap(pixels) < size {
+		pixels = make([]byte, size)
+	}
+	pixels = pixels[:size]
 
 	ret, _, _ = procGetDIBits.Call(
 		hdcMem,

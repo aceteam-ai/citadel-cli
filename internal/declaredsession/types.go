@@ -83,6 +83,8 @@ type Declaration struct {
 	// pinned flake a host-mode session materializes them from. It is optional:
 	// a declaration without it keeps its previous revision bytes and no check.
 	Toolchain *toolchain.Manifest `yaml:"toolchain,omitempty" json:"toolchain,omitempty"`
+	// Class is the optional lane class the control plane counts for placement.
+	Class string `yaml:"class,omitempty" json:"class,omitempty"`
 	// Revision binds one normalized declaration, not unrelated YAML edits.
 	Revision string `yaml:"-" json:"-"`
 }
@@ -150,6 +152,10 @@ type State struct {
 	Guarantee           string          `json:"guarantee"`
 	ResolvedExecutable  string          `json:"resolved_executable,omitempty"`
 	EnvironmentHash     string          `json:"environment_hash,omitempty"`
+	// ResumeID is the harness conversation id the current child runs under
+	// (#1715); ResumeStatus says whether this spawn resumed it or could not.
+	ResumeID     string `json:"resume_id,omitempty"`
+	ResumeStatus string `json:"resume_status,omitempty"`
 }
 
 type StopMarker struct {

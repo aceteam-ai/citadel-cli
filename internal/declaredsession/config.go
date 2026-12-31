@@ -125,13 +125,13 @@ func mappingKeys(node *yaml.Node, allowed ...string) bool {
 }
 
 func declarationNode(node *yaml.Node) bool {
-	if !mappingKeys(node, "name", "harness", "mode", "command", "command_restart", "cwd", "path_prepend", "env", "env_file", "restart", "attach", "scrollback_bytes", "log", "aceteam", "enabled", "runtime", "credentials", "toolchain") {
+	if !mappingKeys(node, "name", "harness", "mode", "command", "command_restart", "cwd", "path_prepend", "env", "env_file", "restart", "attach", "scrollback_bytes", "log", "aceteam", "enabled", "runtime", "credentials", "toolchain", "class") {
 		return false
 	}
 	for i := 0; i < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
 		switch key {
-		case "name", "harness", "mode", "cwd", "env_file":
+		case "name", "harness", "mode", "cwd", "env_file", "class":
 			if !scalar(value, "!!str") {
 				return false
 			}
@@ -269,7 +269,7 @@ func oneOf(value string, choices ...string) bool {
 }
 
 func ValidateDeclaration(d Declaration) error {
-	if ValidateName(d.Name) != nil || !oneOf(d.Harness, "claude-code", "codex", "ace-cli", "other") || !oneOf(d.Mode, "interactive", "headless") || !validPath(d.Cwd, false) || !validArgv(d.Command) {
+	if ValidateName(d.Name) != nil || !oneOf(d.Harness, "claude-code", "codex", "ace-cli", "other") || !oneOf(d.Mode, "interactive", "headless") || !oneOf(d.Class, "", "build", "chat", "light") || !validPath(d.Cwd, false) || !validArgv(d.Command) {
 		return ErrConfig
 	}
 	if d.CommandRestart != nil && !validArgv(d.CommandRestart) {

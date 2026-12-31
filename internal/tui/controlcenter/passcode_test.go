@@ -175,6 +175,7 @@ func TestPasscodeClearNeedsWarning(t *testing.T) {
 		{"nothing sensitive enabled", &config.Permissions{}, false},
 		{"console enabled", &config.Permissions{Console: true}, true},
 		{"desktop enabled", &config.Permissions{Desktop: true}, true},
+		{"browser enabled", &config.Permissions{Browser: true}, true},
 		{"files enabled", &config.Permissions{Files: true}, true},
 		{"shell enabled (citadel#763)", &config.Permissions{Shell: true}, true},
 		{"non-sensitive surfaces only", &config.Permissions{Services: true, SSH: true, Provision: true}, false},
@@ -264,5 +265,62 @@ func TestSaveBuiltinPermissionsPrefersSaveToggle(t *testing.T) {
 	}
 	if saved || len(toggled) != 1 || toggled[0] != "Files=true" {
 		t.Fatalf("saved=%v toggled=%v", saved, toggled)
+	}
+}
+
+// TestSaveBuiltinPermissionsAppliesLive (citadel-cli#1502): with Apply wired,
+// a saved toggle is applied in-process and the activity log reports the
+// apply result instead of a blanket "restart pending".
+func TestSaveBuiltinPermissionsAppliesLive(t *testing.T) {
+	var applied []string
+	cc := New(Config{Permissions: PermissionsCallbacks{
+		Load:       func() *config.Permissions { return config.DefaultPermissions() },
+		Save:       func(p *config.Permissions) error { return nil },
+		SaveToggle: func(name string, enabled bool) error { return nil },
+		Apply: func(name string, enabled bool) (string, error) {
+			applied = append(applied, name+"="+strconv.FormatBool(enabled))
+			if name == "Desktop" {
+				return "", errors.New("no display")
+			}
+			return "applied live", nil
+		},
+	}})
+	cc.actionsView = tview.NewTable()
+	cc.applyAsync = func(fn func()) { fn() }
+
+	if err := cc.saveBuiltinPermissions(config.DefaultPermissions(), "Console", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.saveBuiltinPermissions(config.DefaultPermissions(), "Desktop", true); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(applied, ",") != "Console=true,Desktop=true" {
+		t.Fatalf("applied = %v", applied)
+	}
+	text := cc.getActivityText()
+	if !strings.Contains(text, "Console enabled (applied live)") {
+		t.Fatalf("activity missing live apply:\n%s", text)
+	}
+	if !strings.Contains(text, "Desktop enabled (saved, not applied: no display; restart Control Center to apply)") {
+		t.Fatalf("activity missing failed apply:\n%s", text)
+	}
+	if strings.Contains(text, "restart pending") {
+		t.Fatalf("activity still says restart pending:\n%s", text)
+	}
+}
+
+// A failed save never reaches Apply.
+func TestSaveBuiltinPermissionsSkipsApplyOnSaveError(t *testing.T) {
+	called := false
+	cc := New(Config{Permissions: PermissionsCallbacks{
+		Load:       func() *config.Permissions { return config.DefaultPermissions() },
+		Save:       func(p *config.Permissions) error { return nil },
+		SaveToggle: func(name string, enabled bool) error { return errors.New("disk full") },
+		Apply:      func(name string, enabled bool) (string, error) { called = true; return "applied live", nil },
+	}})
+	cc.actionsView = tview.NewTable()
+	cc.applyAsync = func(fn func()) { fn() }
+	if err := cc.saveBuiltinPermissions(config.DefaultPermissions(), "Console", true); err == nil || called {
+		t.Fatalf("err=%v called=%v", err, called)
 	}
 }

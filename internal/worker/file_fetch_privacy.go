@@ -10,7 +10,10 @@ import (
 )
 
 func (s *RedisSource) ackDelivery(ctx context.Context, kind string, payload map[string]any, queue, messageID string) error {
-	if kind == JobTypeFileFetch || kind == JobTypeObjectPull || jobprivacy.VNCInputField(kind) != "" {
+	if kind == JobTypeCobrowseTask {
+		return s.client.AckFileFetchJob(ctx, queue, messageID)
+	}
+	if jobprivacy.IsPrivatePayload(kind) || jobprivacy.VNCInputField(kind) != "" {
 		return s.client.AckFileFetchJob(ctx, queue, messageID)
 	}
 	if kind == JobTypeLaneOperation {
@@ -65,7 +68,7 @@ func (job Job) Format(state fmt.State, verb rune) {
 		return
 	}
 	if jobprivacy.IsPrivatePayload(job.Type) {
-		_, _ = io.WriteString(state, "<"+job.Type+" job; payload omitted>")
+		_, _ = io.WriteString(state, "<credential-bearing job; payload omitted>")
 		return
 	}
 	type plain Job

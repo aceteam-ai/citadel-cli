@@ -3,7 +3,8 @@ package desktop
 import "image"
 
 // Capturer abstracts platform-specific screen capture. Implementations live
-// in capture_windows.go (DXGI / GDI) and capture_stub.go (unsupported platforms).
+// in capture_windows.go (GDI BitBlt of the primary monitor; no DXGI yet) and
+// capture_stub.go (unsupported platforms).
 type Capturer interface {
 	// Init initializes the capture backend. Must be called before Capture.
 	Init() error

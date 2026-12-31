@@ -13,9 +13,10 @@ import (
 // Docker daemon" error that reads like a broken node (issue #608). The supported
 // local-inference path on macOS is native ollama.
 var nvidiaDockerOnlyEngines = map[string]bool{
-	"vllm":     true,
-	"sglang":   true,
-	"llamacpp": true,
+	"vllm":       true,
+	"sglang":     true,
+	"llamacpp":   true,
+	"llamampere": true,
 }
 
 // skipEngineOnDarwin reports whether auto-starting the named service should be

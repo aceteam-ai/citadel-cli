@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/cobrowsestream"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 )
 
@@ -36,6 +37,23 @@ func serve(reg status.RouteRegistrar, mw func(http.HandlerFunc) http.HandlerFunc
 }
 
 func allow(next http.HandlerFunc) http.HandlerFunc { return next }
+
+func TestCobrowseStageRouteUsesCoordinatorGateOnly(t *testing.T) {
+	sink := &fakeSink{}
+	registerCobrowseStageControlRoute(sink)
+	if len(sink.plain) != 0 || len(sink.control) != 1 {
+		t.Fatalf("staging registrars: plain=%d control=%d", len(sink.plain), len(sink.control))
+	}
+	mux := http.NewServeMux()
+	sink.control[0](mux, func(http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }
+	})
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, cobrowsestream.StageFilePath, nil))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated staging status = %d", w.Code)
+	}
+}
 
 // The stubs (RegisterRoutes) must go to the plaintext listener and the real
 // handlers (RegisterControlRoutes) to the control listener; swapping them would

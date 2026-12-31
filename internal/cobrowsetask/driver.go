@@ -20,6 +20,8 @@ type Browser interface {
 	Snapshot(context.Context, string) (Snapshot, error)
 	Navigate(context.Context, string, string) error
 	Extract(context.Context, string, string) (string, error)
+	// Scroll moves the page viewport vertically by dy CSS pixels.
+	Scroll(context.Context, string, float64) error
 }
 
 type StepRequest struct {
@@ -40,6 +42,7 @@ type Input struct {
 	OutputSchema json.RawMessage `json:"output_schema"`
 	SessionID    string          `json:"session_id,omitempty"`
 	StartURL     string          `json:"start_url,omitempty"`
+	Mode         string          `json:"mode,omitempty"`
 	MaxSteps     int             `json:"max_steps,omitempty"`
 	Model        string          `json:"model,omitempty"`
 	Hint         string          `json:"hint,omitempty"`
@@ -57,6 +60,7 @@ type Response struct {
 	SessionID    string          `json:"session_id,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
 	Steps        []Step          `json:"steps"`
+	Screenshots  []string        `json:"screenshots"`
 	LastSnapshot *Snapshot       `json:"last_snapshot,omitempty"`
 	Model        string          `json:"model"`
 	Tokens       int             `json:"tokens"`
@@ -68,10 +72,11 @@ type Response struct {
 // extraction still pass through the session manager's own guards.
 func Run(ctx context.Context, input Input, browser Browser, model Model) (out Response, err error) {
 	started := time.Now()
-	out = Response{Status: "failed", Steps: []Step{}, Model: input.Model}
+	out = Response{Status: "failed", Steps: []Step{}, Screenshots: []string{}, Model: input.Model}
 	defer func() { out.WallMS = time.Since(started).Milliseconds() }()
 	if browser == nil || model == nil || strings.TrimSpace(input.Goal) == "" || len(input.Goal) > 4096 ||
-		(input.SessionID == "") == (input.StartURL == "") || input.MaxSteps < 0 || input.MaxSteps > 80 || len(input.Hint) > 2048 {
+		(input.SessionID == "") == (input.StartURL == "") || (input.Mode != "" && input.Mode != "read_only") ||
+		input.MaxSteps < 0 || input.MaxSteps > 80 || len(input.Hint) > 2048 {
 		return out, errors.New("invalid cobrowse task input")
 	}
 	schema, err := CompileResultSchema(input.OutputSchema)
@@ -166,6 +171,8 @@ func Run(ctx context.Context, input Input, browser Browser, model Model) (out Re
 			trace.Observation = cleanText(trace.Observation, 2048)
 		case "read":
 			trace.Observation = cleanText(snapshot.Text, 2048)
+		case "scroll":
+			err = browser.Scroll(ctx, out.SessionID, *action.DY)
 		}
 		if errors.Is(err, ErrNeedsHuman) {
 			out.Status, out.Reason = "needs_human", "browser requires human control"

@@ -119,6 +119,9 @@ type liveModuleOps struct {
 	// Workspace resolution must return the owning catalog source with the
 	// manifest and compose so a community source cannot borrow default trust.
 	resolveWorkspace func() (*catalog.ResolvedCatalogService, error)
+	// probeWorkspaceVolume asks the engine whether it accepts these volume
+	// options; nil means the real engine.
+	probeWorkspaceVolume workspaceVolumeProbe
 	// composeServiceRunning reports whether the given compose SERVICE is up in the
 	// given compose PROJECT (citadel#624 sub-collision 3). It is the health signal
 	// for a module that declared health_check.compose_service -- one whose real
@@ -201,12 +204,30 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 			return fmt.Errorf("workspace requires the official catalog module")
 		}
 	}
+	var workspaceStorage workspaceDisk
 	if workspace {
-		generated, err := workspaceComposeFile(composeSrc, m.Config, catalog.SelectContainerRuntime())
+		rt := catalog.SelectContainerRuntime()
+		generated, err := workspaceComposeFile(composeSrc, m.Config, rt, func(limitBytes uint64) (workspaceDisk, error) {
+			dir, err := localServiceConfigDir()
+			if err != nil {
+				return workspaceDisk{}, fmt.Errorf("resolve node config: %w", err)
+			}
+			probe := o.probeWorkspaceVolume
+			if probe == nil {
+				probe = probeWorkspaceVolume
+			}
+			workspaceStorage, err = decideWorkspaceDisk(ctx, rt, limitBytes, workspaceSeccompPath(dir), workspaceUncappedAllowed(nodePermissionsDir()), probe)
+			return workspaceStorage, err
+		})
 		if err != nil {
 			return err
 		}
 		defer os.RemoveAll(filepath.Dir(generated))
+		// Before any teardown, and so that no start path finds a workspace
+		// whose isolation this host would drop.
+		if err := rt.PreflightNetworkNone(generated); err != nil {
+			return fmt.Errorf("cannot install workspace: %w", err)
+		}
 		composeSrc = generated
 		copy := *manifest
 		copy.Requires.GPU = true
@@ -280,6 +301,11 @@ func (o *liveModuleOps) Install(ctx context.Context, m reconcile.ModuleAssignmen
 			gpuOverride := catalog.GPUDeviceOverridePath(servicesDir, manifest.Name)
 			if err := os.Remove(gpuOverride); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("remove stale workspace GPU override: %w", err)
+			}
+			if workspaceStorage.uncapped {
+				o.log("MODULE_SET: WARNING: %q runs with no disk limit by local opt-in; see 'citadel module workspace-usage'", manifest.Name)
+			} else if err := writeWorkspaceSeccompProfile(workspaceStorage.seccompProfile); err != nil {
+				return fmt.Errorf("write workspace seccomp profile: %w", err)
 			}
 		}
 
@@ -366,6 +392,9 @@ func (o *liveModuleOps) uninstallUnlocked(ctx context.Context, configDir, name s
 		return nil
 	}
 
+	if isWorkspaceName(name) {
+		nodeWorkspaceEgress.close()
+	}
 	// Compose down (stop + remove containers, keep named volumes). A missing
 	// compose file means the stack is already gone -> proceed to de-register. A
 	// real `docker compose down` failure (e.g. docker daemon down) is TRANSIENT:
@@ -442,6 +471,10 @@ func (o *liveModuleOps) Stop(ctx context.Context, name string) error {
 	// interrupted, a reboot will not resurrect the service.
 	if err := setServiceDesiredStatus(configDir, name, "stopped"); err != nil {
 		return err
+	}
+	// Cut a workspace's route first, so a failed compose down cannot keep it.
+	if isWorkspaceName(name) {
+		nodeWorkspaceEgress.close()
 	}
 	composePath := o.composePathFor(configDir, name)
 	if composePath == "" {
@@ -574,6 +607,13 @@ func (o *liveModuleOps) listCatalogInstalled(ctx context.Context) ([]reconcile.I
 		case e.HealthComposeService != "" && o.composeServiceRunning != nil:
 			if o.composeServiceRunning(composeProject, e.HealthComposeService) {
 				im.Health = reconcile.HealthRunning
+				if isWorkspaceName(e.Name) && e.Config["WORKSPACE_EGRESS"] == "public" && nodeWorkspaceEgress.owned() &&
+					(!nodeWorkspaceEgress.live() || !o.composeServiceRunning(composeProject, workspaceProxyService)) {
+					// Up but with no route: an error makes the engine start it
+					// again, and still lets a desired stop through.
+					im.Health = reconcile.HealthError
+					im.Error = "workspace egress is not running"
+				}
 			} else {
 				im.Health = reconcile.HealthStopped
 			}
@@ -658,7 +698,7 @@ func (o *liveModuleOps) recordLock(src catalog.Source, resolved *catalog.Resolve
 // and env files from the services directory. Best-effort: missing files are fine.
 func (o *liveModuleOps) removeServiceFiles(configDir, name string) {
 	servicesDir := filepath.Join(configDir, "services")
-	for _, suffix := range []string{".yml", ".gpu.yml", ".sandbox.yml", ".env"} {
+	for _, suffix := range []string{".yml", ".gpu.yml", ".sandbox.yml", ".env", workspaceSeccompSuffix} {
 		path := filepath.Join(servicesDir, name+suffix)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			o.log("MODULE_SET: could not remove %s: %v", path, err)

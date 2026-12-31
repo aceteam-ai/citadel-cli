@@ -87,3 +87,33 @@ func TestCobrowseProfilePINNeverRetained(t *testing.T) {
 		}
 	}
 }
+
+// The sealed start envelopes (citadel-cli#2595) never reach a dead-letter
+// entry or a rendering either.
+func TestCobrowseSealedEnvelopesNeverRetained(t *testing.T) {
+	const unlock = "synthetic-sealed-unlock-envelope"
+	const share = "synthetic-sealed-share-envelope"
+	_, client, raw := setupMiniredis(t)
+	ctx := context.Background()
+	job := &Job{JobID: "fixture", Type: "COBROWSE_SESSION",
+		Payload:    map[string]any{"sealed_unlock": unlock, "sealed_share": share, "action": "start"},
+		RawPayload: []byte(unlock + share), RawData: map[string]any{"payload": unlock + share}}
+	if err := client.MoveToDLQ(ctx, job, "failed: "+unlock); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := raw.XRange(ctx, "dlq:v1:integration-test", "-", "+").Result()
+	if err != nil || len(entries) != 1 {
+		t.Fatal("missing dead-letter entry")
+	}
+	for key, field := range entries[0].Values {
+		if text, ok := field.(string); ok && (strings.Contains(text, unlock) || strings.Contains(text, share)) {
+			t.Fatalf("dead-letter field %q retained an envelope", key)
+		}
+	}
+	encoded, _ := json.Marshal(*job)
+	for _, rendered := range []string{string(encoded), fmt.Sprintf("%v", *job), fmt.Sprintf("%+v", *job)} {
+		if strings.Contains(rendered, unlock) || strings.Contains(rendered, share) {
+			t.Fatalf("job rendering retained an envelope: %s", rendered)
+		}
+	}
+}

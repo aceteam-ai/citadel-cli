@@ -94,7 +94,16 @@ func parsePi(line []byte) (rawTurn, outcome) {
 	var probe struct {
 		Type string `json:"type"`
 	}
-	if json.Unmarshal(line, &probe) != nil || probe.Type != "message" {
+	if json.Unmarshal(line, &probe) != nil {
+		// pi writes every line whole, as one JSON object. A line that does not
+		// decode (malformed, or nested past the decoder's depth limit) may be a
+		// message, so it degrades the page instead of vanishing silently.
+		if len(bytes.TrimSpace(line)) == 0 {
+			return rawTurn{}, outIgnore
+		}
+		return rawTurn{}, outShape
+	}
+	if probe.Type != "message" {
 		return rawTurn{}, outIgnore
 	}
 	var e piRecord
