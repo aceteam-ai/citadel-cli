@@ -730,7 +730,16 @@ running session: it ends admitted work on both the upstream and the browser
 side, so a page that stops reading cannot stall the arm, and waits at most
 `HoldWait`. A hold that fails closes the guard for good (`AllowTraffic` is then
 a no-op) and `ArmEffectGuard` stops the session (`TestHoldTraffic*`,
-`TestArmEffectGuardFailureEndsTheSession`). A
+`TestArmEffectGuardFailureEndsTheSession`). Effect-guard sessions (standby or
+armed) start only where `externalProtocolLaunchProven` holds, which is each OS's
+`hostBlocksExternalProtocols`, set only together with a native fixture passing
+in that OS's CI (Linux today: `TestCobrowseRealBrowserExternalProtocolBlocked`,
+which also shows its handler does run without the block). Their launch sets
+`LaunchOptions.NoExternalProtocols`: `withExternalLaunchersBlocked` puts a
+refusing `xdg-open`/`xdg-email` first on the browser's PATH and
+`externalProtocolBrowser` starts the browser executable itself (snap and
+flatpak launchers refused). `defaultLaunchCobrowseProc` fails a runner that did
+not report the block. A
 proxied browser also gets `--disable-extensions`, `--disable-quic`,
 `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1` and BOTH
 WebRTC policy spellings: Chrome 156 ignores `--force-webrtc-ip-handling-policy`

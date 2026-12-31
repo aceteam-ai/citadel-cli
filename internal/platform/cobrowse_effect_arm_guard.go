@@ -33,7 +33,7 @@ func (m *CobrowseSessionManager) ArmEffectGuard(id, approvalID string, grantedSi
 	}
 	s.mu.Lock()
 	proc, proxy := s.proc, s.effectProxy
-	if !s.effectStandby || !s.downloadDeny || !s.quietLaunch ||
+	if !s.effectStandby || !s.downloadDeny || !s.quietLaunch || !s.noExternalProtocols ||
 		s.effectWatcher != nil || proc == nil || proxy == nil ||
 		(s.state != SessionRunning && s.state != SessionAttached) {
 		s.mu.Unlock()
