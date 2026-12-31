@@ -296,6 +296,9 @@ type cobrowseProc struct {
 	// Its unexpected exit closes downloadFailed; normal stop closes downloadStopped.
 	downloadFailed, downloadStopped <-chan struct{}
 	downloads                       *sessionDownloadEvents
+	// externalProtocolsBlocked is set only by a runner that launched the
+	// browser with LaunchOptions.NoExternalProtocols in force.
+	externalProtocolsBlocked bool
 	// stop kills the browser then the Xvfb (bounded waits) and is safe to call once.
 	stop func() error
 }
@@ -393,20 +396,22 @@ type cobrowseSession struct {
 	profile     string
 	startedAt   time.Time
 	// egress records the proxy mode (set once at launch, guarded by mu).
-	egress            string
-	effectStandby     bool
-	effectApprovalID  string
-	effectProxy       *browserurl.EgressGuard
-	effectWanted      bool
-	downloadDeny      bool
-	quietLaunch       bool
-	effectSites       map[string]struct{}
-	effectWatcher     *effectWatcher
-	effectGap         bool
-	effectGapReason   string
-	effectActionUntil time.Time
-	effectApproval    string
-	effectHumanUntil  time.Time
+	egress           string
+	effectStandby    bool
+	effectApprovalID string
+	effectProxy      *browserurl.EgressGuard
+	effectWanted     bool
+	downloadDeny     bool
+	quietLaunch      bool
+	// noExternalProtocols records a launch with LaunchOptions.NoExternalProtocols.
+	noExternalProtocols bool
+	effectSites         map[string]struct{}
+	effectWatcher       *effectWatcher
+	effectGap           bool
+	effectGapReason     string
+	effectActionUntil   time.Time
+	effectApproval      string
+	effectHumanUntil    time.Time
 	// workDir is where the browser profile working copy lives: profile itself
 	// for host runners, <profile>/profile for a container session. Guarded by mu;
 	// empty means profile.
@@ -1074,6 +1079,9 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	// Standby sessions may arm interception later. These launch-only flags
 	// must already be active before the first page can load.
 	lo.Quiet = lo.Quiet || s.effectStandby
+	// Linux requires the refusing launchers before an effect-guard page loads.
+	// Windows uses its separately proven headless browser launch path.
+	lo.NoExternalProtocols = lo.NoExternalProtocols || (hostBlocksExternalProtocols && (s.effectWanted || s.effectStandby))
 	// Guarded and download-deny browsers open on about:blank. The launcher
 	// arms their policies before the start URL is requested exactly once.
 	launchURL := startURL
@@ -1147,6 +1155,7 @@ func (m *CobrowseSessionManager) launch(s *cobrowseSession, startURL string) (*c
 	s.mu.Lock()
 	s.proc = proc
 	s.quietLaunch = lo.Quiet
+	s.noExternalProtocols = lo.NoExternalProtocols
 	s.state = SessionRunning
 	s.persistent = enc != nil
 	if guard != nil {
@@ -1617,6 +1626,13 @@ func defaultLaunchCobrowseProc(profileDir, startURL string, lo LaunchOptions) (*
 			_ = proc.stop()
 		}
 		return nil, errPipeRefused
+	}
+	if lo.NoExternalProtocols && !proc.externalProtocolsBlocked {
+		// Fail closed: a runner that ignored the option leaves handlers live.
+		if proc.stop != nil {
+			_ = proc.stop()
+		}
+		return nil, errExternalProtocolsNotBlocked
 	}
 	if err := configureSessionDownloadsPolicy(proc, profileDir, lo.DownloadDeny); err != nil {
 		if proc != nil && proc.stop != nil {
