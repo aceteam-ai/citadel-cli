@@ -705,6 +705,10 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
 			return
 		}
+		if s.desktopAllowed == nil || !s.desktopAllowed() {
+			http.Error(w, `{"error":"desktop permission required"}`, http.StatusForbidden)
+			return
+		}
 		// Per-node passcode gate (aceteam#6524): the desktop endpoints expose the
 		// operator's screen/input directly over the mesh, so a valid org token is
 		// not sufficient — the caller must also present the node passcode via the
@@ -719,10 +723,6 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, `{"error":"node passcode required"}`, http.StatusUnauthorized)
 				return
 			}
-		}
-		if s.desktopAllowed == nil || !s.desktopAllowed() {
-			http.Error(w, `{"error":"desktop permission required"}`, http.StatusForbidden)
-			return
 		}
 		next(w, r)
 	}

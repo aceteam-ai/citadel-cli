@@ -23,11 +23,15 @@ func TestDirectDesktopRoutesRecheckLivePermission(t *testing.T) {
 		p, err := config.LoadPermissionsStrict(dir)
 		return err == nil && p.Desktop
 	}
+	passcodeCalls := 0
 	s := NewServer(ServerConfig{
 		TokenValidator: &mockTokenValidator{validToken: "valid"},
 		OrgID:          "org", EnableDesktop: true,
-		DesktopAllowed:   allowed,
-		PasscodeVerifier: func(string) bool { return true },
+		DesktopAllowed: allowed,
+		PasscodeVerifier: func(string) bool {
+			passcodeCalls++
+			return true
+		},
 	}, nil)
 	request := func(handler http.Handler, method, path string) int {
 		req := httptest.NewRequest(method, path, nil)
@@ -39,6 +43,9 @@ func TestDirectDesktopRoutesRecheckLivePermission(t *testing.T) {
 	gate := s.requireAuth(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	if got := request(gate, http.MethodGet, "/api/screenshot"); got != http.StatusOK {
 		t.Fatalf("unexpired desktop grant: got %d", got)
+	}
+	if passcodeCalls != 1 {
+		t.Fatalf("unexpired desktop grant: passcode verifier called %d times, want 1", passcodeCalls)
 	}
 	past := time.Now().Add(-time.Second)
 	if err := p.SetSurface("desktop", true, &past); err != nil {
@@ -58,5 +65,8 @@ func TestDirectDesktopRoutesRecheckLivePermission(t *testing.T) {
 	}
 	if got := request(gate, http.MethodGet, "/api/screenshot"); got != http.StatusForbidden {
 		t.Fatalf("expiry not checked on next request: got %d", got)
+	}
+	if passcodeCalls != 1 {
+		t.Fatalf("expired desktop grant invoked passcode verifier %d times, want 1", passcodeCalls)
 	}
 }
