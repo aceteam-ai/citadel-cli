@@ -60,8 +60,20 @@ func TestSandboxFirewallFailClosed(t *testing.T) {
 	if !strings.Contains(sandboxFirewallScript(true), "delete table inet citadel_sandbox\nadd table") {
 		t.Fatal("replacement must be a single nftables transaction")
 	}
-	if !strings.Contains(sandboxFirewallUnitText("/usr/bin/citadel"), "ExecStart=/usr/bin/citadel sandbox-firewall apply") {
+	unit := sandboxFirewallUnitText("/usr/bin/citadel")
+	if !strings.Contains(unit, "ExecStart=/usr/bin/citadel sandbox-firewall apply") {
 		t.Fatal("root-owned unit must apply the firewall")
+	}
+	for _, directive := range []string{
+		"DefaultDependencies=no\n",
+		"After=local-fs.target\n",
+		"Wants=network-pre.target\n",
+		"Before=network-pre.target docker.socket docker.service\n",
+		"RequiredBy=docker.service\n",
+	} {
+		if !strings.Contains(unit, directive) {
+			t.Fatalf("firewall unit lacks boot dependency %q", directive)
+		}
 	}
 	sudoers, err := sandboxFirewallSudoersText("citadel-worker")
 	if err != nil || sudoers != "citadel-worker ALL=(root) NOPASSWD: /usr/sbin/nft list chain inet citadel_sandbox input\n" {

@@ -108,10 +108,12 @@ func applySandboxFirewall(ctx context.Context) error {
 }
 
 func sandboxFirewallUnitText(binary string) string {
-	return "[Unit]\nDescription=Citadel sandbox host-input firewall\n\n" +
+	return "[Unit]\nDescription=Citadel sandbox host-input firewall\n" +
+		"DefaultDependencies=no\nAfter=local-fs.target\nWants=network-pre.target\n" +
+		"Before=network-pre.target docker.socket docker.service\n\n" +
 		"[Service]\nType=oneshot\nRemainAfterExit=yes\n" +
 		"ExecStart=" + binary + " sandbox-firewall apply\n\n" +
-		"[Install]\nWantedBy=multi-user.target\n"
+		"[Install]\nWantedBy=multi-user.target\nRequiredBy=docker.service\n"
 }
 
 func sandboxFirewallSudoersText(workerUser string) (string, error) {
