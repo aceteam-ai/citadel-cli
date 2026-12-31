@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aceteam-ai/citadel-cli/internal/cdppipe"
 )
 
 // FrameCapture is a dedicated CDP connection for one recorder. It does not
@@ -69,7 +71,7 @@ func validCaptureTargetURL(raw string) bool {
 		return false
 	}
 	n, err := strconv.Atoi(port)
-	return err == nil && n > 0 && n <= 65535
+	return err == nil && n > 0 && (n <= 65535 || cdppipe.IsHandle(n))
 }
 
 func (s *FrameCapture) detach() {
