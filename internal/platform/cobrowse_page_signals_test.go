@@ -379,7 +379,7 @@ func TestPageSignalsScriptCapsInPageAndHugeTextIsBounded(t *testing.T) {
 }
 
 func TestCollapsePageTextStripsFormatCharacters(t *testing.T) {
-	if got := CollapsePageText("a\u200bb\u202ec\ufeffd"); got != "abcd" {
+	if got := CollapsePageText("a\u200bb\u202ec\ufeffd\ufe0e\U000e0100"); got != "abcd" {
 		t.Fatalf("got %q", got)
 	}
 }
