@@ -43,10 +43,10 @@ func TestEffectGuardRefusesHostWithoutExternalProtocolProof(t *testing.T) {
 	}
 }
 
-// Only a host whose native blocked external-protocol fixture runs in CI may
-// report proof: macOS (citadel-cli#2544). Linux and Windows stay refused.
+// Each supported host reports proof after its native external-protocol
+// fixture. Other hosts stay refused.
 func TestEffectGuardExternalProtocolProofByHost(t *testing.T) {
-	want := runtime.GOOS == "darwin"
+	want := runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 	if got := externalProtocolLaunchProven(); got != want {
 		t.Fatalf("%s external-protocol proof = %v, want %v", runtime.GOOS, got, want)
 	}
