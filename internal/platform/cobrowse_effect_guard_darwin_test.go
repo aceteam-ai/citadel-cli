@@ -44,9 +44,10 @@ func requireDarwinBrowserFixture(t *testing.T) {
 // Services as the only handler for a random URL scheme. Any launch of it
 // appends a line to marker.
 type darwinProtocolHandler struct {
-	scheme string
-	app    string
-	marker string
+	scheme   string
+	bundleID string
+	app      string
+	marker   string
 }
 
 func (h darwinProtocolHandler) launched() bool {
@@ -66,9 +67,10 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	suffix := hex.EncodeToString(raw[:])
 	dir := t.TempDir()
 	h := darwinProtocolHandler{
-		scheme: "citadelprobe" + suffix,
-		app:    filepath.Join(dir, "CitadelProtocolProbe"+suffix+".app"),
-		marker: filepath.Join(dir, "launched"),
+		scheme:   "citadelprobe" + suffix,
+		bundleID: "com.example.citadel-test.protocol-probe." + suffix,
+		app:      filepath.Join(dir, "CitadelProtocolProbe"+suffix+".app"),
+		marker:   filepath.Join(dir, "launched"),
 	}
 	macOS := filepath.Join(h.app, "Contents", "MacOS")
 	if err := os.MkdirAll(macOS, 0o755); err != nil {
@@ -78,7 +80,7 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleIdentifier</key><string>com.example.citadel-test.protocol-probe.%s</string>
+	<key>CFBundleIdentifier</key><string>%s</string>
 	<key>CFBundleName</key><string>CitadelProtocolProbe</string>
 	<key>CFBundleExecutable</key><string>probe</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
@@ -94,7 +96,7 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 	</array>
 </dict>
 </plist>
-`, suffix, h.scheme)
+`, h.bundleID, h.scheme)
 	if err := os.WriteFile(filepath.Join(h.app, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +111,14 @@ func installDarwinProtocolHandler(t *testing.T) darwinProtocolHandler {
 		t.Fatalf("register protocol probe: %v: %s", err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command(lsregisterPath, "-u", h.app).Run() })
+	// Registration makes the app a candidate. Select it for this random scheme
+	// so open and the browser exercise a real Launch Services handler.
+	setDefault := fmt.Sprintf(`ObjC.import("LaunchServices");
+var status = $.LSSetDefaultHandlerForURLScheme(ObjC.wrap(%q), ObjC.wrap(%q));
+if (status !== 0) throw new Error("set default handler: " + status);`, h.scheme, h.bundleID)
+	if out, err := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", setDefault).CombinedOutput(); err != nil {
+		t.Fatalf("select protocol probe handler: %v: %s", err, out)
+	}
 	return h
 }
 
