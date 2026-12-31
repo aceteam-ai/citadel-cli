@@ -17,6 +17,9 @@ import (
 )
 
 func runEffectGuardRealBrowser(t *testing.T, m *CobrowseSessionManager) {
+	previousProof := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previousProof })
 	var posts atomic.Int64
 	var offsite atomic.Int64
 	var workerPosts atomic.Int64

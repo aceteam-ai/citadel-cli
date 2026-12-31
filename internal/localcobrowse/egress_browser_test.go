@@ -51,11 +51,14 @@ func TestRealBrowserEgressGuard(t *testing.T) {
 	defer g.Close()
 
 	m := platform.NewCobrowseSessionManager(filepath.Join(t.TempDir(), "sessions"), 1)
-	m.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), Quiet: true})
+	m.SetLaunchOptions(platform.LaunchOptions{ProxyServer: g.ProxyURL(), EgressGuard: g, Quiet: true})
 	defer m.StopAll()
 	st, err := m.StartSession("http://allowed.test/")
 	if err != nil {
 		t.Fatalf("start: %v", err)
+	}
+	if st.Egress != platform.EgressPublicOnly {
+		t.Fatalf("local guard route was not proven before page load: egress=%q", st.Egress)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
