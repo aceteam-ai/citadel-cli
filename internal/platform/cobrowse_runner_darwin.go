@@ -43,6 +43,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The headless runner's blocked external-protocol launch is proven on macOS
+// by TestDarwinEffectGuardBlocksExternalProtocolLaunch, which a Launch
+// Services handler with a positive control backs (citadel-cli#2544). Remove
+// this if that fixture is removed or stops passing on macOS CI.
+func init() { externalProtocolLaunchProven = darwinExternalProtocolLaunchProven }
+
+func darwinExternalProtocolLaunchProven() bool { return true }
+
 type darwinHeadlessRunner struct{}
 
 func newDefaultBrowserRunner() browserRunner { return darwinHeadlessRunner{} }

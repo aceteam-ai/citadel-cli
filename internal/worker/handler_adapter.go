@@ -32,6 +32,8 @@ type LegacyHandlerAdapter struct {
 	// removed, so the handler never sees it.
 	passcodeGate func(presented string) error
 	jobGate      func(*Job) error
+	// stripPasscode drops legacy credentials even when no passcode gate applies.
+	stripPasscode bool
 }
 
 // newGatedLegacyHandlerAdapter creates an adapter whose dispatchability follows
@@ -82,28 +84,13 @@ func newDesktopLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, ena
 // their gates pass. A variable so tests can stand in for a Windows console.
 var desktopReachable = session.CheckDesktopReachable
 
-// newBrowserLegacyHandlerAdapter applies the live browser permission and node
-// passcode to dispatched browser jobs. A locally enrolled setup-page posture
-// grants only the session job; its public-only egress guard remains mandatory.
+// newBrowserLegacyHandlerAdapter applies the live Browser permission independently
+// of the desktop passcode. Platform approval consent and the public-only egress
+// guard remain mandatory for agent co-browse.
 func newBrowserLegacyHandlerAdapter(jobType string, handler jobs.JobHandler, opts LegacyHandlerOpts) *LegacyHandlerAdapter {
-	setupSession := func() bool {
-		return jobType == JobTypeCobrowseSession && opts.SetupPostureEnabled != nil && opts.SetupPostureEnabled()
-	}
 	browserEnabled := func() bool { return opts.BrowserEnabled != nil && opts.BrowserEnabled() }
 	a := newGatedLegacyHandlerAdapter(jobType, handler, browserEnabled)
-	passcode := jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle}
-	a.passcodeGate = func(presented string) error {
-		if setupSession() {
-			return nil
-		}
-		if passcode.State == nil {
-			return jobs.DesktopRefusal(jobs.ReasonPasscodeUnavailable)
-		}
-		if reason := jobs.ShellGateReason(passcode, presented); reason != "" {
-			return jobs.DesktopRefusal(reason)
-		}
-		return nil
-	}
+	a.stripPasscode = true
 	return a
 }
 
@@ -230,13 +217,15 @@ func (a *LegacyHandlerAdapter) Execute(ctx context.Context, job *Job, stream Str
 			}
 		}
 	}
-	if a.passcodeGate != nil {
-		presented := ""
+	presented := ""
+	if a.passcodeGate != nil || a.stripPasscode {
 		if nexusJob.Payload != nil {
 			presented = nexusJob.Payload[jobs.ShellPasscodePayloadKey]
-			// The passcode authorizes this job and is never handler input.
+			// Passcodes are credentials, never handler input.
 			delete(nexusJob.Payload, jobs.ShellPasscodePayloadKey)
 		}
+	}
+	if a.passcodeGate != nil {
 		if err := a.passcodeGate(presented); err != nil {
 			if a.logFn != nil {
 				a.logFn("warn", fmt.Sprintf("Refusing %s job %s: %v", job.Type, job.ID, err))
@@ -407,8 +396,8 @@ type LegacyHandlerOpts struct {
 	// state cannot be read. Required whenever desktop handlers are registered:
 	// nil refuses every desktop job.
 	DesktopPasscodeState func() (jobs.PasscodeState, error)
-	// SetupPostureEnabled reports a locally enrolled, public-only browser posture.
-	// It waives the session passcode under public-only egress, never Browser permission.
+	// SetupPostureEnabled is retained for caller compatibility. Browser jobs now
+	// require Browser permission independently of setup posture or desktop passcode.
 	SetupPostureEnabled func() bool
 	// ShellPasscodeState, when set, replaces ShellHasPasscode and
 	// ShellVerifyPasscode for SHELL_COMMAND with one strict read of the node's
@@ -801,7 +790,6 @@ func CreateLegacyHandlersWithOpts(opts LegacyHandlerOpts) []JobHandler {
 		&CobrowseTaskHandler{
 			orgID: opts.CobrowseRecoveryOrgID, nodeID: opts.CobrowseRecoveryNodeID,
 			browserEnabled: opts.BrowserEnabled,
-			passcode:       jobs.ShellGate{State: opts.DesktopPasscodeState, Throttle: opts.PasscodeThrottle},
 		}, refusals)
 }
 
