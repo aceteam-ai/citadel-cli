@@ -961,9 +961,11 @@ type ServiceInfo struct {
 	// -- e.g. Docker GC'd it under disk pressure while the compose YAML
 	// survived, the citadel-cli#683 incident), "weights_missing" (the
 	// engine's canonical cache directory, services.EngineCacheDirs, has no
-	// weights on disk), or "disk_pressure" (free disk headroom is below the
+	// weights on disk), "disk_pressure" (free disk headroom is below the
 	// safety threshold, so even a from-scratch pull would be unsafe to
-	// attempt). Omitted when SwapBlocked is false. Deliberately does NOT
+	// attempt), "gpu_unsupported" (the GPU is known not to meet the engine's
+	// compute capability) or "gpu_capability_unknown" (that capability could
+	// not be read for an engine that requires one). Omitted when SwapBlocked is false. Deliberately does NOT
 	// reuse Reason above: Reason already means "why is Readiness down" and
 	// "installed_not_running" is its correct HAPPY-PATH value for a stopped,
 	// genuinely swappable engine -- overloading it with a failure reason would
