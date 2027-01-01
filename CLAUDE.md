@@ -3243,6 +3243,18 @@ v2 receipt field. A failed run returns `worker.TemplateRunError`, which unwraps
 to the original error. The hash and verifier recipe are in
 `docs/run-job-template-contract.md`; tests in `cmd/run_job_template_steps_test.go`.
 
+The record matching builtins `prl-keygen`, `prl-encode` and `prl-match`
+(citadel-cli#2865) are attested runners in `cmd/template_builtin_prl.go`.
+`internal/prl` owns the construction (`Normalize`, `Encoder`, `Match`) and the
+typed refusals; `prl.LoadKey` owns which key file may be read, and
+`cmd.prlKeyDir` puts keys outside the workspace, one directory per
+organization. Every run loads its key before opening any input. Reports hold
+numbers, hashes and fixed enum words only; `TestPRLEndToEndCanary` pins that
+no source value reaches a report, error or log. The construction is pinned by
+`internal/prl/testdata/vectors.json`, not yet checked against the platform's
+reference vectors; Parquet input is not built. See
+`docs/run-job-template-contract.md`.
+
 `cmd/run_job_template_ops.go` remains the workspace/hash/receipt adapter;
 `cmd/template_builtin_papercraft.go`, `template_builtin_audio_mix.go`,
 `template_builtin_papercraft_scene.go`, `template_builtin_papercraft_scene_v2.go`
