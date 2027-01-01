@@ -209,7 +209,7 @@ def classify(release):
     stage_a = {release_draft.APPLE_RECEIPT, release_draft.APPLE_ATTESTATION}
     if names & stage_a and not stage_a <= names:
         return 'invalid', 'draft has partial stage A assets'
-    if names & {'checksums.txt.sig', release_draft.WINDOWS_RECEIPT} or \
+    if 'checksums.txt.sig' in names or \
             release_draft.NOTARIZED_MARKER in (release.get('body') or ''):
         return 'invalid', 'draft already has stage B output'
     tag = release.get('tag_name')

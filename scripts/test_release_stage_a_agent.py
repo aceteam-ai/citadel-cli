@@ -190,8 +190,6 @@ class AgentTests(unittest.TestCase):
     def test_signed_or_partial_drafts_refuse(self):
         self.refused(FakeHost([with_assets(draft(), 'checksums.txt.sig')]),
                      'stage B output')
-        self.refused(FakeHost([with_assets(draft(), release_draft.WINDOWS_RECEIPT)]),
-                     'stage B output')
         signed = with_assets(draft(), release_draft.APPLE_RECEIPT,
                              release_draft.APPLE_ATTESTATION, 'checksums.txt.sig')
         self.refused(FakeHost([signed]), 'stage B output')
@@ -200,6 +198,16 @@ class AgentTests(unittest.TestCase):
         missing = draft()
         missing['assets'] = missing['assets'][1:]
         self.refused(FakeHost([missing]), 'well-formed')
+
+    def test_classify_windows_first_draft(self):
+        windows_first = with_assets(draft(), release_draft.WINDOWS_RECEIPT)
+        self.assertEqual(agent.classify(windows_first), ('candidate', ''))
+        self.assertEqual(agent.classify(with_assets(windows_first, 'checksums.txt.sig')),
+                         ('invalid', 'draft already has stage B output'))
+        partial = with_assets(draft(), release_draft.WINDOWS_RECEIPT,
+                              release_draft.APPLE_RECEIPT)
+        self.assertEqual(agent.classify(partial),
+                         ('invalid', 'draft has partial stage A assets'))
 
     def test_stage_a_requires_both_ci_dmgs_even_when_receipted(self):
         complete = with_assets(draft(), release_draft.APPLE_RECEIPT,
