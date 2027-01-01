@@ -22,6 +22,8 @@ type GGUFTensor struct {
 type GGUFHeader struct {
 	Architecture  string
 	ContextLength uint64
+	SplitNo       uint16
+	SplitCount    uint16
 	Tensors       []GGUFTensor
 	DataOffset    uint64
 	FileSize      uint64
@@ -32,6 +34,12 @@ type ggufReader struct{ *bytes.Reader }
 
 func (r ggufReader) u32() (uint32, error) {
 	var value uint32
+	err := binary.Read(r.Reader, binary.LittleEndian, &value)
+	return value, err
+}
+
+func (r ggufReader) u16() (uint16, error) {
+	var value uint16
 	err := binary.Read(r.Reader, binary.LittleEndian, &value)
 	return value, err
 }
@@ -74,9 +82,8 @@ func (r ggufReader) value(kind uint32, depth int) (string, uint64, error) {
 			return "", 0, err
 		}
 	case 2, 3:
-		if err := r.skip(2); err != nil {
-			return "", 0, err
-		}
+		v, err := r.u16()
+		return "", uint64(v), err
 	case 4, 5, 6:
 		v, err := r.u32()
 		return "", uint64(v), err
@@ -128,6 +135,7 @@ func ParseGGUFHeader(prefix []byte, fileSize uint64) (GGUFHeader, error) {
 	}
 	header := GGUFHeader{FileSize: fileSize}
 	alignment := uint64(32)
+	var splitNoSeen, splitCountSeen bool
 	for i := uint64(0); i < metadataCount; i++ {
 		key, err := r.string(65535)
 		if err != nil {
@@ -146,11 +154,20 @@ func ParseGGUFHeader(prefix []byte, fileSize uint64) (GGUFHeader, error) {
 			header.Architecture = value
 		case key == "general.alignment" && kind == 4:
 			alignment = number
+		case key == "split.no" && kind == 2:
+			header.SplitNo = uint16(number)
+			splitNoSeen = true
+		case key == "split.count" && kind == 2:
+			header.SplitCount = uint16(number)
+			splitCountSeen = true
 		case strings.HasSuffix(key, ".context_length") && (kind == 4 || kind == 10):
 			header.ContextLength = number
 		}
 	}
-	if alignment < 8 || alignment > 4096 || alignment&(alignment-1) != 0 || header.Architecture == "" {
+	validSplit := splitNoSeen == splitCountSeen &&
+		(!splitNoSeen || (header.SplitCount >= 2 && header.SplitNo < header.SplitCount))
+	if alignment < 8 || alignment > 4096 || alignment&(alignment-1) != 0 || !validSplit ||
+		(header.Architecture == "" && (!splitNoSeen || header.SplitNo == 0)) {
 		return GGUFHeader{}, fmt.Errorf("invalid GGUF alignment or architecture")
 	}
 	header.Tensors = make([]GGUFTensor, 0, int(tensorCount))
