@@ -43,6 +43,44 @@ func TestEffectGuardRefusesHostWithoutExternalProtocolProof(t *testing.T) {
 	}
 }
 
+func TestEffectGuardRefusesOffSiteStartURL(t *testing.T) {
+	previous := externalProtocolLaunchProven
+	externalProtocolLaunchProven = func() bool { return true }
+	t.Cleanup(func() { externalProtocolLaunchProven = previous })
+	f := &fakeLauncher{}
+	f.install(t)
+	m := newCobrowseSessionManager(trustedBaseDir(t), 1)
+	sites := map[string]struct{}{"https://example.com": {}}
+	for _, start := range []string{"https://other.example.org/", "http://example.com/", "https://example.com.evil.test/"} {
+		if _, err := m.StartSessionWithEffectGuard(start, nil, sites); !errors.Is(err, ErrEffectStartOffSite) || !errors.Is(err, ErrSessionNotLaunched) {
+			t.Fatalf("off-site start %q = %v", start, err)
+		}
+		if _, err := m.StartSessionWithDownloadDeny(start, nil, sites, 0, 0); !errors.Is(err, ErrEffectStartOffSite) || !errors.Is(err, ErrSessionNotLaunched) {
+			t.Fatalf("off-site download-deny start %q = %v", start, err)
+		}
+	}
+	if f.n != 0 {
+		t.Fatalf("off-site start launched %d browsers", f.n)
+	}
+}
+
+func TestCheckEffectStartURL(t *testing.T) {
+	sites := map[string]struct{}{"https://example.com": {}}
+	for _, ok := range []string{"", "about:blank", "https://example.com/", "https://www.example.com/a?b=c", "HTTPS://Example.com/"} {
+		if err := checkEffectStartURL(ok, sites); err != nil {
+			t.Errorf("checkEffectStartURL(%q) = %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"https://example.org/", "http://example.com/", "file:///etc/passwd", "https://example.com.evil.test/"} {
+		if err := checkEffectStartURL(bad, sites); !errors.Is(err, ErrEffectStartOffSite) {
+			t.Errorf("checkEffectStartURL(%q) = %v", bad, err)
+		}
+	}
+	if err := checkEffectStartURL("https://example.org/", nil); err != nil {
+		t.Errorf("unguarded start checked: %v", err)
+	}
+}
+
 // Each supported host reports proof after its native external-protocol
 // fixture. Other hosts stay refused.
 func TestEffectGuardExternalProtocolProofByHost(t *testing.T) {

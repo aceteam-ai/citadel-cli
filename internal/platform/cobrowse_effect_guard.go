@@ -35,6 +35,27 @@ var externalProtocolLaunchProven = func() bool { return hostBlocksExternalProtoc
 // ErrEffectGuardGap requires the caller to use individual action approval.
 var ErrEffectGuardGap = errors.New("browser effect guard cannot cover this page; use individual action approval")
 
+// ErrEffectStartOffSite refuses a guarded start whose start URL is outside
+// its granted sites; its first navigation would only ever be held.
+var ErrEffectStartOffSite = errors.New("effect guard start URL must be on a granted site")
+
+// checkEffectStartURL refuses a held-effects start whose start URL is not on
+// one of its granted sites. An empty or about:blank start opens no site and
+// passes. Sessions without granted sites are not checked.
+func checkEffectStartURL(startURL string, sites map[string]struct{}) error {
+	if sites == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(startURL)
+	if trimmed == "" || strings.EqualFold(trimmed, "about:blank") {
+		return nil
+	}
+	if !effectguard.GrantedSite(trimmed, sites) {
+		return ErrEffectStartOffSite
+	}
+	return nil
+}
+
 type effectWatcher struct {
 	ws      *websocket.Conn
 	proxy   *browserurl.EgressGuard

@@ -5,7 +5,10 @@ The S1 probe remains observe only. The S2 implementation is an explicit
 1 to 16 schemeful `granted_sites`. It starts behind a per-session proxy that
 admits only its route canary until browser interception is armed. A lost
 watcher closes the proxy and ends the browser session. No automatic fallback
-to an unguarded browser is permitted.
+to an unguarded browser is permitted. A start URL must be empty, `about:blank`
+or on one of the granted sites (`effectguard.GrantedSite`, the classifier's
+top-level rule); any other start is refused before a browser launches
+(`ErrEffectStartOffSite`), since its first navigation could only be held.
 
 Browser requests with a body, a method other than GET or HEAD, or an off-site
 top-level navigation are held before send. Subresource GET and HEAD requests
@@ -79,17 +82,20 @@ session without the guard has no such log.
 | Same-process iframe and popup first document requests | A focused local Linux Chrome 125 probe observed both through Fetch before the fixture server received them; cross-platform CI is pending | The guard still refuses an unexpected target until its watcher is armed |
 | Out-of-process iframe first request | Unproven | An iframe target attached after arming reports `effect_guard_gap` and input actions are refused |
 | Dedicated worker POST after a click | Linux Chrome reports that the worker target has no Fetch domain; the follow-up fixture distinguishes paused traffic from a known coverage gap | Ineligible when worker traffic is not intercepted |
-| Shared and restored service worker requests | Unproven | Ineligible |
-| Keepalive after unload and background sync | Unproven | Ineligible |
-| Redirect legs and off-site top-level navigation | Unproven | Ineligible |
-| Beacon, link ping, CSP and Reporting API traffic | Unproven | Ineligible |
+| Shared and restored service worker requests | Unproven | Unproven; not refused, the classifier still applies |
+| Keepalive after unload and background sync | Unproven | Unproven; not refused, the classifier still applies |
+| Redirect legs and off-site top-level navigation | Unproven | Unproven; not refused, the classifier still applies |
+| Beacon, link ping, CSP and Reporting API traffic | Unproven | Unproven; the classifier refuses ping and report resource types it sees |
 | WebSocket and WebTransport | Blocked by URL pattern; creation ends the session | Refused (session ends) |
 | WebRTC relayed through TURN over TLS on port 443 | Rides a proxy CONNECT tunnel that Fetch never sees | Known gap, documented; not held |
-| Prerender and non-web schemes | Unproven | Ineligible |
-| Watcher detach while a request is paused | The `EffectProbeDetachWhilePaused` real-browser probe (Linux and Windows) pauses a click POST, closes only the DevTools connection that paused it, and logs one outcome: `released` (the server got it once), `failed` (the page saw a network error, nothing sent) or `stuck`. It fails on a duplicate delivery or on a page result that contradicts the server. No outcome has been recorded here yet | Ineligible; the guard keeps closing the proxy before it detaches |
+| Prerender and non-web schemes | Unproven | Unproven; the classifier refuses non-web schemes and prefetch it sees |
+| Watcher detach while a request is paused | The `EffectProbeDetachWhilePaused` real-browser probe (Linux and Windows) pauses a click POST, closes only the DevTools connection that paused it, and logs one outcome: `released` (the server got it once), `failed` (the page saw a network error, nothing sent) or `stuck`. It fails on a duplicate delivery or on a page result that contradicts the server. No outcome has been recorded here yet | Unproven; the guard keeps closing the proxy before it detaches |
 | First iframe and popup document pause to fixture arrival | The opted-in Linux and Windows probe logs each interval; this is a local fixture timing, not a production latency distribution | No eligibility claim from timing alone |
-| Per-request pause latency on ordinary pages | A representative ordinary-form fixture reports 3 scripted inputs and 1 held effect; a per-action model would require 3 decisions. The live platform baseline, production latency and prompt-rate distribution remain unmeasured | Ineligible pending broader measurements |
+| Per-request pause latency on ordinary pages | A representative ordinary-form fixture reports 3 scripted inputs and 1 held effect; a per-action model would require 3 decisions. The live platform baseline, production latency and prompt-rate distribution remain unmeasured | Unproven pending broader measurements; not refused |
 
 The opt-in must remain draft until its real-browser checks pass and the
-platform's viewer offers the `effect_decision` input. Unproven target classes
-stay ineligible or are left paused. The older session mode remains unchanged.
+platform's viewer offers the `effect_decision` input. "Unproven" in the table
+means nothing refuses that class: the node does not detect it, the classifier
+decides it like any other request it sees, and traffic Fetch never sees is not
+held. Only the classes marked refused or reporting `effect_guard_gap` are
+enforced. The older session mode remains unchanged.

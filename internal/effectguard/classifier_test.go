@@ -67,3 +67,30 @@ func TestSummaryOmitsRequestSecrets(t *testing.T) {
 		t.Fatal("summary retained path or query")
 	}
 }
+
+func TestGrantedSiteMatchesClassifierTopLevelRule(t *testing.T) {
+	sites := map[string]struct{}{"https://example.com": {}, "http://allowed.test": {}}
+	for raw, want := range map[string]bool{
+		"https://example.com/":          true,
+		"https://a.b.example.com/x?y=z": true,
+		"HTTPS://EXAMPLE.COM/":          true,
+		"http://allowed.test/":          true,
+		"http://example.com/":           false,
+		"https://example.org/":          false,
+		"https://example.com.evil.test": false,
+		"ftp://example.com/":            false,
+		"about:blank":                   false,
+		"":                              false,
+	} {
+		if got := GrantedSite(raw, sites); got != want {
+			t.Errorf("GrantedSite(%q) = %v, want %v", raw, got, want)
+		}
+		f := RequestFacts{Method: "GET", URL: raw, TopLevel: true, TopLevelKnown: true, GrantedSites: sites}
+		if want && Classify(f) != Allow {
+			t.Errorf("Classify(%q) = %v for a granted site", raw, Classify(f))
+		}
+		if !want && Classify(f) == Allow {
+			t.Errorf("Classify(%q) allowed a site GrantedSite refuses", raw)
+		}
+	}
+}

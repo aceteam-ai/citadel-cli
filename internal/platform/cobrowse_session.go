@@ -805,6 +805,12 @@ func (m *CobrowseSessionManager) startSessionWithOptions(id, startURL string, pr
 		}
 		return CobrowseSessionStatus{}, notLaunched(err)
 	}
+	if err := checkEffectStartURL(startURL, effectSites); err != nil {
+		if profile != nil {
+			_ = profile.Close()
+		}
+		return CobrowseSessionStatus{}, notLaunched(err)
+	}
 	m.mu.Lock()
 	tracking, policy := m.trackTargets, m.targetPolicy
 	m.mu.Unlock()
