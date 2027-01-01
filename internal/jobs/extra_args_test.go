@@ -253,6 +253,55 @@ func TestServiceStartPayloadExtraArgs(t *testing.T) {
 	}
 }
 
+func TestServiceStartRefusedExtraArgsDoesNotMaterialize(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		manifest    string
+		composeFile bool
+	}{
+		{"existing service", "services:\n  - name: llamacpp\n    type: docker\n    compose_file: services/llamacpp.yml\n", true},
+		{"missing embedded service", "services: []\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			manifestPath := filepath.Join(dir, "citadel.yaml")
+			if err := os.WriteFile(manifestPath, []byte(tc.manifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			composePath := filepath.Join(dir, "services", "llamacpp.yml")
+			originalCompose := []byte("existing compose fixture\n")
+			if tc.composeFile {
+				if err := os.Mkdir(filepath.Dir(composePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(composePath, originalCompose, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := NewServiceHandler(dir)
+			h.gpuCount = func() int { t.Fatal("refused start reached compose selection"); return 0 }
+			_, err := h.Execute(JobContext{}, &nexus.Job{Type: "SERVICE_START", Payload: map[string]string{
+				"service": "llamacpp", "extra_args": `["--port","1"]`,
+			}})
+			if err == nil || !strings.Contains(err.Error(), "--port") {
+				t.Fatalf("refused flag did not fail start: %v", err)
+			}
+			gotManifest, err := os.ReadFile(manifestPath)
+			if err != nil || string(gotManifest) != tc.manifest {
+				t.Fatalf("refused start changed manifest: %v (%q)", err, gotManifest)
+			}
+			gotCompose, err := os.ReadFile(composePath)
+			if tc.composeFile {
+				if err != nil || !slices.Equal(gotCompose, originalCompose) {
+					t.Fatalf("refused start changed compose file: %v (%q)", err, gotCompose)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("refused start created compose file: %v (%q)", err, gotCompose)
+			}
+		})
+	}
+}
+
 func TestRequireComposeConsumesExtraArgs(t *testing.T) {
 	dir := t.TempDir()
 	servicesDir := filepath.Join(dir, "services")

@@ -308,6 +308,13 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 			return nil, fmt.Errorf("service %q not found in manifest (known: %s)",
 				svcName, h.knownServiceNames(manifest))
 		}
+	}
+	if job.Type == "SERVICE_START" {
+		if _, _, err := validateServiceStartExtraArgs(svcName, job.Payload); err != nil {
+			return nil, fmt.Errorf("cannot start %s: %w", svcName, err)
+		}
+	}
+	if !ok {
 		var mErr error
 		svc, mErr = h.materializeEmbeddedService(svcName)
 		if mErr != nil {

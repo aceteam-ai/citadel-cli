@@ -15,22 +15,15 @@ import (
 // applyServiceStartExtraArgs accepts a JSON list in the string-valued job
 // payload. An absent key leaves the manifest alone; an empty list clears it.
 func (h *ServiceHandler) applyServiceStartExtraArgs(svc manifestService, payload map[string]string) (manifestService, bool, error) {
-	raw, present := payload["extra_args"]
+	args, present, err := validateServiceStartExtraArgs(svc.Name, payload)
+	if err != nil {
+		return svc, false, err
+	}
 	if !present {
 		return svc, false, nil
 	}
-	if _, ok := services.ExtraArgsEnvVarName(svc.Name); !ok {
-		return svc, false, fmt.Errorf("extra_args is not supported for service %q", svc.Name)
-	}
 	if h.resolveKind(svc) != "docker" {
 		return svc, false, fmt.Errorf("extra_args requires a compose-backed service %q", svc.Name)
-	}
-	var args []string
-	if err := json.Unmarshal([]byte(raw), &args); err != nil || args == nil {
-		return svc, false, fmt.Errorf("extra_args must be a JSON list of strings")
-	}
-	if _, err := services.ValidateExtraArgs(svc.Name, args); err != nil {
-		return svc, false, err
 	}
 	if slices.Equal(svc.ExtraArgs, args) {
 		return svc, false, nil
@@ -40,6 +33,26 @@ func (h *ServiceHandler) applyServiceStartExtraArgs(svc manifestService, payload
 	}
 	svc.ExtraArgs = args
 	return svc, true, nil
+}
+
+// validateServiceStartExtraArgs is read-only so a refused start cannot write
+// an embedded compose file or manifest entry during lazy materialization.
+func validateServiceStartExtraArgs(name string, payload map[string]string) ([]string, bool, error) {
+	raw, present := payload["extra_args"]
+	if !present {
+		return nil, false, nil
+	}
+	if _, ok := services.ExtraArgsEnvVarName(name); !ok {
+		return nil, true, fmt.Errorf("extra_args is not supported for service %q", name)
+	}
+	var args []string
+	if err := json.Unmarshal([]byte(raw), &args); err != nil || args == nil {
+		return nil, true, fmt.Errorf("extra_args must be a JSON list of strings")
+	}
+	if _, err := services.ValidateExtraArgs(name, args); err != nil {
+		return nil, true, err
+	}
+	return args, true, nil
 }
 
 // setServiceExtraArgsInManifestFile updates only the selected service entry,
