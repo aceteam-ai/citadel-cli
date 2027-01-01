@@ -40,8 +40,8 @@ func TestUnlimitedOCRComposeBuildsDerivedImageFromPinnedBase(t *testing.T) {
 	if !strings.HasPrefix(image, tagPrefix) {
 		t.Errorf("image = %q, want a local build tag under %s", image, tagPrefix)
 	}
-	if got, want := strings.TrimPrefix(image, tagPrefix), "542961a42d91"; got != want {
-		t.Errorf("image tag = %q, want the pinned base digest prefix %q", got, want)
+	if got, want := strings.TrimPrefix(image, tagPrefix), unlimitedOCRBaseDigestTag(t, UnlimitedOCRDockerfile); got != want {
+		t.Errorf("image tag = %q, want the first 12 hex digits of the Dockerfile's FROM digest %q; a base bump must update both", got, want)
 	}
 
 	// The compose file must not pull the floating upstream tag directly; only the
@@ -95,11 +95,40 @@ func TestUnlimitedOCRComposeBuildsDerivedImageFromPinnedBase(t *testing.T) {
 	}
 }
 
+// unlimitedOCRBaseDigestTag returns the local image tag the compose file must
+// carry for a Dockerfile: the first 12 hex digits of its FROM digest. Deriving
+// it from the Dockerfile (citadel-cli#2840) means a base bump that forgets the
+// compose tag fails here, instead of passing against a hardcoded old value.
+func unlimitedOCRBaseDigestTag(t *testing.T, dockerfile string) string {
+	t.Helper()
+	for _, line := range strings.Split(dockerfile, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "FROM ") {
+			continue
+		}
+		_, digest, ok := strings.Cut(line, "@sha256:")
+		digest = strings.TrimSpace(digest)
+		if !ok || len(digest) != 64 || strings.Trim(digest, "0123456789abcdef") != "" {
+			t.Fatalf("FROM line %q is not pinned by a sha256 digest", line)
+		}
+		return digest[:12]
+	}
+	t.Fatal("Dockerfile has no FROM line")
+	return ""
+}
+
+func TestUnlimitedOCRBaseDigestTag(t *testing.T) {
+	other := "FROM docker.io/vllm/vllm-openai:unlimited-ocr@sha256:" + "0123456789ab" + strings.Repeat("c", 52)
+	if got := unlimitedOCRBaseDigestTag(t, "# c\n"+other+"\nRUN true\n"); got != "0123456789ab" {
+		t.Errorf("tag = %q, want 0123456789ab", got)
+	}
+}
+
 // The manual GPU smoke script is the pre-release check for the ImportError. It
-// lives beside the service (this lane may not edit scripts/), so pin that it
-// stays present, executable, and actually builds the derived image.
+// lives in scripts/ beside the other smoke scripts, so pin that it stays
+// present, executable, and actually builds the derived image.
 func TestUnlimitedOCRSmokeScriptBuildsDerivedImage(t *testing.T) {
-	path := filepath.Join("compose", "unlimited-ocr", "smoke.sh")
+	path := filepath.Join("..", "scripts", "unlimited-ocr-smoke.sh")
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("missing %s: %v", path, err)
@@ -111,7 +140,7 @@ func TestUnlimitedOCRSmokeScriptBuildsDerivedImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--build", "CITADEL_UNLIMITED_OCR_HOST_PORT", "/v1/models"} {
+	for _, want := range []string{"--build", "CITADEL_UNLIMITED_OCR_HOST_PORT", "/v1/models", "services/compose/unlimited-ocr"} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("smoke script missing %q", want)
 		}
