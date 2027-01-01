@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aceteam-ai/citadel-cli/internal/nexus"
 	"github.com/aceteam-ai/citadel-cli/internal/status"
 	"github.com/aceteam-ai/citadel-cli/services"
 	"gopkg.in/yaml.v3"
@@ -145,6 +146,110 @@ func TestComposeEnvForEngineStartExtraArgs(t *testing.T) {
 	}
 	if _, err := h.composeEnvForEngineStart("vllm", "", nil, nil, nil, []string{"--jinja"}); err == nil {
 		t.Error("engine start must refuse extra_args on an unsupported service")
+	}
+}
+
+func TestServiceStartPayloadExtraArgs(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no container engine can start
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "citadel.yaml")
+	initial := "node:\n  name: fixture\nservices:\n  - name: llamacpp\n    type: docker\n    compose_file: services/llamacpp.yml\n    extra_args: [\"--jinja\"]\n  - name: bonsai\n    type: docker\n    compose_file: services/bonsai.yml\n  - name: llamampere\n    type: docker\n    compose_file: services/llamampere.yml\n"
+	if err := os.WriteFile(manifestPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "services"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"llamacpp", "bonsai", "llamampere"} {
+		if err := os.WriteFile(filepath.Join(dir, "services", name+".yml"),
+			[]byte(services.ServiceMap[name]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := NewServiceHandler(dir)
+	h.WorkspaceDir = dir
+	h.gpuCount = func() int { return 0 }
+	h.externalEngineServingFn = func(context.Context, string, int) ([]string, bool) { return nil, false }
+	start := func(service, raw string) ([]byte, error) {
+		return h.Execute(JobContext{}, &nexus.Job{Type: "SERVICE_START", Payload: map[string]string{
+			"service": service, "extra_args": raw,
+		}})
+	}
+
+	args := []string{"--mmproj", "/models/side.gguf", "-c", "4096"}
+	if out, err := start("llamacpp", `["--mmproj","/models/side.gguf","-c","4096"]`); err != nil {
+		t.Fatalf("accepted list refused: %v (%s)", err, out)
+	}
+	m, err := h.loadManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := h.applyServiceStartExtraArgs(m.Services[1], map[string]string{"extra_args": `["-c","2048"]`}); err != nil || !changed {
+		t.Fatalf("bonsai list refused: %v", err)
+	}
+	if _, changed, err := h.applyServiceStartExtraArgs(m.Services[2], map[string]string{"extra_args": `["--ple","/models/side.gguf"]`}); err != nil || !changed {
+		t.Fatalf("llamampere list refused: %v", err)
+	}
+	m, err = h.loadManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.Services[0].ExtraArgs, args) ||
+		!slices.Equal(m.Services[1].ExtraArgs, []string{"-c", "2048"}) ||
+		!slices.Equal(m.Services[2].ExtraArgs, []string{"--ple", "/models/side.gguf"}) {
+		t.Fatalf("payload did not replace only the selected list: %+v", m.Services)
+	}
+	env, err := h.composeEnvForEngineStart("llamacpp", "", nil, nil, nil, m.Services[0].ExtraArgs)
+	if err != nil || env[len(env)-1] != services.EnvLlamacppExtraArgs+"="+strings.Join(args, " ") {
+		t.Fatalf("compose env does not render persisted list: %v %v", env, err)
+	}
+
+	before, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Execute(JobContext{}, &nexus.Job{Type: "SERVICE_START", Payload: map[string]string{
+		"service": "llamacpp",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(manifestPath)
+	if err != nil || !slices.Equal(before, after) {
+		t.Fatalf("absent extra_args changed manifest: %v", err)
+	}
+
+	probes := 0
+	h.dockerServiceRunningFn = func(string) bool { probes++; return false }
+	if _, err := start("llamacpp", `["--port","1"]`); err == nil || !strings.Contains(err.Error(), "--port") {
+		t.Fatalf("refused flag did not fail the start: %v", err)
+	}
+	if probes != 0 {
+		t.Fatalf("refused flag reached engine probe: %d", probes)
+	}
+	if got, err := os.ReadFile(manifestPath); err != nil || !slices.Equal(got, before) {
+		t.Fatalf("refused flag changed manifest: %v", err)
+	}
+	if _, err := start("bonsai", `["--ple","/elsewhere/side.gguf"]`); err == nil {
+		t.Fatal("path outside /models was accepted")
+	}
+	if _, err := start("llamacpp", `null`); err == nil {
+		t.Fatal("non-list payload was accepted")
+	}
+	if _, _, err := h.applyServiceStartExtraArgs(manifestService{Name: "llamacpp", Type: "native"},
+		map[string]string{"extra_args": `["-c","4096"]`}); err == nil {
+		t.Fatal("native service accepted compose-only arguments")
+	}
+	if _, err := h.Execute(JobContext{}, &nexus.Job{Type: "SERVICE_START", Payload: map[string]string{
+		"service": "llamacpp", "image": "example.invalid/image", "extra_args": `[]`,
+	}}); err == nil {
+		t.Fatal("inline service start silently accepted extra_args")
+	}
+	if _, err := start("llamacpp", `[]`); err != nil {
+		t.Fatalf("clearing list refused: %v", err)
+	}
+	m, err = h.loadManifest()
+	if err != nil || len(m.Services[0].ExtraArgs) != 0 {
+		t.Fatalf("empty list did not clear persisted args: %v %v", m, err)
 	}
 }
 
