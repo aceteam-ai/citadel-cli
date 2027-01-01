@@ -108,6 +108,11 @@ type LaunchOptions struct {
 	// sets it for every saved-profile session where profilePipeRequired holds.
 	// A runner that cannot honor it refuses the launch.
 	Pipe bool
+	// NoExternalProtocols keeps the browser from starting another program for
+	// a link or script to an external protocol (cobrowse_external_protocol.go).
+	// Effect-guard sessions set it. A runner that does not report honoring it
+	// fails the launch.
+	NoExternalProtocols bool
 }
 
 // devToolsActivePortFile is where a browser launched with
@@ -333,6 +338,15 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 		return nil, err
 	}
 	chrome := info.Path
+	env := os.Environ()
+	if lo.NoExternalProtocols {
+		if chrome, err = externalProtocolBrowser(chrome); err != nil {
+			return nil, err
+		}
+		if env, err = withExternalLaunchersBlocked(env, profileDir); err != nil {
+			return nil, err
+		}
+	}
 
 	var debugPort int
 	var pipe *profilePipe
@@ -376,7 +390,7 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 		argv = plan.wrap(browserUnit, argv)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = withDisplay(os.Environ(), display)
+	cmd.Env = withDisplay(env, display)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	if pipe != nil {
@@ -414,6 +428,8 @@ func launchXvfbAttempt(profileDir, startURL string, lo LaunchOptions, plan *scop
 		browserPID: pidOf(cmd),
 		xvfbPID:    pidOf(xvfb),
 		exited:     exited,
+
+		externalProtocolsBlocked: lo.NoExternalProtocols,
 	}
 	var bStart, xStart uint64
 	if plan != nil {

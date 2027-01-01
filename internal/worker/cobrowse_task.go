@@ -22,7 +22,6 @@ type CobrowseTaskHandler struct {
 	nodeID         string
 	engines        func(context.Context) []status.LocalEngine
 	browserEnabled func() bool
-	passcode       jobs.ShellGate
 }
 
 func (h *CobrowseTaskHandler) CanHandle(kind string) bool {
@@ -46,13 +45,6 @@ func (h *CobrowseTaskHandler) Execute(ctx context.Context, job *Job, _ StreamWri
 	}
 	if job.Payload == nil {
 		return nil, errors.New("missing cobrowse task payload")
-	}
-	if h.passcode.State == nil {
-		return refuse(jobs.DesktopRefusal(jobs.ReasonPasscodeUnavailable))
-	}
-	presented, _ := job.Payload[jobs.ShellPasscodePayloadKey].(string)
-	if reason := jobs.ShellGateReason(h.passcode, presented); reason != "" {
-		return refuse(jobs.DesktopRefusal(reason))
 	}
 	payload := make(map[string]any, len(job.Payload))
 	for key, value := range job.Payload {

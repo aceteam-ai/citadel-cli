@@ -1,6 +1,7 @@
 // Package declaredsession contains the node-local S1 declaration and storage
 // boundary. It neither launches processes nor reads device credentials. Config
-// edits are never written back by this package; clean exits use a durable overlay.
+// edits are never written back by this package (Store.AddDeclaration only
+// appends a new entry); clean exits use a durable overlay.
 package declaredsession
 
 import (

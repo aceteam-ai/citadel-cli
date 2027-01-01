@@ -294,6 +294,7 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		// Bare and neighboring live commands still reach startup.
 		housekeepingGuardSeen := false
 		seatGuardSeen := false
+		testrunGuardSeen := false
 		ciRunnerGuardSeen := false
 		firewallGuardSeen := false
 		workspaceShimGuardSeen := false
@@ -307,19 +308,21 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 						housekeepingGuardSeen = true
 					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isHarnessLocalCLI", 2):
 						seatGuardSeen = true
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isTestrunCommand", 3):
+						testrunGuardSeen = true
 					// The CI runner tree (citadel-cli#1536) runs as the CI
 					// account or as root from its unit: no node startup.
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isCIRunnerCommand", 3):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isCIRunnerCommand", 4):
 						ciRunnerGuardSeen = true
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isSandboxFirewallCommand", 4):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isSandboxFirewallCommand", 5):
 						firewallGuardSeen = true
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkspaceProxyShimCommand", 5):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkspaceProxyShimCommand", 6):
 						workspaceShimGuardSeen = true
 					// The desktop tray polls this one read-only leaf (citadel-cli#2136).
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkerStateCommand", 6):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isWorkerStateCommand", 7):
 						workerStateGuardSeen = true
 					// The exact read-only extraction plan leaf needs no node startup.
-					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isExtractPlanCommand", 7):
+					case auditedMetadataStartupGuard(guard, index, function.Body.List[2], "isExtractPlanCommand", 8):
 						extractGuardSeen = true
 					default:
 						t.Fatal("an unaudited top-level startup bypass was introduced")
@@ -329,6 +332,9 @@ func TestSessionAttachRootHookSkipsSharedStartup(t *testing.T) {
 		}
 		if !seatGuardSeen {
 			t.Fatal("local metadata guard was not audited")
+		}
+		if !testrunGuardSeen {
+			t.Fatal("local test run guard was not audited")
 		}
 		if !ciRunnerGuardSeen {
 			t.Fatal("ci-runner guard was not audited")

@@ -3,6 +3,7 @@ package platform
 import (
 	"errors"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -77,6 +78,15 @@ func TestCheckEffectStartURL(t *testing.T) {
 	}
 	if err := checkEffectStartURL("https://example.org/", nil); err != nil {
 		t.Errorf("unguarded start checked: %v", err)
+	}
+}
+
+// Each supported host reports proof after its native external-protocol
+// fixture. Other hosts stay refused.
+func TestEffectGuardExternalProtocolProofByHost(t *testing.T) {
+	want := runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	if got := externalProtocolLaunchProven(); got != want {
+		t.Fatalf("%s external-protocol proof = %v, want %v", runtime.GOOS, got, want)
 	}
 }
 

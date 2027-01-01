@@ -42,16 +42,12 @@ func TestWindowsSessionPipeACLExcludesOrdinaryUsers(t *testing.T) {
 	if err != nil || dacl == nil {
 		t.Fatalf("session pipe has no explicit DACL: %v", err)
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		t.Fatal(err)
-	}
+	// No owner-user ACE: a non-elevated token of the owner must not attach.
 	want := map[string]int{}
-	want[user.User.Sid.String()]++
-	want["S-1-5-18"]++     // Local System; may be the owner in a service.
+	want["S-1-5-18"]++     // Local System, the SCM service account.
 	want["S-1-5-32-544"]++ // Administrators
-	if dacl.AceCount != 3 {
-		t.Fatalf("session pipe has %d ACEs; want only owner, SYSTEM and Administrators", dacl.AceCount)
+	if dacl.AceCount != 2 {
+		t.Fatalf("session pipe has %d ACEs; want only SYSTEM and Administrators", dacl.AceCount)
 	}
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
