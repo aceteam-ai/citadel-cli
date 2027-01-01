@@ -3,7 +3,6 @@
 package cmd
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -406,9 +405,9 @@ func startServiceForHostMode(serviceName, composeFilePath string, probe func() i
 					// Interactive mode: prompt user
 					fmt.Printf("   ⚠️  Container %s exists but is %s.\n", containerName, status)
 					fmt.Print("   Recreate container? (Y/n) ")
-					response, err := bufio.NewReader(os.Stdin).ReadString('\n')
+					response, err := readConfirmationLine(os.Stdin)
 					if errors.Is(err, io.EOF) && response == "" {
-						return fmt.Errorf("container %s needs recreation; run from an interactive terminal to confirm", containerName)
+						return fmt.Errorf("container %s needs recreation; run from an interactive terminal to confirm, or pass --force to recreate it without asking", containerName)
 					} else if err != nil && !errors.Is(err, io.EOF) {
 						return fmt.Errorf("read recreation confirmation: %w", err)
 					}

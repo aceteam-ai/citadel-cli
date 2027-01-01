@@ -130,7 +130,7 @@ func TestExplicitStartRefusesEOFInsteadOfRecreating(t *testing.T) {
 	output, startErr := captureServiceStartOutput(t, func() error {
 		return startServiceForHost("sample", composePath, func() int { return 0 }, func(string) (string, bool) { return "", false })
 	})
-	if startErr == nil || !strings.Contains(startErr.Error(), "interactive terminal") || !strings.Contains(output, "Recreate container?") {
+	if startErr == nil || !strings.Contains(startErr.Error(), "interactive terminal") || !strings.Contains(startErr.Error(), "--force") || !strings.Contains(output, "Recreate container?") {
 		t.Fatalf("explicit EOF start: output=%q error=%v", output, startErr)
 	}
 	calls, err := os.ReadFile(logPath)
@@ -139,5 +139,52 @@ func TestExplicitStartRefusesEOFInsteadOfRecreating(t *testing.T) {
 	}
 	if strings.Contains(string(calls), "rm -f") || strings.Contains(string(calls), "compose -f") {
 		t.Fatalf("explicit EOF modified the container: %s", calls)
+	}
+}
+
+// Answers piped for several prompts in one run must each reach their own
+// prompt: the first start consumes only its line, so the second sees "n".
+func TestExplicitStartPipedAnswersReachEachPrompt(t *testing.T) {
+	composePath, logPath := managedServiceRestartFixture(t, "exited", "0")
+	answers, err := os.CreateTemp(t.TempDir(), "answers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer answers.Close()
+	if _, err := answers.WriteString("y\nn\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := answers.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	oldIn := os.Stdin
+	os.Stdin = answers
+	defer func() { os.Stdin = oldIn }()
+	start := func() error {
+		return startServiceForHost("sample", composePath, func() int { return 0 }, func(string) (string, bool) { return "", false })
+	}
+	if _, err := captureServiceStartOutput(t, start); err != nil {
+		t.Fatalf("first start (answer y): %v", err)
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "rm -f citadel-sample") {
+		t.Fatalf("confirmed start did not recreate: %s", calls)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, secondErr := captureServiceStartOutput(t, start)
+	if secondErr == nil || !strings.Contains(secondErr.Error(), "chose not to recreate") {
+		t.Fatalf("second start (answer n): %v", secondErr)
+	}
+	calls, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(calls), "rm -f") || strings.Contains(string(calls), "compose -f") {
+		t.Fatalf("declined start modified the container: %s", calls)
 	}
 }
