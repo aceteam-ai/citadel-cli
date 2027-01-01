@@ -54,6 +54,63 @@ func addGGUFBytes(total *uint64, value uint64) error {
 	return nil
 }
 
+// inheritSplitArchitectures binds each numbered shard to its first shard.
+// GGUF split writers keep model metadata on shard zero, so later shards may
+// carry only split keys and tensors. Work on a copy of the caller's headers.
+func inheritSplitArchitectures(headers []GGUFHeader) ([]GGUFHeader, error) {
+	result := append([]GGUFHeader(nil), headers...)
+	type shardSet struct {
+		count uint16
+		index map[uint16]int
+	}
+	sets := map[string]*shardSet{}
+	for i, header := range result {
+		match := hfShardName.FindStringSubmatch(path.Base(header.Path))
+		if header.SplitCount == 0 {
+			if match != nil {
+				return nil, fmt.Errorf("GGUF shard is missing split metadata")
+			}
+			continue
+		}
+		if match == nil {
+			return nil, fmt.Errorf("GGUF split metadata requires a numbered shard")
+		}
+		fileNo, _ := strconv.Atoi(match[2])
+		fileCount, _ := strconv.Atoi(match[3])
+		if fileNo != int(header.SplitNo)+1 || fileCount != int(header.SplitCount) ||
+			header.SplitCount < 2 || header.SplitNo >= header.SplitCount {
+			return nil, fmt.Errorf("GGUF split metadata differs from shard name")
+		}
+		key := path.Join(path.Dir(header.Path), strings.ToLower(match[1]))
+		set := sets[key]
+		if set == nil {
+			set = &shardSet{count: header.SplitCount, index: map[uint16]int{}}
+			sets[key] = set
+		}
+		if set.count != header.SplitCount {
+			return nil, fmt.Errorf("inconsistent GGUF split count")
+		}
+		if _, duplicate := set.index[header.SplitNo]; duplicate {
+			return nil, fmt.Errorf("duplicate GGUF split shard")
+		}
+		set.index[header.SplitNo] = i
+	}
+	for _, set := range sets {
+		first, present := set.index[0]
+		if !present || len(set.index) != int(set.count) || result[first].Architecture == "" {
+			return nil, fmt.Errorf("incomplete GGUF split architecture")
+		}
+		architecture := result[first].Architecture
+		for _, i := range set.index {
+			if result[i].Architecture != "" && result[i].Architecture != architecture {
+				return nil, fmt.Errorf("mixed GGUF split architectures")
+			}
+			result[i].Architecture = architecture
+		}
+	}
+	return result, nil
+}
+
 // PlanGGUFFit uses measured free capacity and tensor extents. The Qwen4Exp
 // n-gram table remains disk backed; routed experts may move to system RAM.
 // Other architectures must fit their complete weights on the GPU.
@@ -62,6 +119,11 @@ func PlanGGUFFit(headers []GGUFHeader, hardware GGUFHardware, contextTokens uint
 		hardware.GPUFreeBytes == 0 || hardware.RAMFreeBytes == 0 || hardware.DiskFreeBytes == 0 ||
 		contextTokens == 0 || contextTokens > 1<<20 {
 		return GGUFFit{}, fmt.Errorf("incomplete GGUF planning inputs")
+	}
+	var err error
+	headers, err = inheritSplitArchitectures(headers)
+	if err != nil {
+		return GGUFFit{}, err
 	}
 	result := GGUFFit{ContextTokens: contextTokens}
 	var always, vision uint64

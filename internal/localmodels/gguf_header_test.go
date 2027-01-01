@@ -44,6 +44,87 @@ func fixtureGGUFHeader(t *testing.T) ([]byte, uint64) {
 	return b.Bytes(), dataStart + 160
 }
 
+func fixtureSplitGGUFHeader(t *testing.T, splitNo, splitCount uint16, architecture, tensor string) ([]byte, uint64) {
+	t.Helper()
+	var b bytes.Buffer
+	put := func(v any) {
+		if err := binary.Write(&b, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	str := func(s string) { put(uint64(len(s))); b.WriteString(s) }
+	b.WriteString("GGUF")
+	put(uint32(3))
+	put(uint64(1))
+	metadataCount := uint64(3)
+	if architecture != "" {
+		metadataCount++
+	}
+	put(metadataCount)
+	if architecture != "" {
+		str("general.architecture")
+		put(uint32(8))
+		str(architecture)
+	}
+	str("split.no")
+	put(uint32(2))
+	put(splitNo)
+	str("split.count")
+	put(uint32(2))
+	put(splitCount)
+	str("split.tensors.count")
+	put(uint32(5))
+	put(int32(2))
+	str(tensor)
+	put(uint32(1))
+	put(uint64(8))
+	put(uint32(1))
+	put(uint64(0))
+	dataStart := uint64(b.Len()+31) &^ 31
+	return b.Bytes(), dataStart + 64
+}
+
+func TestSplitGGUFInheritsFirstShardArchitecture(t *testing.T) {
+	firstPrefix, firstSize := fixtureSplitGGUFHeader(t, 0, 2, "qwen4exp", "output.weight")
+	secondPrefix, secondSize := fixtureSplitGGUFHeader(t, 1, 2, "", "per_layer_token_embd.weight")
+	first, err := ParseGGUFHeader(firstPrefix, firstSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ParseGGUFHeader(secondPrefix, secondSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Path = "model-00001-of-00002.gguf"
+	second.Path = "model-00002-of-00002.gguf"
+	hardware := GGUFHardware{GPUFreeBytes: 24_500_000_000, RAMFreeBytes: 52_000_000_000,
+		DiskFreeBytes: 100_000_000_000, Driver: "cuda"}
+	plan, err := PlanGGUFFit([]GGUFHeader{first, second}, hardware, 32768, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.LazyDiskBytes != 64 || plan.DownloadBytes != firstSize+secondSize {
+		t.Fatalf("split tensor sizes were lost: %+v", plan)
+	}
+	if second.Architecture != "" {
+		t.Fatal("planner mutated the caller's shard header")
+	}
+	if _, err := PlanGGUFFit([]GGUFHeader{second}, hardware, 32768, false); err == nil {
+		t.Fatal("later shard was accepted without shard one")
+	}
+	second.SplitCount = 3
+	if _, err := PlanGGUFFit([]GGUFHeader{first, second}, hardware, 32768, false); err == nil {
+		t.Fatal("mismatched split metadata was accepted")
+	}
+}
+
+func TestSplitGGUFFirstShardRequiresArchitecture(t *testing.T) {
+	prefix, size := fixtureSplitGGUFHeader(t, 0, 2, "", "output.weight")
+	if _, err := ParseGGUFHeader(prefix, size); err == nil {
+		t.Fatal("first shard without architecture was accepted")
+	}
+}
+
 func TestParseGGUFHeaderUsesTensorExtents(t *testing.T) {
 	prefix, size := fixtureGGUFHeader(t)
 	header, err := ParseGGUFHeader(prefix, size)
