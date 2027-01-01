@@ -89,21 +89,27 @@ func engineGPUBlockReason(name string) string {
 	if len(caps) == 0 {
 		return "gpu_capability_unknown"
 	}
+	// A device known to be too old outweighs one that could not be read, the
+	// precedence services.ComputeCapFitFor applies, so the reason does not
+	// depend on the order nvidia-smi lists the devices in.
+	reason := ""
 	for _, cap := range caps {
 		parts := strings.Split(cap, ".")
 		if len(parts) != 2 {
-			return "gpu_capability_unknown"
+			reason = "gpu_capability_unknown"
+			continue
 		}
 		major, majorErr := strconv.Atoi(parts[0])
 		minor, minorErr := strconv.Atoi(parts[1])
 		if majorErr != nil || minorErr != nil || major < 0 || minor < 0 {
-			return "gpu_capability_unknown"
+			reason = "gpu_capability_unknown"
+			continue
 		}
 		if major < 8 || major == 8 && minor < 6 {
 			return "gpu_unsupported"
 		}
 	}
-	return ""
+	return reason
 }
 
 // diskHeadroomBlocked reports whether the node's disk state should block

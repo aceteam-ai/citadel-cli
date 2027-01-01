@@ -44,7 +44,9 @@ import (
 // going to fail instead of surfacing an actionable error immediately.
 type SwapPreflightBlockedError struct {
 	Backend string
-	Reason  string // one of "image_missing" | "weights_missing" | "disk_pressure"
+	// One of "image_missing" | "weights_missing" | "disk_pressure" |
+	// "gpu_unsupported" | "gpu_capability_unknown".
+	Reason string
 }
 
 func (e *SwapPreflightBlockedError) Error() string {

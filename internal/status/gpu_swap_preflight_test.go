@@ -18,6 +18,8 @@ func TestEngineGPUBlockReason(t *testing.T) {
 		{"next-major", []string{"9.0"}, ""},
 		{"mixed-devices", []string{"8.6", "7.5"}, "gpu_unsupported"},
 		{"unresolved-device", []string{"8.6", "unknown"}, "gpu_capability_unknown"},
+		{"unsupported-after-unknown", []string{"unknown", "7.5"}, "gpu_unsupported"},
+		{"unknown-after-unsupported", []string{"7.5", "unknown"}, "gpu_unsupported"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

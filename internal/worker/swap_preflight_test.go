@@ -48,10 +48,10 @@ func TestSwap_PreflightBlocked_ReturnsTypedErrorNotStart(t *testing.T) {
 	}
 }
 
-// TestSwap_PreflightBlocked_EachReasonSurfaces pins the three reason strings
+// TestSwap_PreflightBlocked_EachReasonSurfaces pins the reason strings
 // EngineServeablePreflight can hand back, end to end through EnsureResident.
 func TestSwap_PreflightBlocked_EachReasonSurfaces(t *testing.T) {
-	for _, reason := range []string{"image_missing", "weights_missing", "disk_pressure"} {
+	for _, reason := range []string{"image_missing", "weights_missing", "disk_pressure", "gpu_unsupported", "gpu_capability_unknown"} {
 		t.Run(reason, func(t *testing.T) {
 			ctrl := newMockController()
 			m := newTestManager(ctrl)
