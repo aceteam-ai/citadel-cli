@@ -249,6 +249,56 @@ The matching closed param schema is:
 {"type":"object","additionalProperties":false,"properties":{"max_bytes":{"type":"integer","minimum":1,"maximum":50331648}}}
 ```
 
+### Record matching: `prl-keygen`, `prl-encode`, `prl-match` (citadel-cli#2865)
+
+Three attested builtins for privacy-preserving record linkage. Like
+`local-flow-run` they run only for a job on this node's own organization
+stream, and every result carries a signed receipt whose binding names the
+runner, template, node, organization, job and key fingerprint. `internal/prl`
+owns the construction and its refusals; `cmd/template_builtin_prl.go` owns the
+params, the key location and the inline report. Keys live outside the
+workspace, under `<node config dir>/prl-keys/org-<sha256(org id)[:8]>/`, one
+owner-only directory per organization and one 32-byte, mode 0600 file per key.
+A key is never returned, logged or written to the workspace. Every run loads
+its key before it opens any input, so a missing key refuses before data is
+read.
+
+- `prl-keygen`: no inputs, no outputs. Creates the named key and reports its
+  fingerprint (first 16 bytes, hex, of HMAC-SHA256 of a fixed constant, never
+  the key). An existing key is never replaced; a second run refuses.
+- `prl-encode`: one CSV input with a header row. `fields` maps `name`, `dob`
+  (required) and optional `postal_code`, `health_number` and `row_id` to column
+  headers. It normalizes each field (`prl.Normalize`), drops rows without a
+  name or a parseable date of birth (`YYYY-MM-DD`, `YYYY/MM/DD`, `YYYYMMDD`),
+  and writes `encoded.prl.jsonl`: a header line with the parameters and key
+  fingerprint, then per row the row id (the `row_id` column, unique, or
+  `row-<n>`), the deterministic HMAC-SHA256 key, the CLK Bloom filter and the
+  keyed blocking tokens. `filter_bits` (multiple of 64 in 512..4096, default
+  1024), `hash_count` (1..64, default 20) and `blip_flip_probability` (0..0.25,
+  default 0, no noise) are optional.
+- `prl-match`: two encoded files. Both headers must carry the loaded key's
+  fingerprint (`prl.ErrKeyFingerprintMismatch`) and the same filter length,
+  hash count and field set (`prl.ErrParameterMismatch`). Equal deterministic
+  keys are `exact` pairs; other rows sharing a blocking token are scored by
+  Dice coefficient and kept at `threshold` (default 0.80) as `possible`, at
+  `high_threshold` (default 0.90) as `high`. It writes `pairs.csv`
+  (`row_id_a,row_id_b,score,tier`).
+
+The closed input schemas are `prlKeygenInputSchema`, `prlEncodeInputSchema` and
+`prlMatchInputSchema` in `cmd/template_builtin_prl.go`, pinned against the
+schema gate by `TestPRLInputSchemasPassTheClosedGate`.
+
+The row cap is `prl.MaxRowsPerRun` (2 million) per run, both files together
+for a match. Reports contain only numbers, hashes, the key fingerprint and
+fixed field and tier words: tier counts, a score histogram in the fixed
+`prl.HistogramEdges` buckets with any bucket under `prl.MinBucketCount` merged
+upward, the parameters, input and output SHA-256 and durations. Row ids, pairs
+and encodings stay in the node-local output files. The construction constants
+are pinned by `internal/prl/testdata/vectors.json`; checking them against the
+platform's reference vectors, and Parquet input, are not done yet. Tests:
+`internal/prl/prl_test.go`, `cmd/template_builtin_prl_test.go` (including a
+canary that no source marker reaches a report, error or log).
+
 Regression tests include the four independent review probes at original head
 `e6375a723be5894e392f98cfb19f52c386aa3a5c`. Run the guard-removal suite with
 `go run ./scripts/test_job_template_mutations.go`; its temporary Go overlays do

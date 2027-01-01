@@ -1,0 +1,74 @@
+{
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "key_fingerprint": "2fed375c247767274eb957c88b55637d",
+  "params": {
+    "filter_bits": 1024,
+    "hash_count": 20,
+    "fields": [
+      "name",
+      "dob",
+      "postal_code"
+    ],
+    "blip_flip_probability": 0
+  },
+  "rows": [
+    {
+      "name": "Jane Q. Smith",
+      "dob": "1980-02-03",
+      "postal_code": "K1A 0B1",
+      "det_key": "984f04cfe7d54677a3ad85523937fa6fd4ad7997b51df1548317bfe9bfde7d61",
+      "clk_hex": "a81c0a24360144544058ba0c7744d11a3046333060604222c8c12901d822695aa29047fc20c813210e84044ef8896c274440731c040823436fd0a021501b3c6f80822fc1624320a0fed31911193310e4890c00d2c3663c6f40271d90e128019b1e84288820319c081294574323e38666358a85508119c2506003288b821f882f",
+      "blocks": [
+        "78128aa5e225e968",
+        "714496999fc271fc",
+        "a5ad86d8ad6a983b"
+      ],
+      "popcount": 379
+    },
+    {
+      "name": "Jane Smith",
+      "dob": "1980-02-03",
+      "postal_code": "K1A 0B1",
+      "det_key": "756a4b77ec585d1a174a3fc977ef4d8c367c13c5b556102dbfe496cc055be7a2",
+      "clk_hex": "a81c0a24360044544058ba047744d11a3006333060604222c8c12901d022695aa29007fc20c811210e84044cf8896c274440631c040823416fd0a021100b3c4f80822dc1624220a0fec31911193300e4090c0092c3663c6f40251d90e028019b1e84288820319c081294534323e38646158a85508019c2506003208b821f882f",
+      "blocks": [
+        "78128aa5e225e968",
+        "714496999fc271fc",
+        "a5ad86d8ad6a983b"
+      ],
+      "popcount": 354
+    },
+    {
+      "name": "Jayne Smyth",
+      "dob": "1980-02-03",
+      "postal_code": "K1A0B1",
+      "det_key": "5df95c333474aac6567f275aa70ae06f88ef3b5b187bc0f70d4566e28405aff9",
+      "clk_hex": "a81c0a241400445528193a0e7544d1983046a33020e0462280c12901d0206b18a2b007f428c151210ec6064cf888ec37c4c06618240923486fe8a9215a0a7c5f80800dc1424220e4fee25911191300e0090c0096ca66396740251890e028019b16853808a0351c081094534323eb86461586855080098250600320c9821f902f",
+      "blocks": [
+        "78128aa5e225e968",
+        "714496999fc271fc",
+        "a5ad86d8ad6a983b"
+      ],
+      "popcount": 363
+    },
+    {
+      "name": "Robert Brown",
+      "dob": "1975-11-30",
+      "postal_code": "M5V 2T6",
+      "det_key": "a54efd0fd0fb979288387f28b18e26d25e4329ee231f032ed630b5eb46f37bac",
+      "clk_hex": "e8e288338b987024a701458d72a9174ef133d04078592d9e040340ac9208d4065a290833515e4032d0d10c0a8014c0184e0403240286d2808325a0a004700b84400e2d9003206590020c1528c96c0200a0160da0420a90241ca9000b4022846912a04b909b512014010aab6031c084f0d902654e17fe7500eec366552a59b1c1",
+      "blocks": [
+        "92265abbcbfa7ad0",
+        "e168f5063ba2857c",
+        "1ce6346d4f494201"
+      ],
+      "popcount": 359
+    }
+  ],
+  "dice_from_row0": [
+    "1.000000",
+    "0.965894",
+    "0.849057",
+    "0.344173"
+  ]
+}
