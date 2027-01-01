@@ -67,6 +67,27 @@ func newBridgeTestServer(t *testing.T, vncAddr string) (*httptest.Server, *Bridg
 	return srv, b
 }
 
+func TestBridgeLivePermissionGate(t *testing.T) {
+	allowed := false
+	b := NewBridge(Config{Allowed: func() bool { return allowed }})
+	request := func() int {
+		rec := httptest.NewRecorder()
+		b.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		return rec.Code
+	}
+	if got := request(); got != http.StatusForbidden {
+		t.Fatalf("Desktop off: got %d, want 403", got)
+	}
+	allowed = true
+	if got := request(); got == http.StatusForbidden {
+		t.Fatal("Desktop grant did not reach the WebSocket handler")
+	}
+	allowed = false
+	if got := request(); got != http.StatusForbidden {
+		t.Fatalf("Desktop revoked: got %d, want 403", got)
+	}
+}
+
 func wsURL(httpURL string) string {
 	return "ws" + strings.TrimPrefix(httpURL, "http")
 }
@@ -192,7 +213,8 @@ func TestBridgeStartAndShutdown(t *testing.T) {
 	port := probe.Addr().(*net.TCPAddr).Port
 	probe.Close()
 
-	b := NewBridge(Config{ListenPort: port, VNCAddress: vncAddr})
+	listening := make(chan struct{}, 1)
+	b := NewBridge(Config{ListenPort: port, VNCAddress: vncAddr, OnListening: func() { listening <- struct{}{} }})
 	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -214,6 +236,11 @@ func TestBridgeStartAndShutdown(t *testing.T) {
 	}
 	if dialErr != nil {
 		t.Fatalf("bridge never started listening: %v", dialErr)
+	}
+	select {
+	case <-listening:
+	default:
+		t.Fatal("bound listener was not reported")
 	}
 
 	// Verify it actually serves a websocket upgrade.

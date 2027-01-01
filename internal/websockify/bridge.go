@@ -49,6 +49,11 @@ type Config struct {
 	// Logger, if non-nil, receives debug/error messages. A nil Logger
 	// discards all messages.
 	Logger Logger
+	// Allowed is checked before every upgrade, including during a permission
+	// transition before the bridge's watcher has stopped its listener.
+	Allowed func() bool
+	// OnListening reports that the loopback listener has bound successfully.
+	OnListening func()
 }
 
 // Bridge is a WebSocket-to-TCP bridge server.
@@ -121,6 +126,10 @@ func (b *Bridge) Handler() http.Handler {
 }
 
 func (b *Bridge) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	if b.cfg.Allowed != nil && !b.cfg.Allowed() {
+		http.Error(w, "desktop permission required", http.StatusForbidden)
+		return
+	}
 	ws, err := b.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		// Upgrade already wrote an error response on failure.
@@ -260,6 +269,9 @@ func (b *Bridge) Start(ctx context.Context) error {
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		return fmt.Errorf("websockify: listen on %s: %w", srv.Addr, err)
+	}
+	if b.cfg.OnListening != nil {
+		b.cfg.OnListening()
 	}
 
 	go func() {

@@ -639,6 +639,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	stopPermissionExpiryMonitor := startPermissionExpiryMonitor(ctx, nodePermissionsDir())
 	defer stopPermissionExpiryMonitor()
 	workAppliedPermissions := loadNodePermissions()
+	desktopApplied := &atomic.Bool{}
 	if warning := sensitiveCapabilityPasscodeWarning(workAppliedPermissions); warning != "" {
 		fmt.Fprintln(os.Stderr, warning)
 	}
@@ -1981,6 +1982,7 @@ func runWork(cmd *cobra.Command, args []string) {
 	var statusReadValidator terminal.TokenValidator
 	var statusReadOrgID string
 	var runningControlPort int
+	desktopStatusAvailable := false
 	if workStatusPort > 0 {
 		serverCfg := status.ServerConfig{
 			Port:        workStatusPort,
@@ -2030,30 +2032,17 @@ func runWork(cmd *cobra.Command, args []string) {
 
 		statusReadValidator, statusReadOrgID = serverCfg.TokenValidator, serverCfg.OrgID
 
-		// Register desktop endpoints when permissions allow and auth is available.
-		// The handlers perform per-request readiness checks, so VNC does not need
-		// to be running at startup -- a VNC server started later will be picked up
-		// automatically without restarting citadel work.
-		permsForDesktop := workAppliedPermissions
-		if permsForDesktop.Desktop {
-			if serverCfg.TokenValidator != nil {
-				serverCfg.EnableDesktop = true
-				// Per-node passcode gate for the direct-mesh desktop endpoints
-				// (aceteam#6524). Loaded fresh per request so a rotated passcode is
-				// honored without a worker restart; fails closed when unset.
-				serverCfg.PasscodeVerifier = func(pin string) bool {
-					return loadNodePermissions().VerifyPasscode(pin)
-				}
-				Debug("desktop API enabled (per-request VNC readiness checks)")
-				// Bundle VNC startup so the shared desktop works with zero
-				// manual `citadel vnc enable` (#483). Idempotent, headless-safe,
-				// loopback-bound; non-fatal so a missing x11vnc never blocks the worker.
-				if verr := platform.EnsureGatewayVNC(platform.DefaultVNCPort); verr != nil {
-					fmt.Fprintf(os.Stderr, "   - desktop VNC not auto-started: %v\n", verr)
-				}
-			} else {
-				fmt.Fprintln(os.Stderr, "   - desktop permission granted but API disabled (no org ID for auth)")
+		// Keep authenticated desktop routes registered across permission changes.
+		// DesktopAllowed strictly checks the live policy on every request.
+		if serverCfg.TokenValidator != nil {
+			serverCfg.EnableDesktop = true
+			desktopStatusAvailable = true
+			serverCfg.PasscodeVerifier = func(pin string) bool {
+				return loadNodePermissions().VerifyPasscode(pin)
 			}
+			Debug("desktop API registered (live permission and VNC readiness checks)")
+		} else if workAppliedPermissions.Desktop {
+			fmt.Fprintln(os.Stderr, "   - desktop permission granted but API disabled (no org ID for auth)")
 		}
 
 		// Gate the MUTATING control endpoints (SSH-key injection) behind a
@@ -2441,7 +2430,7 @@ func runWork(cmd *cobra.Command, args []string) {
 				} else {
 					// Include current permissions in heartbeat
 					apiPublisher.SetPermissionsProvider(func() *heartbeat.PermissionState {
-						return currentPermissionsForHeartbeat(workAppliedPermissions)
+						return currentPermissionsForHeartbeatLiveDesktop(workAppliedPermissions, desktopApplied, nodeDesktopAllowed)
 					})
 					if autoStop != nil {
 						apiPublisher.SetOnStatus(func(s *status.NodeStatus) { autoStop.Reconcile(s) })
@@ -2541,7 +2530,7 @@ func runWork(cmd *cobra.Command, args []string) {
 			} else {
 				// Include current permissions in heartbeat
 				redisPublisher.SetPermissionsProvider(func() *heartbeat.PermissionState {
-					return currentPermissionsForHeartbeat(workAppliedPermissions)
+					return currentPermissionsForHeartbeatLiveDesktop(workAppliedPermissions, desktopApplied, nodeDesktopAllowed)
 				})
 				if autoStop != nil {
 					redisPublisher.SetOnStatus(func(s *status.NodeStatus) { autoStop.Reconcile(s) })
@@ -2838,34 +2827,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		vncAddr := fmt.Sprintf("127.0.0.1:%d", workGatewayVNC)
 		embeddingAddr := fmt.Sprintf("127.0.0.1:%d", workGatewayEmbedding)
 
-		// Start the in-process websockify bridge when desktop permissions allow.
-		// The gateway proxies "/vnc/..." to vncAddr (workGatewayVNC, e.g. 6080)
-		// as a raw byte pump, but x11vnc only speaks raw RFB over TCP on 5900.
-		// This bridge terminates the browser's WebSocket and forwards RFB bytes
-		// to the TCP VNC port, which is the role classic websockify plays.
-		//
-		// The bridge is started unconditionally when desktop is permitted.
-		// Per-connection VNC dial uses retry with backoff, so a VNC server
-		// started after "citadel work" is picked up automatically.
 		gatewayPerms := workAppliedPermissions
-		if gatewayPerms.Desktop {
-			gatewayVNC := platform.GetVNCManager()
-			vncPort := gatewayVNC.Port()
-			if vncPort == 0 {
-				vncPort = platform.DefaultVNCPort
-			}
-			bridge := websockify.NewBridge(websockify.Config{
-				ListenPort: workGatewayVNC,
-				VNCAddress: fmt.Sprintf("127.0.0.1:%d", vncPort),
-				Logger:     Debug,
-			})
-			fmt.Printf("   - VNC bridge: ws://127.0.0.1:%d -> 127.0.0.1:%d (websockify, lazy connect)\n", workGatewayVNC, vncPort)
-			go func() {
-				if err := bridge.Start(ctx); err != nil && err != context.Canceled {
-					fmt.Fprintf(os.Stderr, "   - Warning: VNC bridge error: %v\n", err)
-				}
-			}()
-		}
 
 		// Create gateway server
 		gw := gateway.NewServer(gateway.Config{
@@ -3121,6 +3083,34 @@ func runWork(cmd *cobra.Command, args []string) {
 				fmt.Fprintf(os.Stderr, "   - Warning: Gateway error: %v\n", err)
 			}
 		}()
+	}
+	if desktopStatusAvailable || workGateway {
+		desktopWatcher := &workDesktopPermissionWatcher{
+			allowed:         nodeDesktopAllowed,
+			ensureVNC:       func() error { return platform.EnsureGatewayVNC(platform.DefaultVNCPort) },
+			statusAvailable: desktopStatusAvailable,
+			applied:         desktopApplied,
+			onError: func(err error) {
+				fmt.Fprintf(os.Stderr, "   - Desktop listener unavailable: %v\n", err)
+			},
+		}
+		if workGateway {
+			desktopWatcher.startBridge = func(bridgeCtx context.Context, onListening func()) error {
+				vncPort := platform.GetVNCManager().Port()
+				if vncPort == 0 {
+					vncPort = platform.DefaultVNCPort
+				}
+				bridge := websockify.NewBridge(websockify.Config{
+					ListenPort:  workGatewayVNC,
+					VNCAddress:  fmt.Sprintf("127.0.0.1:%d", vncPort),
+					Logger:      Debug,
+					Allowed:     nodeDesktopAllowed,
+					OnListening: onListening,
+				})
+				return bridge.Start(bridgeCtx)
+			}
+		}
+		go desktopWatcher.run(ctx, 2*time.Second)
 	}
 
 	// Caller-node mesh chat client socket (deny-by-default): lets a listed local
@@ -4675,6 +4665,18 @@ func permissionsToHeartbeat(p *config.Permissions) *heartbeat.PermissionState {
 func currentPermissionsForHeartbeat(applied *config.Permissions) *heartbeat.PermissionState {
 	desired := loadNodePermissions()
 	return permissionsToHeartbeatWithApplied(desired, applied)
+}
+
+func currentPermissionsForHeartbeatLiveDesktop(applied *config.Permissions, desktopApplied *atomic.Bool, allowed func() bool) *heartbeat.PermissionState {
+	return permissionsToHeartbeatWithAppliedLiveDesktop(loadNodePermissions(), applied, desktopApplied.Load() && allowed())
+}
+
+func permissionsToHeartbeatWithAppliedLiveDesktop(desired, applied *config.Permissions, desktopApplied bool) *heartbeat.PermissionState {
+	state := permissionsToHeartbeatWithApplied(desired, applied)
+	if state != nil && state.Applied != nil {
+		state.Applied.Desktop = desktopApplied
+	}
+	return state
 }
 
 // Explicit lifecycle ownership: imports/constructors/getters never probe. The

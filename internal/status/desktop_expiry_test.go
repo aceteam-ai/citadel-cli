@@ -3,11 +3,66 @@ package status
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/aceteam-ai/citadel-cli/internal/config"
 )
+
+func TestDesktopRoutesRegisteredBeforePermissionGrant(t *testing.T) {
+	dir := t.TempDir()
+	p := config.DefaultPermissions()
+	if err := config.SavePermissions(dir, p); err != nil {
+		t.Fatal(err)
+	}
+	allowed := func() bool {
+		current, err := config.LoadPermissionsStrict(dir)
+		return err == nil && current.Desktop
+	}
+	s := NewServer(ServerConfig{
+		TokenValidator: &mockTokenValidator{validToken: "valid"},
+		OrgID:          "org", EnableDesktop: true,
+		DesktopAllowed: allowed,
+	}, nil)
+	mux := s.buildMux()
+	for _, path := range []string{"/api/screenshot", "/api/actions"} {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, request)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("%s was not registered before the grant: %d", path, response.Code)
+		}
+	}
+	gate := s.requireAuth(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	request := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/api/screenshot", nil)
+		req.Header.Set("Authorization", "Bearer valid")
+		rec := httptest.NewRecorder()
+		gate(rec, req)
+		return rec.Code
+	}
+	if got := request(); got != http.StatusForbidden {
+		t.Fatalf("Desktop off: got %d, want 403", got)
+	}
+	deadline := time.Now().Add(time.Hour)
+	if err := p.SetSurface("desktop", true, &deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SavePermissions(dir, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(); got != http.StatusOK {
+		t.Fatalf("Desktop on without rebuilding routes: got %d, want 200", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "permissions.yaml"), []byte("desktop: [broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(); got != http.StatusForbidden {
+		t.Fatalf("unreadable policy: got %d, want 403", got)
+	}
+}
 
 func TestDirectDesktopRoutesRecheckLivePermission(t *testing.T) {
 	dir := t.TempDir()
