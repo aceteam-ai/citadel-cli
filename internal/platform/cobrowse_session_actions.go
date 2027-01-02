@@ -1085,6 +1085,12 @@ func (m *CobrowseSessionManager) PageState(id string) (PageState, error) {
 // Idempotent (calling it while already handed off is a no-op success),
 // mirroring CobrowseManager.Handoff.
 func (m *CobrowseSessionManager) Handoff(id string) (CobrowseSessionStatus, error) {
+	return m.handoff(id, false)
+}
+
+// handoff's trace option is private until an owner-authorized job contract is wired.
+// A repeated handoff never changes the original recording choice.
+func (m *CobrowseSessionManager) handoff(id string, trace bool) (CobrowseSessionStatus, error) {
 	s, err := m.sessionForAction(id)
 	if err != nil {
 		return CobrowseSessionStatus{}, err
@@ -1093,6 +1099,13 @@ func (m *CobrowseSessionManager) Handoff(id string) (CobrowseSessionStatus, erro
 	if s.proc == nil {
 		s.mu.Unlock()
 		return CobrowseSessionStatus{}, ErrNotStarted
+	}
+	if !s.explicitHandoff {
+		if trace {
+			s.handoffTrace = &handoffTrace{active: true}
+		} else {
+			s.handoffTrace = nil
+		}
 	}
 	s.explicitHandoff = true
 	if l := s.recordingDriver; l != nil {
@@ -1123,6 +1136,7 @@ func (m *CobrowseSessionManager) Resume(id string) (CobrowseSessionStatus, error
 	if s.explicitHandoff {
 		s.console.dropUntilNow() // the human's turn stays out of the console capture
 	}
+	s.endHandoffTraceLocked()
 	s.explicitHandoff = false
 	s.mu.Unlock()
 	s.persistRecord()

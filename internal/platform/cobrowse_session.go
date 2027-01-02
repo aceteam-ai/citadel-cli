@@ -457,6 +457,8 @@ type cobrowseSession struct {
 	// explicitHandoff blocks agent actions and enables viewer input until
 	// resume, even if the viewer temporarily disconnects.
 	explicitHandoff bool
+	// handoffTrace is opt-in, session-local metadata. No job enables it yet.
+	handoffTrace *handoffTrace
 	// recordingDriver is revoked under mu on handoff or any viewer input.
 	recordingDriver *RecordingDriverLease
 	// recordingClosed stays set once teardown begins, including a recovery stop
@@ -1301,6 +1303,7 @@ func (s *cobrowseSession) teardown() error {
 	defer s.teardownMu.Unlock()
 	s.mu.Lock()
 	s.closeRecordingDriverLocked()
+	s.endHandoffTraceLocked()
 	proc := s.proc
 	s.proc = nil
 	effectWatcher := s.effectWatcher
