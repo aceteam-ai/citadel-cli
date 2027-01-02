@@ -161,6 +161,31 @@ def step_label(argv):
             return f'go {argv[1]}'
         elif tool == 'bash':
             return 'homebrew tap'
+        elif tool == 'xcrun':
+            if argv[1:3] == ['notarytool', 'submit']:
+                return 'notary submit'
+            if argv[1:3] == ['notarytool', 'history']:
+                return 'notary history'
+            if argv[1:3] == ['stapler', 'staple']:
+                return 'stapler staple'
+            if argv[1:3] == ['stapler', 'validate']:
+                return 'stapler validate'
+        elif tool == 'codesign':
+            if argv[1:3] == ['--force', '--sign']:
+                return 'codesign sign'
+            if argv[1:2] == ['--verify']:
+                return 'codesign verify'
+        elif tool == 'spctl' and argv[1:2] == ['--assess']:
+            return 'gatekeeper assess'
+        elif tool == 'hdiutil':
+            if argv[1:2] == ['create']:
+                return 'disk image create'
+            if argv[1:2] == ['attach']:
+                return 'disk image attach'
+            if argv[1:2] == ['detach']:
+                return 'disk image detach'
+        elif tool == 'ditto' and argv[1:2] == ['-c']:
+            return 'archive'
     except IndexError:
         pass
     return 'release command'
@@ -173,6 +198,14 @@ class Runner:
     def run(self, argv, *, env=None, timeout=60):
         # Fixed errors only: gh stderr can contain remote data, and signing
         # errors can contain local key paths. Never echo argv or raw stderr.
+        label = step_label(argv)
+
+        def fail(detail):
+            raise Refused(
+                f'release command failed: {label} ({detail}); '
+                'inspect state before retrying, no automatic retries'
+            ) from None
+
         try:
             with tempfile.TemporaryFile() as output:
                 subprocess.run(
@@ -186,15 +219,20 @@ class Runner:
                 )
                 output.seek(0)
                 data = output.read((16 << 20) + 1)
-                require(len(data) <= 16 << 20, 'release command output exceeds bound')
-                return data.decode()
-        except (OSError, UnicodeError, subprocess.SubprocessError) as error:
-            code = getattr(error, 'returncode', None)
-            detail = f'exit {code}' if isinstance(code, int) else 'no exit status'
-            raise Refused(
-                f'release command failed: {step_label(argv)} ({detail}); '
-                'inspect state before retrying, no automatic retries'
-            ) from None
+                if len(data) > 16 << 20:
+                    fail('output exceeded bound')
+                return data.decode('utf-8')
+        except subprocess.TimeoutExpired:
+            fail(f'timed out after {timeout:g} s')
+        except OSError:
+            fail('could not start')
+        except UnicodeError:
+            fail('output was not UTF-8')
+        except subprocess.CalledProcessError as error:
+            code = error.returncode
+            fail(f'exit {code}' if isinstance(code, int) else 'could not start')
+        except subprocess.SubprocessError:
+            fail('could not start')
 
     def api(self, path):
         return json.loads(self.run(['gh', 'api', f'repos/{REPO}/{path}']))

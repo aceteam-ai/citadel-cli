@@ -1756,11 +1756,82 @@ class ReleaseDraftTests(unittest.TestCase):
             ('gh', 'release', 'create'): 'gh release',
             ('go', 'build', '-o', 'x'): 'go build',
             ('go', 'run', './scripts/releasesign'): 'go run',
+            ('xcrun', 'notarytool', 'submit', 'synthetic-secret'): 'notary submit',
+            ('xcrun', 'notarytool', 'history', 'synthetic-secret'): 'notary history',
+            ('xcrun', 'stapler', 'staple', 'synthetic-secret'): 'stapler staple',
+            ('xcrun', 'stapler', 'validate', 'synthetic-secret'): 'stapler validate',
+            ('codesign', '--force', '--sign', 'synthetic-secret'): 'codesign sign',
+            ('codesign', '--verify', 'synthetic-secret'): 'codesign verify',
+            ('spctl', '--assess', 'synthetic-secret'): 'gatekeeper assess',
+            ('hdiutil', 'create', 'synthetic-secret'): 'disk image create',
+            ('hdiutil', 'attach', 'synthetic-secret'): 'disk image attach',
+            ('hdiutil', 'detach', 'synthetic-secret'): 'disk image detach',
+            ('ditto', '-c', '-k', 'synthetic-secret'): 'archive',
+            ('xcrun', 'notarytool', 'secret-subcommand'): 'release command',
+            ('xcrun', 'stapler', 'secret-subcommand'): 'release command',
+            ('hdiutil', 'secret-subcommand'): 'release command',
             ('weird-tool', 'secret-arg'): 'release command',
             ('git', 'secret-subcommand'): 'release command',
         }
         for argv, label in cases.items():
-            self.assertEqual(release.step_label(list(argv)), label)
+            with self.subTest(argv=argv):
+                self.assertEqual(release.step_label(list(argv)), label)
+                if 'synthetic-secret' in argv:
+                    error = release.subprocess.CalledProcessError(
+                        1, list(argv), stderr=b'synthetic-secret-stderr'
+                    )
+                    with mock.patch.object(release.subprocess, 'run', side_effect=error):
+                        with self.assertRaises(release.Refused) as result:
+                            release.Runner(self.tmp.name).run(list(argv))
+                    self.assertIn(label + ' (exit 1)', str(result.exception))
+                    self.assertNotIn('synthetic-secret', str(result.exception))
+
+    def test_timeout_error_names_step_and_duration(self):
+        error = release.subprocess.TimeoutExpired(
+            ['xcrun', 'notarytool', 'submit', 'synthetic-secret'], 45,
+            output=b'synthetic-secret-output',
+        )
+        with mock.patch.object(release.subprocess, 'run', side_effect=error):
+            with self.assertRaises(release.Refused) as result:
+                release.Runner(self.tmp.name).run(
+                    ['xcrun', 'notarytool', 'submit', 'synthetic-secret'], timeout=45
+                )
+        self.assertIn('notary submit (timed out after 45 s)', str(result.exception))
+        self.assertNotIn('synthetic-secret', str(result.exception))
+
+    def test_start_error_names_step_without_exposing_path(self):
+        error = FileNotFoundError(2, 'synthetic-secret-error', 'synthetic-secret-path')
+        with mock.patch.object(release.subprocess, 'run', side_effect=error):
+            with self.assertRaises(release.Refused) as result:
+                release.Runner(self.tmp.name).run(
+                    ['spctl', '--assess', 'synthetic-secret-path']
+                )
+        self.assertIn('gatekeeper assess (could not start)', str(result.exception))
+        self.assertNotIn('synthetic-secret', str(result.exception))
+
+    def test_non_utf8_output_names_step_without_exposing_bytes(self):
+        def fake_run(argv, **kwargs):
+            kwargs['stdout'].write(b'\xffsynthetic-secret-output')
+
+        with mock.patch.object(release.subprocess, 'run', side_effect=fake_run):
+            with self.assertRaises(release.Refused) as result:
+                release.Runner(self.tmp.name).run(
+                    ['xcrun', 'stapler', 'validate', 'synthetic-secret-path']
+                )
+        self.assertIn('stapler validate (output was not UTF-8)', str(result.exception))
+        self.assertNotIn('synthetic-secret', str(result.exception))
+
+    def test_output_bound_names_step_without_exposing_output(self):
+        def fake_run(argv, **kwargs):
+            kwargs['stdout'].write(b'x' * ((16 << 20) + 1))
+
+        with mock.patch.object(release.subprocess, 'run', side_effect=fake_run):
+            with self.assertRaises(release.Refused) as result:
+                release.Runner(self.tmp.name).run(
+                    ['hdiutil', 'create', 'synthetic-secret-path']
+                )
+        self.assertIn('disk image create (output exceeded bound)', str(result.exception))
+        self.assertNotIn('synthetic-secret', str(result.exception))
 
     def test_command_errors_do_not_reveal_raw_output_or_arguments(self):
         error = release.subprocess.CalledProcessError(
