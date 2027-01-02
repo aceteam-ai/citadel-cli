@@ -114,6 +114,13 @@ type Service struct {
 	// services.MemoryLimitComposeEnv. Modeled here (and in internal/jobs' two
 	// manifest structs) for the #528/#850 field-drop reason.
 	MemoryLimit string `yaml:"memory_limit,omitempty"`
+	// IdleUnloadAfter (citadel-cli#2884) stops this service once it has been
+	// confirmed idle for this long (a duration such as "15m"), freeing its
+	// VRAM; the next request swaps it back in through model hotswap.
+	// status.ParseIdleUnloadAfter owns the accepted form; a pinned service is
+	// never unloaded. Modeled here (and in internal/jobs' two manifest
+	// structs) for the #528/#850 field-drop reason.
+	IdleUnloadAfter string `yaml:"idle_unload_after,omitempty"`
 	// GPU is the optional per-service GPU arbitration block (vram_mb,
 	// priority, preemptible); see status.GPURequirement. Read by
 	// internal/jobs' admission before a start. Modeled here (and in

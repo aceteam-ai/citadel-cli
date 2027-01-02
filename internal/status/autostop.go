@@ -1,6 +1,7 @@
 package status
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -91,6 +92,80 @@ type AutoStopReconciler struct {
 	thresholdSeconds int64
 	stop             StopFunc
 	log              LogFunc
+	// idleUnload holds per-service idle_unload_after thresholds in seconds
+	// (citadel-cli#2884). A service listed here is unloaded after its own
+	// window even when the node-wide env gate is off.
+	idleUnload map[string]int64
+}
+
+// MinIdleUnloadAfter is the shortest accepted idle_unload_after. A shorter
+// window would unload an engine between the turns of one conversation.
+const MinIdleUnloadAfter = time.Minute
+
+// ParseIdleUnloadAfter parses a service's idle_unload_after value (a Go
+// duration such as "15m"). Empty or "0" means off and returns 0 with no
+// error. A negative, malformed or sub-minute value is refused.
+func ParseIdleUnloadAfter(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || v == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("idle_unload_after %q: %w", v, err)
+	}
+	if d == 0 {
+		return 0, nil
+	}
+	if d < MinIdleUnloadAfter {
+		return 0, fmt.Errorf("idle_unload_after %q: must be 0 (off) or at least %s", v, MinIdleUnloadAfter)
+	}
+	return d, nil
+}
+
+// IdleUnloadThresholds turns per-service idle_unload_after values into the
+// thresholds the reconciler acts on. A pinned service never gets one: pinned
+// means never unloaded. Off values are dropped, and a refused value is
+// reported and left off, so a typo never unloads anything.
+func IdleUnloadThresholds(values map[string]string, pinned []string) (map[string]int64, []error) {
+	pin := make(map[string]bool, len(pinned))
+	for _, p := range pinned {
+		pin[p] = true
+	}
+	out := map[string]int64{}
+	var errs []error
+	for name, v := range values {
+		d, err := ParseIdleUnloadAfter(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("service %q: %w", name, err))
+			continue
+		}
+		if d == 0 || pin[name] {
+			continue
+		}
+		out[name] = int64(d / time.Second)
+	}
+	return out, errs
+}
+
+// WithIdleUnload sets the per-service idle_unload_after thresholds in
+// seconds. Non-positive entries are ignored. Returns r for chaining.
+func (r *AutoStopReconciler) WithIdleUnload(thresholds map[string]int64) *AutoStopReconciler {
+	if r == nil {
+		return nil
+	}
+	var m map[string]int64
+	for name, secs := range thresholds {
+		if secs <= 0 {
+			continue
+		}
+		if m == nil {
+			m = map[string]int64{}
+		}
+		m[name] = secs
+	}
+	r.idleUnload = m
+	return r
 }
 
 // NewAutoStopReconciler builds a reconciler. enabled/thresholdSeconds are
@@ -111,13 +186,16 @@ func NewAutoStopReconciler(enabled bool, thresholdSeconds int, stop StopFunc, lo
 
 // Enabled reports whether the reconciler will act.
 func (r *AutoStopReconciler) Enabled() bool {
-	return r != nil && r.enabled && r.stop != nil
+	return r != nil && r.stop != nil && (r.enabled || len(r.idleUnload) > 0)
 }
 
 // Candidates returns the confirmed-idle eviction candidates in a status,
 // without stopping anything. Exposed for the operator surface (so "citadel
 // services" can show what WOULD be stopped) and for tests. Only running
-// entities with a present idle signal past the threshold qualify.
+// entities with a present idle signal past the threshold qualify. A pinned
+// service never qualifies (citadel-cli#2884). A service with its own
+// idle_unload_after uses that window; every other entity uses the node-wide
+// threshold, and only while the node-wide gate is on.
 func (r *AutoStopReconciler) Candidates(st *NodeStatus) []IdleCandidate {
 	if st == nil {
 		return nil
@@ -125,27 +203,43 @@ func (r *AutoStopReconciler) Candidates(st *NodeStatus) []IdleCandidate {
 	var out []IdleCandidate
 	for i := range st.Services {
 		s := &st.Services[i]
-		if s.Status == ServiceStatusRunning && r.qualifies(s.IdleState) {
+		if s.Status != ServiceStatusRunning || s.Pinned {
+			continue
+		}
+		if threshold, ok := r.serviceThreshold(s.Name); ok && qualifies(s.IdleState, threshold) {
 			out = append(out, IdleCandidate{Kind: EntityService, Name: s.Name})
 		}
 	}
+	if !r.enabled {
+		return out
+	}
 	for i := range st.Apps {
 		a := &st.Apps[i]
-		if a.Status == ServiceStatusRunning && r.qualifies(a.IdleState) {
+		if a.Status == ServiceStatusRunning && qualifies(a.IdleState, r.thresholdSeconds) {
 			out = append(out, IdleCandidate{Kind: EntityApp, Name: a.Name})
 		}
 	}
 	return out
 }
 
+// serviceThreshold returns the idle window for a managed service: its own
+// idle_unload_after when set, else the node-wide threshold while the
+// node-wide gate is on. ok is false when nothing applies to it.
+func (r *AutoStopReconciler) serviceThreshold(name string) (int64, bool) {
+	if secs, ok := r.idleUnload[name]; ok {
+		return secs, true
+	}
+	return r.thresholdSeconds, r.enabled
+}
+
 // qualifies reports whether an idle signal is a confirmed idle-past-threshold
-// state. A nil signal (unknown) never qualifies -- this is the core safety
+// state. A nil signal (unknown) never qualifies: this is the core safety
 // guard.
-func (r *AutoStopReconciler) qualifies(idle *IdleState) bool {
+func qualifies(idle *IdleState, thresholdSeconds int64) bool {
 	if idle == nil || !idle.Idle {
 		return false
 	}
-	return idle.IdleSeconds >= r.thresholdSeconds
+	return idle.IdleSeconds >= thresholdSeconds
 }
 
 // Reconcile evicts every confirmed-idle candidate in the status when auto-stop
@@ -158,8 +252,12 @@ func (r *AutoStopReconciler) Reconcile(st *NodeStatus) int {
 	}
 	stopped := 0
 	for _, c := range r.Candidates(st) {
+		threshold := r.thresholdSeconds
+		if c.Kind == EntityService {
+			threshold, _ = r.serviceThreshold(c.Name)
+		}
 		r.logf("info", "   - auto-stop: %s %q idle past %ds threshold, stopping to reclaim resources",
-			c.Kind, c.Name, r.thresholdSeconds)
+			c.Kind, c.Name, threshold)
 		if err := r.stop(c); err != nil {
 			r.logf("warning", "   - auto-stop: failed to stop %s %q: %v", c.Kind, c.Name, err)
 			continue

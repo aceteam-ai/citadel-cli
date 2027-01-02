@@ -143,6 +143,9 @@ type manifestService struct {
 	// as CITADEL_<SVC>_MEM_LIMIT via services.MemoryLimitComposeEnv. Modeled
 	// here for the same #528/#850 field-drop reason as ExtraArgs above.
 	MemoryLimit string `yaml:"memory_limit,omitempty"`
+	// IdleUnloadAfter mirrors cmd/manifest.go Service.IdleUnloadAfter
+	// (citadel-cli#2884), modeled for the same field-drop reason.
+	IdleUnloadAfter string `yaml:"idle_unload_after,omitempty"`
 	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service: the
 	// per-service GPU arbitration block and the preemption markers that
 	// gpu_arbitration.go reads and writes (markers via yaml.Node surgery).
