@@ -109,14 +109,16 @@ class NSISPackagingTests(unittest.TestCase):
             extracted = work / 'extracted'
             extracted.mkdir()
             self.run_packaging_command(
-                [seven_zip, 'e', '-y', f'-o{extracted}', str(final),
-                 'citadel.exe', 'Uninstall.exe', 'citadel-desktop.exe'],
+                [seven_zip, 'e', '-r', '-y', f'-o{extracted}', str(final),
+                 'citadel-new.exe', 'upgrade.ps1', 'Uninstall.exe', 'citadel-desktop.exe'],
             )
+            self.assertEqual((extracted / 'upgrade.ps1').read_bytes(),
+                             (ROOT / 'windows/upgrade.ps1').read_bytes())
             packaged = extracted / 'citadel-desktop.exe'
             self.assertEqual(packaged.exists(), desktop)
             if desktop:
                 self.assertEqual(packaged.read_bytes(), app.read_bytes())
-            self.assertEqual((extracted / 'citadel.exe').read_bytes(), signed_cli.read_bytes())
+            self.assertEqual((extracted / 'citadel-new.exe').read_bytes(), signed_cli.read_bytes())
             self.assertEqual((extracted / 'Uninstall.exe').read_bytes(), uninstaller.read_bytes())
 
 

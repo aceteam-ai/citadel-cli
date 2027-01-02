@@ -41,13 +41,13 @@ public static class CitadelFileOwners {
     public uint Type, Status, Session;
     [MarshalAs(UnmanagedType.Bool)] public bool Restartable;
   }
-  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint handle, int flags, string key);
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint handle, int flags, System.Text.StringBuilder key);
   [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint handle, uint files, string[] names, uint apps, IntPtr processes, uint services, IntPtr serviceNames);
   [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint handle, out uint needed, ref uint count, [In, Out] Info[] info, ref uint reason);
   [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint handle);
   public static Info[] Get(string path) {
     uint handle;
-    int error = RmStartSession(out handle, 0, Guid.NewGuid().ToString("N"));
+    int error = RmStartSession(out handle, 0, new System.Text.StringBuilder(33));
     if (error != 0) throw new System.ComponentModel.Win32Exception(error);
     try {
       error = RmRegisterResources(handle, 1, new[] {path}, 0, IntPtr.Zero, 0, IntPtr.Zero);
@@ -124,11 +124,12 @@ function Resume-InstallImage([string]$Image, [string]$StateFile, $Scheduler) {
     $task = $Scheduler.GetFolder('\').GetTask($saved.Path)
     $task.Enabled = $saved.Enabled
     if ($saved.Running) {
-      $null = $task.Run($null)
+      if ($task.State -ne 4) { $null = $task.Run($null) }
       $taskRestarted = $true
     }
   }
-  if ($state.Worker -and !$taskRestarted) {
+  $workerStillRunning = @((Get-ImageProcesses $Image) | Where-Object { $_.CommandLine -match '\swork(?:\s|$)' }).Count -gt 0
+  if ($state.Worker -and !$taskRestarted -and !$workerStillRunning) {
     $process = Start-Process -FilePath $Image -ArgumentList 'work --background' -WindowStyle Hidden -PassThru
     if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
       throw 'Could not restart the worker; run citadel work --background.'

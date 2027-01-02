@@ -194,6 +194,8 @@ $binaries = @($cliPath, $appPath)
 $before = Get-FileState $binaries
 $locks = Lock-Files $binaries
 try {
+  $diagnostic = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File windows/upgrade.ps1 Diagnose $cliPath
+  Assert ($LASTEXITCODE -eq 0 -and ($diagnostic -join ' ') -match "PID $PID") 'locked-file diagnostic did not name the locking process'
   $code = Invoke-Setup $setup
 } finally {
   Unlock-Files $locks

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,16 @@ import (
 )
 
 func TestWorkerStopReportsForegroundWorker(t *testing.T) {
+	if os.Getenv("CITADEL_STOP_TEST_HELPER") != "1" {
+		// The Unix detector deliberately ignores lock holders whose process
+		// command line does not identify Citadel. Use a named child on all OSes.
+		child := exec.Command(os.Args[0], "-test.run=^TestWorkerStopReportsForegroundWorker$", "--", "citadel-worker")
+		child.Env = append(os.Environ(), "CITADEL_STOP_TEST_HELPER=1")
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("foreground worker helper: %v\n%s", err, output)
+		}
+		return
+	}
 	nodeDir := t.TempDir()
 	stateDir := filepath.Join(nodeDir, "network")
 	lock, err := worklock.Acquire(stateDir, "test", nil)

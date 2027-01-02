@@ -28,8 +28,8 @@ function New-Task($Path, $Executable, $State, $Enabled) {
     Path = $Path; State = $State; Enabled = $Enabled
     Definition = @{ Actions = @(@{ Type = 0; Path = $Executable }) }
   }
-  $task | Add-Member ScriptMethod Stop { param($flags) $script:events += "stop:$($this.Path)" }
-  $task | Add-Member ScriptMethod Run { param($args) $script:events += "run:$($this.Path)" }
+  $task | Add-Member ScriptMethod Stop { param($flags) $script:events += "stop:$($this.Path)"; $this.State = 3 }
+  $task | Add-Member ScriptMethod Run { param($args) $script:events += "run:$($this.Path)"; $this.State = 4 }
   $task
 }
 $script:tasks = @(
@@ -66,4 +66,16 @@ foreach ($running in @($false, $true)) {
   Resume-InstallImage $Image $StateFile $scheduler
   Assert (($script:events -contains 'start:work --background') -eq $running) 'worker running state was not restored'
 }
+# If shutdown fails before the task or worker exits, restoration must not
+# start duplicate instances. This also models a second Resume after a failure.
+$script:tasks = @((New-Task '\Worker' $Image 4 $true))
+@{ Tasks = @(@{ Path = '\Worker'; Enabled = $true; Running = $true }); Worker = $true } |
+  ConvertTo-Json -Depth 5 | Set-Content $StateFile
+$script:events = @()
+Resume-InstallImage $Image $StateFile $scheduler
+Assert ($script:events.Count -eq 0) 'failure recovery duplicated a running task'
+@{ Tasks = @(); Worker = $true } | ConvertTo-Json | Set-Content $StateFile
+$script:processes = @([pscustomobject]@{ ProcessId = 30; ExecutablePath = $Image; CommandLine = "`"$Image`" work" })
+Resume-InstallImage $Image $StateFile $scheduler
+Assert ($script:events.Count -eq 0) 'failure recovery duplicated a running worker'
 Write-Output 'Upgrade helper state and path scope passed.'
