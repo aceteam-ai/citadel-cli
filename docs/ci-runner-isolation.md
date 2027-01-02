@@ -38,3 +38,34 @@ account and removes its image cache. Review the unit dependency with
 `systemctl cat citadel-ci-firewall.service user@<job UID>.service` and check
 `citadel ci-runner status` after reprovisioning. Deployment and any host
 changes remain operator steps.
+
+## Windows WSL2 slots
+
+On Windows 11 Home, the CI runner imports a dedicated WSL2 distro from a
+signed, checksum-pinned release rootfs. The distro disables Windows drive
+automount, interop and Windows PATH inheritance in `/etc/wsl.conf`. The host
+refreshes the distro firewall with current on-link prefixes and runs its
+confinement probe before a slot can be armed. A failed probe blocks the slot.
+The controller re-imports the retained image when the supervisor starts,
+after a failed account reset and when the module is disabled. Removal
+unregisters only the distro whose ownership markers match this installation.
+
+The opt-in Windows host acceptance test in `cmd/ci_runner_wsl_windows_test.go`
+requires a disposable, dedicated Windows 11 Home test installation. It refuses
+an existing CI distro, needs signed rootfs paths and a preloaded Postgres
+image, and never runs in ordinary CI. It provisions, checks a Postgres service
+with `docker exec` under the CI account, runs the in-distro account reset to
+prove the container is gone, and unprovisions. Supply
+`CITADEL_CI_WSL_HOST_ACCEPTANCE=1`, `CITADEL_CI_WSL_ROOTFS`,
+`CITADEL_CI_WSL_CHECKSUMS`, `CITADEL_CI_WSL_SIGNATURE`,
+`CITADEL_CI_WSL_RELEASE_TAG`, and `CITADEL_CI_WSL_POSTGRES_IMAGE` (a locally
+preloaded image with a pinned digest), then run
+`go test ./cmd/ -run '^TestCIWSLHostAcceptance$' -count=1`. The test does not
+pull an image or publish a service port. Never run it on a production node. Record the
+test result and a separate real CI job using `docker exec` against its
+Postgres service in the issue before claiming real-host acceptance.
+
+The supported service-container path is `docker exec` against the service
+container. `ports:` with `localhost` service access is not supported by the
+current rootless slot network, and a workflow requiring that pattern must not
+be scheduled onto this pool.

@@ -261,6 +261,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: WSL2 CI runner portable tests
+        run: |
+          go test ./internal/cirunner/ -count=1 -run '^(TestWSL|TestWindows|TestRefreshWSL|TestCIShapeParity)'
+          go test ./cmd/ -count=1 -run '^(TestCIRunnerWindows|TestCIWSLHostAcceptance)'
+
       - name: Optional Windows setup install and uninstall
         shell: pwsh
         run: |
