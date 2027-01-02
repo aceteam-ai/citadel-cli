@@ -48,6 +48,7 @@ EXPIRY_WARNING_DAYS = 30
 
 ZIP_MEMBERS = ('citadel.exe', 'citadel-start.exe')
 DESKTOP_MEMBER = 'citadel-desktop.exe'
+INSTALLER_CLI_MEMBER = 'citadel-new.exe'
 MACHINE_AMD64 = 0x8664
 MAX_PE = 512 << 20
 MAX_SIGNATURE = 1 << 20
@@ -556,9 +557,13 @@ class Signer:
         setup_row = self._sign_and_verify(
             runner, setup, work, jar, signing_env, plain_env)
 
-        extracted = self._extract(runner, setup, folder / 'extracted', list(embedded), plain_env)
+        # The setup stages the CLI under a temporary name before CopyFile.
+        # Keep the receipt's citadel.exe key for the installed binary contract.
+        setup_members = [INSTALLER_CLI_MEMBER if member == 'citadel.exe' else member
+                         for member in embedded]
+        extracted = self._extract(runner, setup, folder / 'extracted', setup_members, plain_env)
         for member, row in embedded.items():
-            path = extracted / member
+            path = extracted / (INSTALLER_CLI_MEMBER if member == 'citadel.exe' else member)
             require(path.is_file() and 0 < path.stat().st_size <= MAX_PE
                     and sha256_file(path) == row['signed_sha256'],
                     'Windows setup does not contain the signed executable')
@@ -569,7 +574,7 @@ class Signer:
 
     def _extract(self, runner, setup, target, members, plain_env):
         target.mkdir()
-        runner.run([self._tools['7z'], 'e', '-y', f'-o{target}', str(setup), *members],
+        runner.run([self._tools['7z'], 'e', '-r', '-y', f'-o{target}', str(setup), *members],
                    env=plain_env, timeout=300)
         return target
 
