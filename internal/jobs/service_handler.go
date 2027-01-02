@@ -264,6 +264,9 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 	// embedded ServiceMap. The name-based manifest path below is left untouched
 	// for embedded services.
 	if job.Type == "SERVICE_START" && payloadHasInlineSpec(job.Payload) {
+		if _, present := job.Payload["extra_args"]; present {
+			return nil, fmt.Errorf("extra_args is not supported for inline service starts")
+		}
 		return h.serviceStartPayload(ctx, job)
 	}
 
@@ -305,6 +308,13 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 			return nil, fmt.Errorf("service %q not found in manifest (known: %s)",
 				svcName, h.knownServiceNames(manifest))
 		}
+	}
+	if job.Type == "SERVICE_START" {
+		if _, _, err := validateServiceStartExtraArgs(svcName, job.Payload); err != nil {
+			return nil, fmt.Errorf("cannot start %s: %w", svcName, err)
+		}
+	}
+	if !ok {
 		var mErr error
 		svc, mErr = h.materializeEmbeddedService(svcName)
 		if mErr != nil {
@@ -317,6 +327,13 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 	case "SERVICE_STATUS":
 		return h.serviceStatus(ctx.Context(), svc)
 	case "SERVICE_START":
+		// A supplied list replaces this service's manifest list. Validate it
+		// before changing start intent or reaching any engine operation.
+		var extraArgsChanged bool
+		svc, extraArgsChanged, err = h.applyServiceStartExtraArgs(svc, job.Payload)
+		if err != nil {
+			return nil, fmt.Errorf("cannot start %s: %w", svc.Name, err)
+		}
 		// An explicit remote start clears the durable stopped marker (mirrors
 		// liveModuleOps.Start) so the service also starts on the next boot.
 		// Cleared FIRST so a transiently-failed start still records the
@@ -365,7 +382,7 @@ func (h *ServiceHandler) Execute(ctx JobContext, job *nexus.Job) ([]byte, error)
 		// the backend (see resolveRequiredVRAMBytes).
 		return h.serviceStart(ctx, svc, job.Payload["model"],
 			resolveRequiredVRAMBytes(svc.Name, job.Payload), parseRequiredRAMBytes(job.Payload),
-			parseTrustRemoteCodeIntent(job.Payload))
+			parseTrustRemoteCodeIntent(job.Payload), extraArgsChanged)
 	case "SERVICE_STOP":
 		// SERVICE_STOP is not a demand job, so Runner does not preempt a
 		// trainer for it. Keep a held fine-tune tag intact; otherwise a
@@ -469,7 +486,7 @@ func (h *ServiceHandler) serviceStatus(ctx context.Context, svc manifestService)
 // requiredRAMBytes is the optional RAM budget (#831) applyRAMIsolation's
 // preflight enforces; like requiredVRAMBytes it is 0 when no budget is known,
 // which always fits (fail-safe on an absent signal).
-func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model string, requiredVRAMBytes, requiredRAMBytes uint64, trustRemoteCode trustRemoteCodeIntent) ([]byte, error) {
+func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model string, requiredVRAMBytes, requiredRAMBytes uint64, trustRemoteCode trustRemoteCodeIntent, extraArgsChanged ...bool) ([]byte, error) {
 	kind := h.resolveKind(svc)
 	// gpuTx is the GPU admission of this start (gpu_transition.go), begun
 	// right before the engine is launched. It holds the GPU transition lock;
@@ -651,7 +668,7 @@ func (h *ServiceHandler) serviceStart(ctx JobContext, svc manifestService, model
 		// Already-running short-circuit, UNLESS the persisted model or
 		// trust_remote_code flag just changed: then the running container serves
 		// the old config and must be recreated.
-		if !modelChanged && !trustChanged && h.dockerServiceRunning(svc.Name) {
+		if !modelChanged && !trustChanged && (len(extraArgsChanged) == 0 || !extraArgsChanged[0]) && h.dockerServiceRunning(svc.Name) {
 			msg := svc.Name + " is already running"
 			if appliedModel != "" {
 				msg = fmt.Sprintf("%s is already running serving %s", svc.Name, appliedModel)
