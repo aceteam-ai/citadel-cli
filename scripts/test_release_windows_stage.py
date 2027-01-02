@@ -282,7 +282,8 @@ class WindowsStageTests(unittest.TestCase):
         digest = self.windows_stage()
         self.assertIn(
             ('git', ('diff', '--quiet', SHA, 'HEAD', '--',
-                     'windows/installer.nsi', 'scripts/export-nsis-uninstaller.py')),
+                     'windows/installer.nsi', 'windows/upgrade.ps1',
+                     'scripts/export-nsis-uninstaller.py')),
             self.fake.calls,
         )
         self.assertEqual(digest, hashlib.sha256(self.fake.bytes[release.WINDOWS_RECEIPT]).hexdigest())

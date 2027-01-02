@@ -115,6 +115,79 @@ $link = $shell.CreateShortcut($browserLink)
 Assert ($link.TargetPath -eq $cliPath -and $link.Arguments -eq 'local setup') 'browser setup entry mismatch'
 Assert ((Get-Installed $appPath).Count -eq 0) 'a silent install opened the app'
 
+# Upgrade a foreground worker launched by a scheduled task. The fixture keeps
+# the executable image locked without an account, enrollment or network calls.
+# Its old worker stop intentionally exits successfully without stopping work.
+$fixtureSource = Join-Path $env:RUNNER_TEMP 'setup-worker.go'
+$fixtureOld = Join-Path $env:RUNNER_TEMP 'setup-worker-old.exe'
+$fixtureNew = Join-Path $env:RUNNER_TEMP 'setup-worker-new.exe'
+$fixtureSetup = Join-Path $env:RUNNER_TEMP 'setup-worker-upgrade.exe'
+@'
+package main
+import ("fmt"; "os"; "os/exec"; "time")
+var version string
+func main() {
+  if len(os.Args) > 1 && os.Args[1] == "work" {
+    if len(os.Args) > 2 && os.Args[2] == "--background" {
+      exe, _ := os.Executable()
+      if err := exec.Command(exe, "work").Start(); err != nil { os.Exit(1) }
+      return
+    }
+    for { time.Sleep(time.Second) }
+  }
+  fmt.Println(version)
+}
+'@ | Set-Content -LiteralPath $fixtureSource
+foreach ($build in @(@($fixtureOld, 'old'), @($fixtureNew, 'new'))) {
+  & go build -ldflags "-X main.version=$($build[1])" -o $build[0] $fixtureSource
+  Assert ($LASTEXITCODE -eq 0) 'worker fixture build failed'
+}
+Copy-Item $fixtureOld $cliPath -Force
+& $MakeNsis '-V2' "-DOUTPUT_FILE=$fixtureSetup" "-DSOURCE_EXE=$fixtureNew" "-DDESKTOP_EXE=$(Resolve-Path $App)" '-DVERSION=0.0.1' 'windows/installer.nsi'
+Assert ($LASTEXITCODE -eq 0) 'upgrade fixture setup build failed'
+$taskName = "CitadelSetupUpgrade-$PID"
+$idleTaskName = "$taskName-Idle"
+$otherDir = Join-Path $env:RUNNER_TEMP 'OtherCitadel'
+New-Item -ItemType Directory -Path $otherDir -Force | Out-Null
+$otherImage = Join-Path $otherDir 'citadel.exe'
+Copy-Item $fixtureOld $otherImage -Force
+$otherProcess = Start-Process $otherImage -ArgumentList work -PassThru
+try {
+  $action = New-ScheduledTaskAction -Execute $cliPath -Argument 'work'
+  Register-ScheduledTask -TaskName $taskName -Action $action | Out-Null
+  Register-ScheduledTask -TaskName $idleTaskName -Action $action | Out-Null
+  Start-ScheduledTask -TaskName $taskName
+  Wait-Until 'scheduled worker did not start' { (Get-Installed $cliPath).Count -eq 1 }
+  $oldWorker = (Get-Installed $cliPath)[0]
+  Assert ((Invoke-Setup $fixtureSetup) -eq 0) 'upgrade over scheduled foreground worker failed'
+  Wait-Until 'upgrade did not restart the scheduled worker' {
+    @((Get-Installed $cliPath) | Where-Object { $_.CreationDate -gt $oldWorker.CreationDate }).Count -eq 1
+  }
+  Assert ((Get-ScheduledTask $taskName).State -eq 'Running') 'upgrade did not restart the task'
+  Assert ((Get-ScheduledTask $idleTaskName).State -eq 'Ready') 'upgrade started an idle task'
+  Assert ((Get-FileHash $cliPath).Hash -eq (Get-FileHash $fixtureNew).Hash) 'worker restarted on the old CLI'
+  Assert ((& $cliPath version) -eq 'new') 'installed CLI is not the new version'
+  Assert (!$otherProcess.HasExited) 'upgrade killed another installation'
+} finally {
+  foreach ($name in $taskName, $idleTaskName) {
+    Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+  }
+  Get-Installed $cliPath | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  $otherProcess.Kill()
+  $otherProcess.WaitForExit()
+}
+# Without a scheduled task, restore a previously running worker in background.
+$foreground = Start-Process $cliPath -ArgumentList work -PassThru
+Wait-Until 'foreground fixture did not start' { (Get-Installed $cliPath).Count -eq 1 }
+Assert ((Invoke-Setup $fixtureSetup) -eq 0) 'upgrade over foreground worker failed'
+Wait-Until 'upgrade did not restart the foreground worker' {
+  @((Get-Installed $cliPath) | Where-Object { $_.ProcessId -ne $foreground.Id }).Count -eq 1
+}
+Get-Installed $cliPath | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Wait-Until 'fixture worker did not exit' { (Get-Installed $cliPath).Count -eq 0 }
+Assert ((Invoke-Setup $setup) -eq 0) 'restore real CLI after worker upgrade smoke failed'
+
 # Setup over binaries another process holds open fails, says so, and leaves
 # them as they were. Each holds its file through the 20 second wait.
 $binaries = @($cliPath, $appPath)

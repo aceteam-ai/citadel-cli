@@ -44,6 +44,14 @@ class NSISPackagingTests(unittest.TestCase):
             output = (result.stdout + result.stderr).decode('utf-8', errors='replace')
             self.fail(f'{pathlib.Path(argv[0]).name} failed: {output[-2000:]}')
 
+    @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell is installed by CI')
+    def test_upgrade_preserves_running_state_and_image_scope(self):
+        with tempfile.TemporaryDirectory(prefix='citadel-upgrade-test-') as temporary:
+            self.run_packaging_command([
+                shutil.which('pwsh'), '-NoProfile', '-NonInteractive', '-File',
+                str(ROOT / 'windows/test-upgrade.ps1'), '-Work', temporary,
+            ])
+
     def test_export_helper_copies_only_to_a_new_destination(self):
         with tempfile.TemporaryDirectory(prefix='citadel-nsis-export-test-') as temporary:
             work = pathlib.Path(temporary)

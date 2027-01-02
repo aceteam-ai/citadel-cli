@@ -8,6 +8,8 @@ ShowInstDetails show
 ShowUninstDetails show
 SetDateSave off
 
+Var UpgradeError
+
 ; DESKTOP_EXE is the desktop app. Without it (arm64) this is a CLI-only setup.
 
 ; Ask a running desktop app to exit. The app then closes its setup child's
@@ -54,24 +56,24 @@ Section "Install"
     File "/oname=$PLUGINSDIR\citadel-desktop-quit.exe" "${DESKTOP_EXE}"
     !insertmacro QuitDesktopApp "$PLUGINSDIR\citadel-desktop-quit.exe"
   !endif
-  ; An in-place install asks the old worker to stop before replacing its image.
-  ; Older binaries may not have this command. The file operation decides success.
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\upgrade.ps1" "upgrade.ps1"
+  File "/oname=$PLUGINSDIR\citadel-new.exe" "${SOURCE_EXE}"
   IfFileExists "$INSTDIR\citadel.exe" 0 install_files
-    ClearErrors
-    ExecWait '"$INSTDIR\citadel.exe" worker stop' $0
-    IfErrors install_stop_advisory
-    StrCmp $0 0 install_files install_stop_advisory
-install_stop_advisory:
-  DetailPrint "Existing Citadel did not stop; attempting to replace its binary."
+    nsExec::ExecToStack /TIMEOUT=60000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\upgrade.ps1" Stop "$INSTDIR\citadel.exe" "$PLUGINSDIR\upgrade-state.json"'
+    Pop $0
+    Pop $UpgradeError
+    StrCmp $0 0 install_files install_failed
 install_files:
   SetOutPath "$INSTDIR"
   !insertmacro WaitUntilReplaceable "$INSTDIR\citadel.exe"
   !ifdef DESKTOP_EXE
     !insertmacro WaitUntilReplaceable "$INSTDIR\citadel-desktop.exe"
   !endif
-  ClearErrors
-  File /oname=citadel.exe "${SOURCE_EXE}"
-  IfErrors install_failed
+  ; CopyFile reports failure without NSIS's Abort/Retry/Ignore extraction UI.
+  ; Never offer Ignore: that would leave a new desktop with an old CLI.
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\citadel-new.exe", w "$INSTDIR\citadel.exe", i 0) i .r0'
+  StrCmp $0 0 install_locked
   !ifdef DESKTOP_EXE
     File /oname=citadel-desktop.exe "${DESKTOP_EXE}"
     IfErrors install_failed
@@ -91,10 +93,21 @@ install_files:
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Citadel" "NoRepair" 1
-  Goto install_done
+  nsExec::ExecToStack /TIMEOUT=30000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\upgrade.ps1" Resume "$INSTDIR\citadel.exe" "$PLUGINSDIR\upgrade-state.json"'
+  Pop $0
+  Pop $UpgradeError
+  StrCmp $0 0 install_done install_failed
+install_locked:
+  nsExec::ExecToStack /TIMEOUT=15000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\upgrade.ps1" Diagnose "$INSTDIR\citadel.exe"'
+  Pop $0
+  Pop $UpgradeError
 install_failed:
+  ; Restore tasks and the old worker even when replacement fails.
+  nsExec::ExecToStack /TIMEOUT=30000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\upgrade.ps1" Resume "$INSTDIR\citadel.exe" "$PLUGINSDIR\upgrade-state.json"'
+  Pop $0
+  Pop $1
   SetErrorLevel 1
-  MessageBox MB_ICONSTOP|MB_OK "Citadel could not replace its files. They may be in use by a Citadel process. Close it and run setup again." /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "Citadel could not replace its files. $UpgradeError Close applications using Citadel and run setup again." /SD IDOK
   Quit
 install_done:
 SectionEnd
