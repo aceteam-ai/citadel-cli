@@ -94,7 +94,7 @@ class WindowsFake(draft.NotaryFake):
                     x.split('=', 1)[1] for x in argv if x.startswith('-DSIGNED_UNINSTALLER='))).read_bytes()
                 assert release.windows.pe_certificate_table(io.BytesIO(uninstaller), len(uninstaller)) is not None
                 self.installer_payloads[str(output)] = {
-                    'citadel.exe': signed_cli, 'Uninstall.exe': uninstaller,
+                    'citadel-new.exe': signed_cli, 'Uninstall.exe': uninstaller,
                 }
                 app = [x.split('=', 1)[1] for x in argv if x.startswith('-DDESKTOP_EXE=')]
                 if app:
@@ -107,6 +107,7 @@ class WindowsFake(draft.NotaryFake):
             self.calls.append(('run', argv))
             self.environments.append(dict(env or {}))
             assert env is not None and release.windows.TOKEN_ENV not in env
+            assert '-r' in argv
             output = pathlib.Path(next(x[2:] for x in argv if x.startswith('-o')))
             setup = next((x for x in argv if x in self.installer_payloads), None)
             if setup is None:
@@ -118,11 +119,14 @@ class WindowsFake(draft.NotaryFake):
                     payload = {}
             else:
                 payload = self.installer_payloads[setup]
+                assert set(argv[argv.index(setup) + 1:]) == set(payload)
             for name, data in payload.items():
                 if self.mode == 'tampered-app' and setup and name == 'citadel-desktop.exe':
                     data = fixtures.pe(b'tampered', signed=True)
                 if self.mode == 'tampered-embedded' and name == 'Uninstall.exe':
                     data = fixtures.pe(b'tampered', signed=True)
+                if self.mode == 'tampered-cli' and name == 'citadel-new.exe':
+                    data = fixtures.pe(b'tampered CLI', signed=True)
                 (output / name).write_bytes(data)
             self.scan()
             return ''
@@ -282,7 +286,8 @@ class WindowsStageTests(unittest.TestCase):
         digest = self.windows_stage()
         self.assertIn(
             ('git', ('diff', '--quiet', SHA, 'HEAD', '--',
-                     'windows/installer.nsi', 'scripts/export-nsis-uninstaller.py')),
+                     'windows/installer.nsi', 'windows/upgrade.ps1',
+                     'scripts/export-nsis-uninstaller.py')),
             self.fake.calls,
         )
         self.assertEqual(digest, hashlib.sha256(self.fake.bytes[release.WINDOWS_RECEIPT]).hexdigest())
@@ -563,7 +568,8 @@ class WindowsStageTests(unittest.TestCase):
                 self.assertEqual(self.remote_writes(), [])
 
     def test_missing_or_changed_embedded_executable_never_uploads(self):
-        for mode in ('missing-uninstaller', 'tampered-embedded', 'missing-app', 'foreign-app', 'tampered-app'):
+        for mode in ('missing-uninstaller', 'tampered-embedded', 'tampered-cli',
+                     'missing-app', 'foreign-app', 'tampered-app'):
             with self.subTest(mode=mode):
                 self.fake = WindowsFake(self.fake.root)
                 self.fake.scan_root = self.scratch

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/aceteam-ai/citadel-cli/internal/network"
 	"github.com/aceteam-ai/citadel-cli/internal/service"
 	"github.com/aceteam-ai/citadel-cli/internal/update"
 	"github.com/aceteam-ai/citadel-cli/internal/worklock"
@@ -153,7 +154,7 @@ var workerStopCmd = &cobra.Command{
 			return err
 		}
 		modelErr := stopModelHostForReplace(cmd.Context(), modelHostDir(), cmd.OutOrStdout())
-		return errors.Join(stopUserWorker(nodeDir, userWorkerStopTimeout, cmd.OutOrStdout()), modelErr)
+		return errors.Join(stopWorkerAndReport(nodeDir, network.GetStateDir(), userWorkerStopTimeout, cmd.OutOrStdout()), modelErr)
 	},
 }
 
@@ -216,6 +217,18 @@ func stopUserWorker(nodeDir string, timeout time.Duration, out io.Writer) error 
 		time.Sleep(userWorkerPoll)
 	}
 	return errors.New("the background worker did not stop in time (supervisor PID " + fmt.Sprint(pid) + "); end it in Task Manager")
+}
+
+// stopWorkerAndReport checks the worker lock as well as the supervisor lock:
+// a foreground work process has no supervisor for worker stop to signal.
+func stopWorkerAndReport(nodeDir, stateDir string, timeout time.Duration, out io.Writer) error {
+	if err := stopUserWorker(nodeDir, timeout, out); err != nil {
+		return err
+	}
+	if held, pid := worklock.IsHeld(stateDir); held {
+		return fmt.Errorf("a foreground or independently managed worker is still running (PID %d); stop its scheduled task or end that process before replacing citadel", pid)
+	}
+	return nil
 }
 
 // userWorkerState is what `citadel local doctor` reports about the per-user

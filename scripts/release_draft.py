@@ -1466,7 +1466,8 @@ def sign_draft(runner, tag, *, notarize=False, notary_profile='citadel-notary', 
         # exact files that produced the CI draft at the receipt commit.
         try:
             runner.git('diff', '--quiet', source, 'HEAD', '--',
-                       'windows/installer.nsi', 'scripts/export-nsis-uninstaller.py')
+                       'windows/installer.nsi', 'windows/upgrade.ps1',
+                       'scripts/export-nsis-uninstaller.py')
         except Refused:
             raise Refused('Windows packaging files differ from the CI source; create a new draft') from None
     # The draft run is attributed to main; the release source is bound by the
