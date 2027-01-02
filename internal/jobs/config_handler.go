@@ -774,6 +774,10 @@ type ManifestService struct {
 	// (aceteam-ai/citadel-cli#2171). It MUST be modeled here for the same
 	// #528/#850 reason as ExtraArgs above.
 	MemoryLimit string `yaml:"memory_limit,omitempty"`
+	// IdleUnloadAfter mirrors cmd/manifest.go Service.IdleUnloadAfter
+	// (citadel-cli#2884). It MUST be modeled here for the same #528/#850
+	// reason as ExtraArgs above.
+	IdleUnloadAfter string `yaml:"idle_unload_after,omitempty"`
 	// GPU / PreemptedBy / PreemptReason mirror cmd/manifest.go Service (GPU
 	// arbitration). Modeled here for the same reason: a config apply must not
 	// drop a service's gpu block, or the marker that lets a preempted service

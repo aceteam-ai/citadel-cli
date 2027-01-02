@@ -2296,7 +2296,7 @@ func runWork(cmd *cobra.Command, args []string) {
 		// (citadel #416). Built once and registered on whichever publisher runs so
 		// it acts on the status the heartbeat already collected (no extra
 		// stats/nvidia-smi sweep). nil when the operator has not opted in.
-		autoStop := newAutoStopReconciler()
+		autoStop := newAutoStopReconciler(workManifest)
 
 		// Optional, config-gated (default OFF) P5 disk-pressure GC reconciler
 		// (citadel #682 P5, design doc §10). Built once, like autoStop above,
@@ -3963,8 +3963,17 @@ func workspaceDirPathAbs() string {
 // package's docker-stop. Covering both is deliberate: the idle GPU hog is often
 // a catalog app (the #421 diffusers case), which a service-only path would
 // silently fail to evict.
-func newAutoStopReconciler() *status.AutoStopReconciler {
-	if !status.AutoStopEnabled() {
+//
+// A service with its own idle_unload_after (citadel-cli#2884) is unloaded
+// after that window even with the node-wide gate off; only those services are
+// then touched. The values are read from the manifest at worker start.
+func newAutoStopReconciler(manifest *CitadelManifest) *status.AutoStopReconciler {
+	enabled := status.AutoStopEnabled()
+	unload, errs := manifestIdleUnloadThresholds(manifest)
+	for _, err := range errs {
+		fmt.Fprintf(os.Stderr, "   - Idle unload: %v (left off)\n", err)
+	}
+	if !enabled && len(unload) == 0 {
 		return nil
 	}
 	configDir := platform.ConfigDir()
@@ -3986,9 +3995,37 @@ func newAutoStopReconciler() *status.AutoStopReconciler {
 			fmt.Printf(format+"\n", args...)
 		}
 	}
-	r := status.NewAutoStopReconciler(true, status.AutoStopThresholdSeconds(), stop, logFn)
-	fmt.Printf("   - Auto-stop-when-idle: ENABLED (threshold %ds)\n", status.AutoStopThresholdSeconds())
+	r := status.NewAutoStopReconciler(enabled, status.AutoStopThresholdSeconds(), stop, logFn).WithIdleUnload(unload)
+	if enabled {
+		fmt.Printf("   - Auto-stop-when-idle: ENABLED (threshold %ds)\n", status.AutoStopThresholdSeconds())
+	}
+	names := make([]string, 0, len(unload))
+	for name := range unload {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fmt.Printf("   - Idle unload: %s after %ds idle\n", name, unload[name])
+	}
 	return r
+}
+
+// manifestIdleUnloadThresholds collects the services' idle_unload_after
+// values (citadel-cli#2884), dropping pinned services. Nil-safe.
+func manifestIdleUnloadThresholds(m *CitadelManifest) (map[string]int64, []error) {
+	if m == nil {
+		return nil, nil
+	}
+	values := map[string]string{}
+	for _, svc := range m.Services {
+		if svc.IdleUnloadAfter != "" {
+			values[svc.Name] = svc.IdleUnloadAfter
+		}
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	return status.IdleUnloadThresholds(values, manifestPinnedServices(m))
 }
 
 // newCacheGCReconciler builds the config-gated P5 disk-pressure GC
