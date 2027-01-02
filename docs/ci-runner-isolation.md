@@ -54,9 +54,16 @@ The opt-in Windows host acceptance test in `cmd/ci_runner_wsl_windows_test.go`
 requires a disposable, dedicated Windows 11 Home test installation. It refuses
 an existing CI distro, needs signed rootfs paths and a preloaded Postgres
 image, and never runs in ordinary CI. It provisions, checks a Postgres service
-with `docker exec` under the CI account, re-imports the distro to prove the
-container is gone, and unprovisions. Record the test result and the separate
-job run in the issue before claiming real-host acceptance.
+with `docker exec` under the CI account, runs the in-distro account reset to
+prove the container is gone, and unprovisions. Supply
+`CITADEL_CI_WSL_HOST_ACCEPTANCE=1`, `CITADEL_CI_WSL_ROOTFS`,
+`CITADEL_CI_WSL_CHECKSUMS`, `CITADEL_CI_WSL_SIGNATURE`,
+`CITADEL_CI_WSL_RELEASE_TAG`, and `CITADEL_CI_WSL_POSTGRES_IMAGE` (a locally
+preloaded image with a pinned digest), then run
+`go test ./cmd/ -run '^TestCIWSLHostAcceptance$' -count=1`. The test does not
+pull an image or publish a service port. Never run it on a production node. Record the
+test result and a separate real CI job using `docker exec` against its
+Postgres service in the issue before claiming real-host acceptance.
 
 The supported service-container path is `docker exec` against the service
 container. `ports:` with `localhost` service access is not supported by the
